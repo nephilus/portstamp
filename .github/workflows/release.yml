@@ -67,6 +67,8 @@ jobs:
         run: |
           source .github/ci/pinned-tools.sh
           install_cargo_about
+      # cargo-about resolves the whole lockfile, not just the Linux build inputs.
+      - run: cargo +1.88.0 fetch --locked
       - run: cargo +1.88.0 build --locked --release --bins
       - name: Package
         env:

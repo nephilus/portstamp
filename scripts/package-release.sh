@@ -19,6 +19,9 @@
 # The dependency notices are rendered by cargo-about 0.9.3 (install it with
 #   cargo install cargo-about --locked --version 0.9.3 --features cli
 # or point CARGO_ABOUT at that binary) from the locked graph for x86_64-unknown-linux-gnu.
+# Run `cargo fetch --locked` before this script in a fresh checkout: cargo-about does not access
+# the network, so its separate frozen metadata pass needs every locked package already unpacked,
+# including packages that are not built on Linux (such as Windows-only dependencies).
 #
 # After writing the archive the script extracts it and checks it without any scanner: the
 # extracted binaries must be byte-identical to the staged ones, and each of the five must run
@@ -117,7 +120,9 @@ install -m 644 -- "$repo/README.md" "$stage/README.md"
 install -m 644 -- "$repo/LICENSE" "$stage/LICENSE"
 
 # cargo-about resolves the locked graph through the registry sources already unpacked under
-# CARGO_HOME; it must not reach the network, so the run is locked and frozen.
+# CARGO_HOME; it must not reach the network, so the run is locked and frozen. `cargo fetch
+# --locked` warms the entire graph for this separate frozen metadata pass; without it a package
+# the Linux build never downloads is missing and the pass fails.
 (
     cd -- "$repo"
     "$about_bin" generate --locked --frozen --fail --config about.toml \

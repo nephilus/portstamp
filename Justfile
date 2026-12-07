@@ -16,5 +16,6 @@ test-integration:
     python3 -B tests/approval.py
 
 package version:
+    cargo fetch --locked
     cargo build --locked --release --bins
     bash scripts/package-release.sh {{quote(version)}} target dist

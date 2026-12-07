@@ -11,8 +11,8 @@ Portstamp stages files from a local intake directory, extracts supported archive
 Verify and unpack the two downloaded assets together:
 
 ```sh
-sha256sum --check portstamp-0.1.0-linux-x86_64.tar.gz.sha256
-tar -xzf portstamp-0.1.0-linux-x86_64.tar.gz
+sha256sum --check portstamp-0.1.1-linux-x86_64.tar.gz.sha256
+tar -xzf portstamp-0.1.1-linux-x86_64.tar.gz
 ```
 
 The checksum detects corruption; it does not authenticate an offline update. Establish the source of the expected checksum before moving the package to a disconnected host.
@@ -35,10 +35,11 @@ On a disposable Linux test host with root access, `sudo --preserve-env=PORTSTAMP
 Install [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/releases/tag/0.9.3), then run:
 
 ```sh
+cargo fetch --locked
 cargo build --locked --release --bins
-scripts/package-release.sh 0.1.0 target dist
+scripts/package-release.sh 0.1.1 target dist
 ```
 
-Use the version in `Cargo.toml`. The script packages the five executables and notices, then checks the archive and runs the extracted binaries without requiring a scanner. For GitHub publishing, push an annotated tag such as `v0.1.0` on a commit reachable from `main`. The release workflow checks the tag against `Cargo.toml`, runs CI, and publishes the archive and checksum only after the checks pass.
+`cargo fetch --locked` resolves the whole lockfile, including packages that are not built on Linux, because the offline license collection reads every locked package. Use the version in `Cargo.toml`. The script packages the five executables and notices, then checks the archive and runs the extracted binaries without requiring a scanner. For GitHub publishing, push an annotated tag such as `v0.1.1` on a commit reachable from `main`. The release workflow checks the tag against `Cargo.toml`, runs CI, and publishes the archive and checksum only after the checks pass.
 
 Portstamp is licensed under [Apache-2.0](LICENSE). The archive also includes notices for bundled dependencies.
