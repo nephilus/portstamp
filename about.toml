@@ -1,0 +1,25 @@
+# cargo-about 0.9.3 configuration for the dependency notices shipped in each release bundle.
+#
+# cargo-about reads crate metadata only: it does not build or link anything. The package script
+# runs it with --locked --frozen so the notice list is exactly the locked dependency graph for
+# the Linux x86-64 target.
+#
+# Only licenses the locked graph actually states are accepted. A new dependency whose license
+# expression is not listed here fails the release instead of shipping an unreviewed notice.
+# A crate offered several licenses gets the first one accepted here, in this order.
+
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unicode-3.0",
+    "Unlicense",
+    "BSL-1.0",
+]
+
+targets = ["x86_64-unknown-linux-gnu"]
+ignore-dev-dependencies = true

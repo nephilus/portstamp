@@ -1,0 +1,284 @@
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+pub const PAGE_SIZE: usize = 16;
+const VERSION: u16 = 1;
+const MAX_FRAME: usize = 256 * 1024;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub enum Request {
+    Intake {
+        offset: u32,
+    },
+    Start {
+        selected: Vec<String>,
+    },
+    /// The newest job still being processed, whatever the operator is viewing.
+    Active,
+    /// One specific job. A tracked job keeps its own terminal state even after another starts.
+    Status {
+        job: i64,
+    },
+    History {
+        offset: u32,
+    },
+    Objects {
+        job: i64,
+        offset: u32,
+    },
+    Cancel {
+        job: i64,
+    },
+    Export {
+        job: i64,
+    },
+    /// Captures a report-only waiver request for the whole held job. The input text is recorded
+    /// as the requester's claims; it authorizes nothing.
+    WaiverRequest {
+        job: i64,
+        input: crate::waiver::WaiverInput,
+    },
+    /// Imports a detached Ed25519-signed decision. `decision` is the exact JSON text the approver
+    /// signed (UTF-8) and `signature` its 64-byte detached signature in hex.
+    WaiverImport {
+        decision: String,
+        signature: String,
+    },
+    WaiverShow {
+        id: String,
+    },
+    WaiverList {
+        job: i64,
+        offset: u32,
+    },
+    /// Pending requests visible to the authenticated approver.
+    WaiverQueue {
+        offset: u32,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub enum Reply {
+    Intake {
+        entries: Vec<IntakeEntry>,
+        more: bool,
+        free_bytes: u64,
+        /// Bytes admission reserves beyond the selected originals: the expansion allowance, one
+        /// scan-limit chunk and fixed headroom. The preview uses the daemon's configured value.
+        reserve_bytes: u64,
+    },
+    Accepted {
+        job: i64,
+    },
+    Active(Option<JobSummary>),
+    /// `None` when the ledger has no such job.
+    Status(Option<JobSummary>),
+    History {
+        jobs: Vec<JobSummary>,
+        more: bool,
+    },
+    Objects {
+        entries: Vec<ObjectRow>,
+        more: bool,
+    },
+    Cancelled,
+    Exported {
+        name: String,
+    },
+    /// Boxed: a captured request carries every held original of the job.
+    WaiverRecord(Box<crate::waiver::WaiverRecord>),
+    WaiverList {
+        ids: Vec<String>,
+        more: bool,
+    },
+    WaiverQueue {
+        entries: Vec<crate::waiver::WaiverQueueEntry>,
+        more: bool,
+    },
+    Error(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct IntakeEntry {
+    pub token: String,
+    pub name: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Processing {
+    Selected,
+    Staging,
+    Staged,
+    Extracting,
+    Extracted,
+    Frozen,
+    Scanning,
+    Reported,
+    Failed,
+    Cancelled,
+}
+
+impl Processing {
+    pub fn terminal(self) -> bool {
+        matches!(self, Self::Reported | Self::Failed | Self::Cancelled)
+    }
+
+    /// Whether a resume may still copy the selected source into custody. Only a job that never
+    /// left staging may; every later state has a published original that is verified in place.
+    pub fn restages_originals(self) -> bool {
+        matches!(self, Self::Selected | Self::Staging)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Coverage {
+    CompleteConfiguredInspection,
+    Partial,
+    Opaque,
+    Unprocessed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    Held,
+    AwaitingAuthorization,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct JobSummary {
+    pub job: i64,
+    pub processing: Processing,
+    pub coverage: Coverage,
+    pub disposition: Disposition,
+    pub detail: String,
+    pub done: u64,
+    pub total: u64,
+    pub created: u64,
+    pub decided: u64,
+}
+
+/// Stable reason codes shared by the receipt and the terminal's object details.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    Detection,
+    ScannerLimit,
+    ScannerError,
+    IntentionalChunking,
+    SkippedOversizedContainer,
+    LimitedEngineEvidence,
+    Opaque,
+    IncompleteEvidence,
+    #[serde(other)]
+    Unknown,
+}
+
+impl HoldReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Detection => "signature match",
+            Self::ScannerLimit => "scanner limit reached",
+            Self::ScannerError => "scanner error",
+            Self::IntentionalChunking => "chunk scans cannot replace whole-file inspection",
+            Self::SkippedOversizedContainer => {
+                "oversized archive skipped; chunks lose archive structure"
+            }
+            Self::LimitedEngineEvidence => "daemon answered without per-object detail",
+            Self::Opaque => "encrypted or opaque content",
+            Self::IncompleteEvidence => "inspection incomplete",
+            Self::Unknown => "unrecognized hold reason",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ObjectRow {
+    pub ancestry: Vec<String>,
+    pub bytes: u64,
+    pub sha256: String,
+    pub coverage: Coverage,
+    pub detail: String,
+    /// Older object replies omit these reasons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hold_reasons: Vec<HoldReason>,
+}
+
+pub fn terminal_text(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Serialize, Deserialize)]
+struct Frame<T> {
+    version: u16,
+    payload: T,
+}
+
+pub fn send<T: Serialize>(mut stream: impl Write, payload: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&Frame {
+        version: VERSION,
+        payload,
+    })
+    .map_err(io::Error::other)?;
+    if bytes.len() > MAX_FRAME {
+        return Err(invalid_frame());
+    }
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(&bytes)
+}
+
+pub fn receive<T: DeserializeOwned>(mut stream: impl Read) -> io::Result<T> {
+    let mut len = [0; 4];
+    stream.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(invalid_frame());
+    }
+    let mut bytes = vec![0; len];
+    stream.read_exact(&mut bytes)?;
+    let frame: Frame<T> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if frame.version != VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported protocol version",
+        ));
+    }
+    Ok(frame.payload)
+}
+
+pub fn call(socket: &Path, request: &Request) -> io::Result<Reply> {
+    let stream = UnixStream::connect(socket)?;
+    // Receipt export rehashes the frozen tree before returning its path; waiver capture and
+    // import likewise rehash escrowed originals before answering.
+    let read_timeout = match request {
+        Request::Export { .. } | Request::WaiverRequest { .. } | Request::WaiverImport { .. } => {
+            Duration::from_secs(120)
+        }
+        _ => Duration::from_secs(2),
+    };
+    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    send(&stream, request)?;
+    receive(&stream)
+}
+
+fn invalid_frame() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid protocol frame length")
+}

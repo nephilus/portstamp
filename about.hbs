@@ -1,0 +1,29 @@
+Third-Party Software Notices
+============================
+
+Portstamp is licensed under Apache-2.0; its LICENSE is at the root of this bundle.
+
+The Portstamp executables in bin/ statically link the Rust crates below. Each crate is
+distributed under the license shown for it, and the text of every license used follows the
+list. This file is generated from the locked dependency graph; do not edit it by hand.
+
+Crates
+------
+
+{{#each crates}}- {{this.package.name}} {{this.package.version}}: {{this.license}}
+{{/each}}
+
+License texts
+-------------
+
+{{#each licenses}}--------------------------------------------------------------------------------
+{{this.name}} ({{this.id}})
+--------------------------------------------------------------------------------
+
+Applies to:
+{{#each this.used_by}}- {{this.crate.name}} {{this.crate.version}}
+{{/each}}
+
+{{{this.text}}}
+
+{{/each}}

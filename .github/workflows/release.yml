@@ -1,0 +1,117 @@
+name: Release
+
+# Publish the application package only after the tag and tests pass.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag is the manifest version on main
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          manifest=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [[ ! $manifest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || $TAG != "v$manifest" ]]; then
+            echo "::error::tag $TAG does not match the manifest version $manifest"
+            exit 1
+          fi
+          if [[ $(git cat-file -t "refs/tags/$TAG") != tag ]]; then
+            echo "::error::tag $TAG is not an annotated tag"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "refs/tags/$TAG^{commit}" origin/main; then
+            echo "::error::tag $TAG is not reachable from main"
+            exit 1
+          fi
+          echo "version=$manifest" >>"$GITHUB_OUTPUT"
+
+  test:
+    needs: guard
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  build:
+    needs: [guard, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.88.0 --profile minimal --no-self-update
+      - name: Install dependency notice generator
+        run: |
+          source .github/ci/pinned-tools.sh
+          install_cargo_about
+      - run: cargo +1.88.0 build --locked --release --bins
+      - name: Package
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          scripts/package-release.sh "$VERSION" target "$RUNNER_TEMP/out"
+          cd "$RUNNER_TEMP/out"
+          sha256sum --check --strict "portstamp-$VERSION-linux-x86_64.tar.gz.sha256"
+      # Only the two release assets travel to the publish job.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            ${{ runner.temp }}/out/portstamp-*-linux-x86_64.tar.gz
+            ${{ runner.temp }}/out/portstamp-*-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [guard, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # The release is attached to the tag the guard approved; the assets carry nothing else.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.guard.outputs.version }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd "$RUNNER_TEMP/assets"
+          assets=(portstamp-"$VERSION"-linux-x86_64.tar.gz portstamp-"$VERSION"-linux-x86_64.tar.gz.sha256)
+          if [[ $(ls -A | wc -l) -ne ${#assets[@]} ]]; then
+            echo "::error::unexpected files beside the release assets"
+            ls -A
+            exit 1
+          fi
+          sha256sum --check --strict "${assets[1]}"
+          gh release create "$TAG" --verify-tag --title "Portstamp $VERSION" \
+            --notes "Linux x86_64 application tarball for Portstamp $VERSION." \
+            "${assets[@]}"

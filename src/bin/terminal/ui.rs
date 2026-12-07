@@ -1,0 +1,527 @@
+use portstamp::protocol::{Coverage, terminal_text};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Clear, Paragraph};
+
+use super::model::{
+    App, Confirm, Row, Screen, coverage_label, coverage_short, display_width, disposition_label,
+    human_bytes, processing_label,
+};
+
+const ACCENT: Style = Style::new().add_modifier(Modifier::BOLD);
+const DIM: Style = Style::new().add_modifier(Modifier::DIM);
+const ALERT: Style = Style::new().add_modifier(Modifier::REVERSED);
+const FOOTER: u16 = 2;
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let header = (3 + u16::from(app.connection.is_some())).min(area.height.saturating_sub(FOOTER));
+    let [head, body, foot] = Layout::vertical([
+        Constraint::Length(header),
+        Constraint::Min(1),
+        Constraint::Length(FOOTER),
+    ])
+    .areas(area);
+    draw_header(frame, head, app);
+    match app.screen {
+        Screen::Intake => draw_intake(frame, body, app),
+        Screen::Review => draw_review(frame, body, app),
+        Screen::Active => draw_active(frame, body, app),
+        Screen::History => draw_history(frame, body, app),
+        Screen::Results => draw_results(frame, body, app),
+    }
+    draw_footer(frame, foot, app);
+    if let Some(confirm) = app.confirm {
+        draw_confirm(frame, area, confirm);
+    }
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
+    let mut lines = vec![
+        Line::styled(
+            fit(" PORTSTAMP  DEVELOPMENT / REPORT-ONLY", area.width),
+            ACCENT,
+        ),
+        Line::from(fit(
+            " local intake, staging, extraction and scan evidence",
+            area.width,
+        )),
+        Line::from(fit(" no release, no upload; report only", area.width)),
+    ];
+    if let Some(connection) = &app.connection {
+        let text = format!(" {connection} (r to retry)");
+        lines.push(Line::styled(fit(&text, area.width), ALERT));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let keys = match app.screen {
+        Screen::Intake => {
+            " arrows move/page  space select  a all  c clear  r refresh  enter review  h/q"
+        }
+        Screen::Review => " enter start job  esc back",
+        Screen::Active if app.active_is_terminal() => {
+            " o objects  e export receipt  h history  r refresh  q quit"
+        }
+        Screen::Active => " r refresh  c cancel  o objects  h history  q quit",
+        Screen::History => {
+            " up/down move  left/right page  r refresh  enter reattach  i intake  q quit"
+        }
+        Screen::Results => " arrows move/page  enter expand  d detail  e export  esc back  q quit",
+    };
+    let mut lines = vec![Line::from(fit(keys, area.width))];
+    let notice = app
+        .notice
+        .as_ref()
+        .or(app.results.notice.as_ref())
+        .or(app.active.notice.as_ref());
+    if let Some(notice) = notice {
+        lines.push(Line::styled(
+            fit(&format!(" {}", terminal_text(notice)), area.width),
+            ALERT,
+        ));
+    } else if let Some(connection) = &app.connection {
+        let text = format!(" jobd unreachable at {connection}; retrying");
+        lines.push(Line::styled(fit(&text, area.width), ALERT));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn draw_intake(frame: &mut Frame, area: Rect, app: &App) {
+    let intake = &app.intake;
+    let [title, capacity, missing, list] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    let page = if intake.offset > 0 {
+        format!("  from entry {}", intake.offset + 1)
+    } else {
+        String::new()
+    };
+    let more = if intake.more { "  more: right" } else { "" };
+    frame.render_widget(
+        Paragraph::new(fit(&format!(" intake{page}{more}"), title.width)),
+        title,
+    );
+    let text = format!(
+        " free {}  selected {} ({} files)  after staging {}",
+        human_bytes(intake.free_bytes),
+        human_bytes(app.selected_bytes()),
+        app.selected_count(),
+        human_bytes(intake.free_bytes.saturating_sub(app.selected_bytes()))
+    );
+    frame.render_widget(Paragraph::new(fit(&text, capacity.width)), capacity);
+    let warning = match app.intake_shortfall() {
+        Some(short) => {
+            let text = format!(
+                " selection exceeds free space by {}; staging will be refused",
+                human_bytes(short)
+            );
+            Line::styled(fit(&text, area.width), ALERT)
+        }
+        None => match app.running {
+            Some(job) => {
+                let text = format!(" job {job} is running; h history to follow it");
+                Line::styled(fit(&text, area.width), ACCENT)
+            }
+            None => Line::styled(
+                fit(" space check is a preview; jobd re-checks", area.width),
+                DIM,
+            ),
+        },
+    };
+    frame.render_widget(Paragraph::new(warning), missing);
+    if intake.entries.is_empty() {
+        frame.render_widget(Paragraph::new(" no entries; r to refresh"), list);
+        return;
+    }
+    let height = list.height as usize;
+    let start = page_start(intake.cursor, height);
+    let lines: Vec<Line> = intake
+        .entries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(height)
+        .map(|(i, entry)| {
+            let selected = intake.selected.contains(&entry.token);
+            let mark = if selected { "[x]" } else { "[ ]" };
+            let text = format!(
+                " {mark} {}  {}",
+                terminal_text(&entry.name),
+                human_bytes(entry.bytes)
+            );
+            let text = fit(&text, list.width);
+            let style = match (i == intake.cursor, selected) {
+                (true, _) => ALERT,
+                (false, true) => ACCENT,
+                (false, false) => Style::new(),
+            };
+            Line::styled(text, style)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), list);
+}
+
+fn draw_review(frame: &mut Frame, area: Rect, app: &App) {
+    let [title, hint, list] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    frame.render_widget(Paragraph::new(fit(" review selection", title.width)), title);
+    frame.render_widget(
+        Paragraph::new(fit(
+            " enter starts the job; esc returns to intake",
+            hint.width,
+        )),
+        hint,
+    );
+    let mut lines = vec![
+        Line::styled(
+            fit(
+                &format!(
+                    " {} files selected on this page, {} to stage",
+                    app.selected_count(),
+                    human_bytes(app.selected_bytes())
+                ),
+                list.width,
+            ),
+            ACCENT,
+        ),
+        Line::from(fit(
+            &format!(" free space {}", human_bytes(app.intake.free_bytes)),
+            list.width,
+        )),
+    ];
+    for entry in &app.intake.entries {
+        if app.intake.selected.contains(&entry.token) {
+            let text = format!(
+                "   {}  {}",
+                terminal_text(&entry.name),
+                human_bytes(entry.bytes)
+            );
+            lines.push(Line::from(fit(&text, list.width)));
+        }
+    }
+    if let Some(missing) = app.intake_shortfall() {
+        let text = format!(
+            " exceeds free space by {}; staging will be refused",
+            human_bytes(missing)
+        );
+        lines.push(Line::styled(fit(&text, list.width), ALERT));
+    }
+    frame.render_widget(Paragraph::new(lines), list);
+}
+
+fn draw_active(frame: &mut Frame, area: Rect, app: &App) {
+    let mut lines = vec![Line::from(fit(
+        &format!(" active job {}", app.active.job),
+        area.width,
+    ))];
+    match &app.active.summary {
+        Some(summary) if summary.job == app.active.job => {
+            lines.push(Line::from(format!(
+                " processing  {}",
+                processing_label(summary.processing)
+            )));
+            if summary.processing.terminal() {
+                lines.push(Line::styled(
+                    " this job is finished; its state is final",
+                    ACCENT,
+                ));
+            }
+            lines.push(Line::from(format!(
+                " coverage    {}",
+                coverage_label(summary.coverage)
+            )));
+            lines.push(Line::from(format!(
+                " disposition {}",
+                disposition_label(summary.disposition)
+            )));
+            if summary.total > 0 {
+                let bar_width = (area.width as usize).saturating_sub(16).max(4);
+                let ratio = (summary.done as f64 / summary.total as f64).min(1.0);
+                let filled = (ratio * bar_width as f64).round() as usize;
+                lines.push(Line::from(format!(
+                    " progress    [{}{}] {}/{}",
+                    "#".repeat(filled.min(bar_width)),
+                    ".".repeat(bar_width.saturating_sub(filled)),
+                    summary.done,
+                    summary.total
+                )));
+            }
+            if !summary.detail.is_empty() {
+                lines.push(Line::from(format!(
+                    " detail      {}",
+                    terminal_text(&summary.detail)
+                )));
+            }
+            match app.active.last_seen {
+                Some(seen) if seen.elapsed().as_secs() < 5 => {
+                    lines.push(Line::styled(
+                        format!(" last checked {}s ago", seen.elapsed().as_secs()),
+                        DIM,
+                    ));
+                }
+                _ => lines.push(Line::styled(
+                    " status is stale; jobd may be unreachable",
+                    ALERT,
+                )),
+            }
+        }
+        Some(_) => lines.push(Line::from(" waiting for this job's status")),
+        None => lines.push(Line::from(" waiting for jobd status")),
+    }
+    if let Some(job) = app.running
+        && job != app.active.job
+    {
+        let text = format!(" job {job} is running now; h history to follow it");
+        lines.push(Line::styled(fit(&text, area.width), DIM));
+    }
+    if let Some(error) = &app.active.error {
+        lines.push(Line::styled(
+            format!(" error {}", terminal_text(error)),
+            ALERT,
+        ));
+    }
+    if app.active_is_terminal() {
+        lines.push(Line::from(""));
+        lines.push(Line::styled(
+            " o opens the object tree; e exports the receipt",
+            ACCENT,
+        ));
+        lines.push(Line::styled(" a report is not a release", ACCENT));
+        lines.push(Line::styled(" history reattaches this job later", DIM));
+    }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_line(line, area.width))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn draw_history(frame: &mut Frame, area: Rect, app: &App) {
+    let [title, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    let page = if app.history.offset > 0 {
+        format!("  from job {}", app.history.offset + 1)
+    } else {
+        String::new()
+    };
+    let more = if app.history.more {
+        "  more: right"
+    } else {
+        ""
+    };
+    let heading = format!(" job history{page}{more}");
+    frame.render_widget(Paragraph::new(fit(&heading, title.width)), title);
+    if app.history.jobs.is_empty() {
+        frame.render_widget(Paragraph::new(" no jobs recorded; r to refresh"), list);
+        return;
+    }
+    let height = list.height as usize;
+    let start = page_start(app.history.cursor, height);
+    let lines: Vec<Line> = app
+        .history
+        .jobs
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(height)
+        .map(|(i, job)| {
+            let text = format!(
+                " {}  {}  {}  {}  {}",
+                job.job,
+                processing_label(job.processing),
+                coverage_short(job.coverage),
+                disposition_label(job.disposition),
+                terminal_text(&job.detail)
+            );
+            let text = fit(&text, list.width);
+            let style = if i == app.history.cursor {
+                ALERT
+            } else {
+                Style::new()
+            };
+            Line::styled(text, style)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), list);
+}
+
+fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
+    let [title, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    let page = if app.results.offset > 0 {
+        format!("  from object {}", app.results.offset + 1)
+    } else {
+        String::new()
+    };
+    let more = if app.results.more {
+        "  more: right"
+    } else {
+        ""
+    };
+    let heading = format!(" objects of job {}{page}{more}", app.results.job);
+    let rows = app.visible_rows();
+    if rows.is_empty() {
+        frame.render_widget(Paragraph::new(fit(&heading, title.width)), title);
+        frame.render_widget(Paragraph::new(" no objects recorded"), body);
+        return;
+    }
+    let detail = app.results.detail.then(|| app.current_row()).flatten();
+    let detail_height = detail.as_ref().map_or(0, |row| {
+        4 + u16::try_from(row.object.hold_reasons.len()).unwrap_or(u16::MAX - 4)
+    });
+    let [list, detail_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(detail_height)]).areas(body);
+    let height = list.height as usize;
+    let total = rows.len();
+    let cursor = app.results.cursor.min(total - 1);
+    let start = page_start(cursor, height);
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(height)
+        .map(|(pos, row)| {
+            let object = row.object;
+            let name = object.ancestry.last().map(String::as_str).unwrap_or("");
+            let marker = match (row.container, row.collapsed) {
+                (false, _) => " ",
+                (true, true) => "+",
+                (true, false) => "-",
+            };
+            let text = format!(
+                " {}{}{} {}  {}  {}  {}",
+                "  ".repeat(row.depth),
+                marker,
+                if row.container { "/" } else { "" },
+                terminal_text(name),
+                human_bytes(object.bytes),
+                coverage_short(object.coverage),
+                terminal_text(&object.detail)
+            );
+            let text = fit(&text, list.width);
+            let style = if pos == cursor {
+                ALERT
+            } else if object.coverage != Coverage::CompleteConfiguredInspection {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            Line::styled(text, style)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), list);
+    if let Some(row) = detail {
+        draw_detail(frame, detail_area, row, app.results.job);
+    }
+    let position = format!("row {}/{} ", cursor + 1, total);
+    let x = title.right().saturating_sub(display_width(&position));
+    frame.render_widget(
+        Paragraph::new(fit(&heading, x.saturating_sub(title.x))),
+        title,
+    );
+    frame.render_widget(
+        Paragraph::new(position),
+        Rect {
+            x,
+            width: title.right() - x,
+            ..title
+        },
+    );
+}
+
+fn draw_detail(frame: &mut Frame, area: Rect, row: Row<'_>, job: i64) {
+    let object = row.object;
+    let mut path = format!("job {job}");
+    for part in &object.ancestry {
+        path.push('/');
+        path.push_str(&terminal_text(part));
+    }
+    let mut lines = vec![
+        Line::from(fit(&format!(" path {path}"), area.width)),
+        Line::from(fit(
+            &format!(
+                " bytes {}  coverage {}",
+                object.bytes,
+                coverage_label(object.coverage)
+            ),
+            area.width,
+        )),
+        Line::from(fit(
+            &format!(" sha256 {}", terminal_text(&object.sha256)),
+            area.width,
+        )),
+        Line::from(fit(
+            &format!(" detail {}", terminal_text(&object.detail)),
+            area.width,
+        )),
+    ];
+    lines.extend(
+        object
+            .hold_reasons
+            .iter()
+            .map(|reason| Line::from(fit(&format!(" held: {}", reason.label()), area.width))),
+    );
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// First visible index for a cursor, so the selected row stays on screen without scrolling a
+/// short list off the top.
+fn page_start(cursor: usize, height: usize) -> usize {
+    cursor.checked_div(height).unwrap_or(0) * height
+}
+
+fn fit_line(line: Line<'_>, width: u16) -> Line<'_> {
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    Line::styled(fit(&text, width), line.style)
+}
+
+fn fit(text: &str, width: u16) -> String {
+    if display_width(text) <= width {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut used = 0;
+    for c in text.chars() {
+        let w = if c.is_ascii() { 1 } else { 2 };
+        if used + w > width {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out
+}
+
+fn draw_confirm(frame: &mut Frame, area: Rect, confirm: Confirm) {
+    let text = match confirm {
+        Confirm::CancelJob => "Cancel this job? y/n",
+        Confirm::StartJob => "Start the job for the selected files? y/n",
+    };
+    let width = (display_width(text) + 2).min(area.width);
+    let height = 3.min(area.height);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(fit(&format!(" {text}"), width)).style(ALERT),
+        popup,
+    );
+}

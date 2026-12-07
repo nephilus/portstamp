@@ -1,0 +1,281 @@
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+use portstamp::protocol::{Coverage, Disposition, IntakeEntry, JobSummary, ObjectRow, Processing};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Intake,
+    Review,
+    Active,
+    History,
+    Results,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    CancelJob,
+    StartJob,
+}
+
+pub struct Intake {
+    pub entries: Vec<IntakeEntry>,
+    pub more: bool,
+    pub free_bytes: u64,
+    /// Non-original reserve reported by jobd, so the preview matches daemon admission.
+    pub reserve_bytes: u64,
+    pub offset: u32,
+    pub cursor: usize,
+    pub selected: BTreeSet<String>,
+}
+
+pub struct Active {
+    pub job: i64,
+    pub summary: Option<JobSummary>,
+    pub last_seen: Option<Instant>,
+    pub notice: Option<String>,
+    pub error: Option<String>,
+}
+
+pub struct History {
+    pub jobs: Vec<JobSummary>,
+    pub more: bool,
+    pub offset: u32,
+    pub cursor: usize,
+}
+
+pub struct Results {
+    pub job: i64,
+    pub rows: Vec<ObjectRow>,
+    pub more: bool,
+    pub offset: u32,
+    pub requested: u32,
+    pub cursor: usize,
+    pub collapsed: BTreeSet<Vec<String>>,
+    pub detail: bool,
+    pub notice: Option<String>,
+}
+
+pub struct App {
+    pub screen: Screen,
+    pub quit: bool,
+    pub intake: Intake,
+    pub active: Active,
+    pub history: History,
+    pub results: Results,
+    pub confirm: Option<Confirm>,
+    pub notice: Option<String>,
+    pub connection: Option<String>,
+    /// Newest job still being processed, from `Active` discovery; not the tracked job's state.
+    pub running: Option<i64>,
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self {
+            screen: Screen::Intake,
+            quit: false,
+            intake: Intake {
+                entries: Vec::new(),
+                more: false,
+                free_bytes: 0,
+                reserve_bytes: 0,
+                offset: 0,
+                cursor: 0,
+                selected: BTreeSet::new(),
+            },
+            active: Active {
+                job: 0,
+                summary: None,
+                last_seen: None,
+                notice: None,
+                error: None,
+            },
+            history: History {
+                jobs: Vec::new(),
+                more: false,
+                offset: 0,
+                cursor: 0,
+            },
+            results: Results {
+                job: 0,
+                rows: Vec::new(),
+                more: false,
+                offset: 0,
+                requested: 0,
+                cursor: 0,
+                collapsed: BTreeSet::new(),
+                detail: false,
+                notice: None,
+            },
+            confirm: None,
+            notice: None,
+            connection: None,
+            running: None,
+        }
+    }
+
+    /// Bytes of the visible page that are selected. Entries selected on another page are not
+    /// counted; jobd re-checks capacity against the full selection.
+    pub fn selected_bytes(&self) -> u64 {
+        self.intake
+            .entries
+            .iter()
+            .filter(|e| self.intake.selected.contains(&e.token))
+            .map(|e| e.bytes)
+            .sum()
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.intake
+            .entries
+            .iter()
+            .filter(|e| self.intake.selected.contains(&e.token))
+            .count()
+    }
+
+    /// The free space reported is the custody filesystem, which must hold the originals plus the
+    /// reserve jobd enforces (expansion allowance, one scan-limit chunk and fixed headroom), so
+    /// the preview uses the daemon's configured reserve rather than a local default.
+    pub fn intake_shortfall(&self) -> Option<u64> {
+        let need = self
+            .selected_bytes()
+            .saturating_add(self.intake.reserve_bytes);
+        need.checked_sub(self.intake.free_bytes)
+            .filter(|gap| *gap > 0)
+    }
+
+    pub fn open_active(&mut self, job: i64) {
+        self.active = Active {
+            job,
+            summary: None,
+            last_seen: None,
+            notice: None,
+            error: None,
+        };
+        self.screen = Screen::Active;
+    }
+
+    pub fn open_results(&mut self, job: i64) {
+        self.results = Results {
+            job,
+            rows: Vec::new(),
+            more: false,
+            offset: 0,
+            requested: 0,
+            cursor: 0,
+            collapsed: BTreeSet::new(),
+            detail: false,
+            notice: None,
+        };
+        self.screen = Screen::Results;
+    }
+
+    pub fn visible_rows(&self) -> Vec<Row<'_>> {
+        let mut out = Vec::new();
+        let mut hidden: Option<Vec<String>> = None;
+        for row in &self.results.rows {
+            if let Some(prefix) = &hidden {
+                if row.ancestry.starts_with(prefix) {
+                    continue;
+                }
+                hidden = None;
+            }
+            let container = row.ancestry.last().is_some_and(|name| !name.ends_with('/'));
+            let collapsed = self.results.collapsed.contains(&row.ancestry);
+            if collapsed {
+                hidden = Some(row.ancestry.clone());
+            }
+            out.push(Row {
+                depth: row.ancestry.len().saturating_sub(1),
+                container,
+                collapsed,
+                object: row,
+            });
+        }
+        out
+    }
+
+    pub fn current_row(&self) -> Option<Row<'_>> {
+        let rows = self.visible_rows();
+        rows.get(self.results.cursor).copied()
+    }
+
+    pub fn active_is_terminal(&self) -> bool {
+        self.active
+            .summary
+            .as_ref()
+            .is_some_and(|s| s.processing.terminal())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Row<'a> {
+    pub depth: usize,
+    pub container: bool,
+    pub collapsed: bool,
+    pub object: &'a ObjectRow,
+}
+
+pub fn coverage_label(c: Coverage) -> &'static str {
+    match c {
+        Coverage::CompleteConfiguredInspection => "COMPLETE_CONFIGURED_INSPECTION",
+        Coverage::Partial => "PARTIAL",
+        Coverage::Opaque => "OPAQUE",
+        Coverage::Unprocessed => "UNPROCESSED",
+    }
+}
+
+pub fn coverage_short(c: Coverage) -> &'static str {
+    match c {
+        Coverage::CompleteConfiguredInspection => "COMPLETE",
+        Coverage::Partial => "PARTIAL",
+        Coverage::Opaque => "OPAQUE",
+        Coverage::Unprocessed => "UNPROCESSED",
+    }
+}
+
+pub fn disposition_label(d: Disposition) -> &'static str {
+    match d {
+        Disposition::Held => "HELD",
+        Disposition::AwaitingAuthorization => "AWAITING_AUTHORIZATION",
+    }
+}
+
+pub fn processing_label(p: Processing) -> &'static str {
+    match p {
+        Processing::Selected => "selected",
+        Processing::Staging => "staging",
+        Processing::Staged => "staged",
+        Processing::Extracting => "extracting",
+        Processing::Extracted => "extracted",
+        Processing::Frozen => "frozen",
+        Processing::Scanning => "scanning",
+        Processing::Reported => "reported",
+        Processing::Failed => "failed",
+        Processing::Cancelled => "cancelled",
+    }
+}
+
+pub fn processing_active(p: Processing) -> bool {
+    !p.terminal()
+}
+
+pub fn display_width(text: &str) -> u16 {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}

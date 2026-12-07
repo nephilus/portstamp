@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy --no-self-update
+      - run: cargo +1.88.0 fmt --all --check
+      - run: cargo +1.88.0 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.88.0 test --locked --all-targets
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install runner dependencies
+        run: |
+          source .github/ci/pinned-tools.sh
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends "${APT_TOOLS[@]}"
+          # On this disposable runner, allow bubblewrap's unprivileged user namespaces.
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          scanner=$(mktemp -d /tmp/portstamp-ci-clamav.XXXXXX)
+          chmod 0755 "$scanner"
+          install_clamav "$scanner"
+      - run: rustup toolchain install 1.88.0 --profile minimal --no-self-update
+      - run: cargo +1.88.0 build --locked --bins
+      - name: Scan pipeline and waiver proofs
+        run: |
+          unshare --user --map-current-user --net /usr/bin/python3 -B tests/pipeline.py
+          unshare --user --map-current-user --net /usr/bin/python3 -B tests/waiver.py
+      - name: Approver console and separate account proof
+        run: |
+          # Use numeric UIDs on the ephemeral runner, without creating accounts or using runner subuids.
+          sudo --preserve-env=PORTSTAMP_CLAMSCAN,PORTSTAMP_CLAMD,PORTSTAMP_LIB_DIR \
+            unshare --net /usr/bin/python3 -B tests/approval.py --roles
