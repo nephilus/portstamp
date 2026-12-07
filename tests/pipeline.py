@@ -471,7 +471,16 @@ def prove_scan_policy(daemon):
     receipt = daemon.export(status['job'])
     [extraction] = receipt['extraction']
     assert extraction['objects'] == 2 and not extraction['issues'], extraction
-    wrapper, first, second = receipt['objects']
+    assert len(receipt['objects']) == 3, receipt['objects']
+    by_ancestry = {tuple(obj['ancestry']): obj for obj in receipt['objects']}
+    assert set(by_ancestry) == {
+        ('large-with-small-members.zip',),
+        ('large-with-small-members.zip', 'first.bin'),
+        ('large-with-small-members.zip', 'second.bin'),
+    }, by_ancestry
+    wrapper = by_ancestry[('large-with-small-members.zip',)]
+    first = by_ancestry[('large-with-small-members.zip', 'first.bin')]
+    second = by_ancestry[('large-with-small-members.zip', 'second.bin')]
     assert wrapper['scan_mode'] == 'skipped_oversized_container', wrapper
     assert_intact(first, source[:40000])
     assert_intact(second, source[40000:80000])
