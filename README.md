@@ -61,7 +61,7 @@ installation before the first real release.
 
 ## USB media broker (phase 2)
 
-`portstamp-mediad` is a separate, privileged media broker. It ships in the 0.1.3 release archive
+`portstamp-mediad` is a separate, privileged media broker. It ships in the release archive
 and runs as its own service alongside jobd. jobd defaults its socket to
 `/run/portstamp/mediad/mediad.sock` and never touches USBGuard itself.
 
@@ -86,8 +86,8 @@ capability limits, USBGuard baseline) lives in the `portstamp-bootc` repository.
 Verify and unpack the two downloaded assets together:
 
 ```sh
-sha256sum --check portstamp-0.1.3-linux-x86_64.tar.gz.sha256
-tar -xzf portstamp-0.1.3-linux-x86_64.tar.gz
+sha256sum --check portstamp-0.1.4-linux-x86_64.tar.gz.sha256
+tar -xzf portstamp-0.1.4-linux-x86_64.tar.gz
 ```
 
 The checksum detects corruption; it does not authenticate an offline update. Establish the source of the expected checksum before moving the package to a disconnected host.
@@ -119,9 +119,9 @@ Install [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/release
 ```sh
 cargo fetch --locked
 cargo build --locked --release --bins
-scripts/package-release.sh 0.1.3 target dist
+scripts/package-release.sh 0.1.4 target dist
 ```
 
-`cargo fetch --locked` resolves the whole lockfile, including packages that are not built on Linux, because the offline license collection reads every locked package. Use the version in `Cargo.toml`. The script packages the seven executables and notices, then checks the archive and runs the extracted binaries without requiring a scanner. For GitHub publishing, push an annotated tag such as `v0.1.3` on a commit reachable from `main`. The release workflow checks the tag and `Cargo.lock` against `Cargo.toml`, runs CI, and publishes the archive and checksum only after the checks pass.
+`cargo fetch --locked` resolves the whole lockfile, including packages that are not built on Linux, because the offline license collection reads every locked package. Use the version in `Cargo.toml`. The script packages the seven executables and notices, then checks the archive and runs the extracted binaries without requiring a scanner. For GitHub publishing, push an annotated tag such as `v0.1.4` on a commit reachable from `main`. The release workflow checks the tag and `Cargo.lock` against `Cargo.toml`, runs CI, and publishes the archive and checksum only after the checks pass.
 
 Portstamp is licensed under [Apache-2.0](LICENSE). The archive also includes notices for bundled dependencies.

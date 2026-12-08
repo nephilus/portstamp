@@ -466,7 +466,7 @@ def prove_roles(root):
         stranger = service
         for cmd, fields in (('Intake', {'offset': 0}), ('WaiverQueue', {'offset': 0})):
             reply = call_as(path, stranger, gid, cmd, **fields)
-            assert 'neither the operator nor the approver' in reply.get('Error', ''), reply
+            assert reply.get('Error', '').startswith('not permitted:'), reply
         print('PASS: the approver sees only the pending queue; every operator request and an '
               'unconfigured uid are refused', flush=True)
 
