@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use portstamp::protocol::{Coverage, Disposition, IntakeEntry, JobSummary, ObjectRow, Processing};
+use portstamp::protocol::{
+    Coverage, Disposition, IntakeEntry, JobSummary, ObjectRow, Processing, terminal_text,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -139,6 +141,11 @@ pub struct Results {
     pub notice: Option<String>,
 }
 
+pub struct Audit {
+    pub status: Option<portstamp::audit::AuditStatus>,
+    pub last_seen: Option<Instant>,
+}
+
 pub struct App {
     pub screen: Screen,
     pub quit: bool,
@@ -153,6 +160,9 @@ pub struct App {
     pub running: Option<i64>,
     /// The operator release-authorization screen's state.
     pub release: Release,
+    /// The appliance-wide audit state. Visible in every screen; a hold blocks start, export and
+    /// delivery in jobd regardless of what this console shows.
+    pub audit: Audit,
 }
 
 impl App {
@@ -198,6 +208,10 @@ impl App {
             connection: None,
             running: None,
             release: Release::new(0),
+            audit: Audit {
+                status: None,
+                last_seen: None,
+            },
         }
     }
 
@@ -290,6 +304,27 @@ impl App {
     pub fn current_row(&self) -> Option<Row<'_>> {
         let rows = self.visible_rows();
         rows.get(self.results.cursor).copied()
+    }
+
+    /// A one-line reason work is currently withheld, for screens that would otherwise send it.
+    /// This is the console's explanation, not the enforcement: jobd gates every effect.
+    pub fn audit_refusal(&self) -> Option<String> {
+        let status = self.audit.status.as_ref()?;
+        if !status.blocked() {
+            return None;
+        }
+        if let Some(hold) = &status.hold {
+            return Some(format!(
+                "audit hold {} ({}): work is stopped until authenticated ST clearance",
+                hold.id,
+                terminal_text(&hold.reason)
+            ));
+        }
+        Some(format!(
+            "audit health is {}: {}",
+            status.state.as_str(),
+            terminal_text(&status.reason)
+        ))
     }
 
     pub fn active_is_terminal(&self) -> bool {

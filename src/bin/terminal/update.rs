@@ -99,6 +99,10 @@ fn start(app: &mut App, client: &mut Client) {
     if selected.is_empty() {
         return;
     }
+    if let Some(reason) = app.audit_refusal() {
+        app.notice = Some(format!("start withheld: {reason}"));
+        return;
+    }
     app.notice = None;
     client.send(Request::Start { selected });
 }
@@ -138,6 +142,10 @@ fn active(app: &mut App, client: &mut Client, key: KeyEvent) {
                 .as_ref()
                 .is_some_and(|s| s.processing == Processing::Reported) =>
         {
+            if let Some(reason) = app.audit_refusal() {
+                app.active.notice = Some(format!("export withheld: {reason}"));
+                return;
+            }
             app.active.notice = None;
             client.send(Request::Export {
                 job: app.active.job,
@@ -260,6 +268,10 @@ fn results(app: &mut App, client: &mut Client, key: KeyEvent) {
         }
         KeyCode::Char('d') => app.results.detail = !app.results.detail,
         KeyCode::Char('e') => {
+            if let Some(reason) = app.audit_refusal() {
+                app.results.notice = Some(format!("export withheld: {reason}"));
+                return;
+            }
             app.results.notice = None;
             client.send(Request::Export {
                 job: app.results.job,
@@ -463,6 +475,11 @@ fn advance_to_secret(app: &mut App) {
 }
 
 fn submit_delivery(app: &mut App, client: &mut Client) {
+    if let Some(reason) = app.audit_refusal() {
+        app.release.notice = Some(format!("delivery withheld: {reason}"));
+        app.release.stage = ReleaseStage::Status;
+        return;
+    }
     let username = app.release.username.trim().to_owned();
     if username.is_empty() {
         app.release.credential_field = CredentialField::Username;
@@ -521,6 +538,11 @@ fn push_masked(app: &mut App, text: &str) {
 }
 
 fn submit_release(app: &mut App, client: &mut Client) {
+    if let Some(reason) = app.audit_refusal() {
+        app.release.notice = Some(format!("release request withheld: {reason}"));
+        app.release.stage = ReleaseStage::Form;
+        return;
+    }
     if app.release.destination.trim().is_empty() || app.release.justification.trim().is_empty() {
         app.release.notice = Some("a destination and justification are required".into());
         return;
@@ -639,6 +661,10 @@ pub fn apply(
                 app.active.error = Some(format!("jobd has no record of job {}", app.active.job));
             }
         },
+        (ReplyKind::Audit, Reply::Audit(status)) => {
+            app.audit.status = Some(status);
+            app.audit.last_seen = Some(std::time::Instant::now());
+        }
         (ReplyKind::History, Reply::History { jobs, more }) => {
             app.history.jobs = jobs;
             app.history.more = more;
@@ -744,6 +770,7 @@ pub fn apply(
                     app.active.notice = Some(notice.clone());
                     app.results.notice = Some(notice);
                 }
+                ReplyKind::Audit => {}
                 _ => app.notice = Some(message),
             }
         }

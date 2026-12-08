@@ -22,6 +22,17 @@ pub struct Run {
 
 const DETAIL_LIMIT: usize = 512;
 
+/// The result of one scan run. A paused run keeps its job non-terminal; completed object records
+/// already collected are inserted so they survive a crash, while the interrupted unit is never
+/// recorded as inspected.
+pub enum ScanRun {
+    Outcome(Box<Outcome>),
+    Paused {
+        hold: crate::ledger::AuditHold,
+        detail: String,
+    },
+}
+
 /// Scan independent frozen objects concurrently, then scan oversized leaves serially.
 /// Only the coordinator writes to the ledger.
 pub fn run(
@@ -29,11 +40,18 @@ pub fn run(
     ledger: &mut crate::ledger::Ledger,
     run: &Run,
     cancel: &crate::worker::Control,
+    audit: &crate::audit::Monitor,
     timings: &Timings,
-) -> Result<Outcome> {
+) -> Result<ScanRun> {
     let definitions_clock = timings.start();
+    if let Some(pause) = paused(config, ledger, audit, "the scan boundary")? {
+        return Ok(pause);
+    }
     let scanner = Scanner::open(config)?;
     timings.emit("definitions_snapshot", definitions_clock);
+    if let Some(pause) = paused(config, ledger, audit, "the definitions snapshot")? {
+        return Ok(pause);
+    }
     let effective = EffectiveConfig::capture(config, &scanner.snapshot);
     let describe = scanner.describe(config.scan_workers);
     let mut tally = Tally::default();
@@ -42,7 +60,7 @@ pub fn run(
     // every scan worker, even when one worker drains the queue before another, so both daemons
     // are started here and outlive the workers that use them.
     if config.clamd.is_some()
-        && !cancel.cancelled()
+        && !cancel.interrupted()
         && plan
             .intact
             .iter()
@@ -56,7 +74,7 @@ pub fn run(
     // startup failure is recorded once and every range in the job reports it rather than
     // falling back to another backend. It is not started when no leaf is oversized, and not
     // when the job was cancelled before dispatch.
-    if !cancel.cancelled() && !plan.chunked.is_empty() {
+    if !cancel.interrupted() && !plan.chunked.is_empty() {
         let engine_clock = timings.start();
         scanner.prepare_chunks(cancel.flag());
         timings.emit("chunk_engine_startup", engine_clock);
@@ -69,6 +87,11 @@ pub fn run(
     let scan_clock = timings.start();
     let mut records = Vec::new();
     let mut record_result = |item: Item, (evidence, failed): (ScanEvidence, bool)| -> Result<()> {
+        // A unit that was in flight when the stop arrived is not this attempt's evidence. The
+        // caller returns a paused run instead, and the unit is rerun from its beginning later.
+        if cancel.interrupted() {
+            return Ok(());
+        }
         let file = item.file;
         if failed && item.object_id == 0 {
             tally.unprocessed += 1;
@@ -96,11 +119,11 @@ pub fn run(
                 thread::Builder::new()
                     .name("scan-intact".into())
                     .spawn_scoped(scope, move || {
-                        while !cancel.cancelled() {
+                        while !cancel.interrupted() {
                             let item = pending.lock().expect("scan queue lock").pop_front();
                             let Some(item) = item else { break };
                             let evidence = inspect(scanner, &item, cancel);
-                            if tx.send((item, evidence)).is_err() {
+                            if cancel.interrupted() || tx.send((item, evidence)).is_err() {
                                 break;
                             }
                         }
@@ -108,7 +131,7 @@ pub fn run(
             }
             drop(tx);
             for (item, evidence) in rx {
-                if !cancel.cancelled() {
+                if !cancel.interrupted() {
                     record_result(item, evidence)?;
                 }
             }
@@ -116,11 +139,11 @@ pub fn run(
         })?;
     } else {
         for item in plan.intact {
-            if cancel.cancelled() {
+            if cancel.interrupted() {
                 break;
             }
             let evidence = inspect(&scanner.shared, &item, cancel);
-            if !cancel.cancelled() {
+            if !cancel.interrupted() {
                 record_result(item, evidence)?;
             }
         }
@@ -128,11 +151,11 @@ pub fn run(
     // Oversized leaves are chunked serially: one range at a time through the job's chunk
     // backend, which is the chunk daemon when the operator opted into clamd.
     for item in plan.chunked {
-        if cancel.cancelled() {
+        if cancel.interrupted() {
             break;
         }
         let evidence = inspect(&scanner.shared, &item, cancel);
-        if !cancel.cancelled() {
+        if !cancel.interrupted() {
             record_result(item, evidence)?;
         }
     }
@@ -140,7 +163,22 @@ pub fn run(
     scanner.emit_scan_timings(run.job);
     if cancel.cancelled() {
         timings.emit("scan", scan_clock);
-        return Ok(cancelled(&scanner, effective));
+        return Ok(ScanRun::Outcome(Box::new(cancelled(&scanner, effective))));
+    }
+    if cancel.interrupted() {
+        timings.emit("scan", scan_clock);
+        // Completed records above stay durable. The active unit was dropped by the interruption
+        // guard, is not recorded as inspected, and will be rerun from its beginning only after
+        // the hold below is cleared.
+        return match crate::audit::gate(config, ledger, Some(audit))? {
+            crate::audit::Gate::Paused { hold } => Ok(ScanRun::Paused {
+                hold,
+                detail: "the active scan unit was interrupted before it completed".into(),
+            }),
+            crate::audit::Gate::Proceed => {
+                anyhow::bail!("scan stopped without a recordable audit hold")
+            }
+        };
     }
     // Freshness is decided here, after the scan, not when the snapshot was captured.
     let (decision, reasons) = scanner.decision();
@@ -153,7 +191,24 @@ pub fn run(
         decision,
     );
     timings.emit("scan", scan_clock);
-    Ok(outcome)
+    Ok(ScanRun::Outcome(Box::new(outcome)))
+}
+
+/// Checks live audit health at a scan boundary. A pause is recorded only when the source or a
+/// durable hold actually stops work, never as a generic failure.
+fn paused(
+    config: &Config,
+    ledger: &mut crate::ledger::Ledger,
+    audit: &crate::audit::Monitor,
+    detail: &str,
+) -> Result<Option<ScanRun>> {
+    Ok(match crate::audit::gate(config, ledger, Some(audit))? {
+        crate::audit::Gate::Proceed => None,
+        crate::audit::Gate::Paused { hold } => Some(ScanRun::Paused {
+            hold,
+            detail: detail.into(),
+        }),
+    })
 }
 
 /// One inspection the job still has to dispatch: the original of a selected file, or one frozen

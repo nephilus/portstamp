@@ -64,9 +64,16 @@ fn with_terminal(paste: bool, run: impl FnOnce(&mut Console) -> io::Result<()>) 
 
 fn event_loop(app: &mut App, client: &mut Client, terminal: &mut Console) -> io::Result<()> {
     let mut last_status = std::time::Instant::now();
+    // Ask immediately, then once a second, so a warning or hold is visible even on an idle
+    // screen. jobd still enforces every effect; this only drives the console banner.
+    let mut last_audit = last_status - Duration::from_secs(10);
     while !app.quit {
         while let Some(answer) = client.try_recv() {
             apply(app, client, answer.kind, answer.result);
+        }
+        if client.pending() == 0 && last_audit.elapsed() >= Duration::from_secs(1) {
+            last_audit = std::time::Instant::now();
+            client.send(Request::Audit);
         }
         if poll_due(app) && client.pending() == 0 && last_status.elapsed() >= STATUS_INTERVAL {
             last_status = std::time::Instant::now();

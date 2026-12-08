@@ -188,6 +188,9 @@ mod tests {
             mediad_socket: portstamp::mediad::DEFAULT_SOCKET.into(),
             uploader_socket: portstamp::uploader::DEFAULT_SOCKET.into(),
             uploader_uid: None,
+            audit_health: None,
+            audit_trust: None,
+            st_uid: None,
             benchmark_timings: false,
             roles: None,
         }

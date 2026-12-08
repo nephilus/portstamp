@@ -133,6 +133,23 @@ pub struct Options {
     /// non-root account from --operator-uid and from the daemon's own account.
     #[arg(long, value_name = "UID", requires_all = ["operator_uid", "waiver_trust"])]
     pub approver_uid: Option<u32>,
+    /// The host-published audit-health source. Absolute path to the JSON record written
+    /// atomically by the audit publisher. Missing, stale, malformed, other-boot or critical
+    /// records record a durable hold and stop staging, scanning and publication. The packaged
+    /// launcher always passes this; omitting it is a visible development shape, but it never
+    /// clears a hold recorded earlier.
+    #[arg(long, value_name = "PATH")]
+    pub audit_health: Option<PathBuf>,
+    /// Pinned ST Ed25519 public key used only to verify audit-hold clearances. JSON object with
+    /// exactly `st` and `public_key_pem`. Requires --audit-health.
+    #[arg(long, value_name = "PATH", requires = "audit_health")]
+    pub audit_trust: Option<PathBuf>,
+    /// The dedicated ST account allowed to import a signed audit-hold clearance. Requires
+    /// --audit-trust, and must be a different non-root account from the operator, approver,
+    /// uploader and daemon. Without it, only the daemon account can import in the single-account
+    /// development shape; either way the pinned signature is required.
+    #[arg(long, value_name = "UID", requires = "audit_trust")]
+    pub st_uid: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -163,6 +180,13 @@ pub struct Config {
     pub uploader_socket: PathBuf,
     /// The account allowed to act as the release uploader; never the operator or approver.
     pub uploader_uid: Option<u32>,
+    /// The host-published audit-health source. `None` is the visible development shape; a
+    /// durable hold recorded earlier still blocks work.
+    pub audit_health: Option<PathBuf>,
+    /// The pinned ST key for audit-hold clearances.
+    pub audit_trust: Option<PathBuf>,
+    /// The dedicated ST account allowed to import a clearance.
+    pub st_uid: Option<u32>,
     pub benchmark_timings: bool,
     /// Present only when both `--operator-uid` and `--approver-uid` were given; otherwise the
     /// daemon keeps the single-account legacy behaviour.
@@ -291,6 +315,36 @@ impl Options {
                 bail!("--uploader-uid must be a different account from the operator and approver");
             }
         }
+        if let Some(path) = &self.audit_health
+            && !path.is_absolute()
+        {
+            bail!("--audit-health must be an absolute path");
+        }
+        if let Some(path) = &self.audit_trust
+            && !path.is_absolute()
+        {
+            bail!("--audit-trust must be an absolute path");
+        }
+        if let Some(st) = self.st_uid {
+            if roles.is_none() {
+                bail!(
+                    "--st-uid requires the two-account workflow (--operator-uid and --approver-uid)"
+                );
+            }
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            if st == 0 || st == euid {
+                bail!("--st-uid must not be root or the daemon's own uid {euid}");
+            }
+            if let Some(roles) = roles
+                && (st == roles.operator || st == roles.approver)
+            {
+                bail!("--st-uid must be a different account from the operator and approver");
+            }
+            if self.uploader_uid == Some(st) {
+                bail!("--st-uid must be a different account from the uploader");
+            }
+        }
         Ok(Config {
             socket: self.socket,
             intake: self.intake,
@@ -319,6 +373,9 @@ impl Options {
             mediad_socket: self.mediad_socket,
             uploader_socket: self.uploader_socket,
             uploader_uid: self.uploader_uid,
+            audit_health: self.audit_health,
+            audit_trust: self.audit_trust,
+            st_uid: self.st_uid,
             benchmark_timings: self.benchmark_timings,
             roles,
         })
@@ -388,6 +445,9 @@ mod tests {
             mediad_socket: portstamp::mediad::DEFAULT_SOCKET.into(),
             uploader_socket: portstamp::uploader::DEFAULT_SOCKET.into(),
             uploader_uid: None,
+            audit_health: None,
+            audit_trust: None,
+            st_uid: None,
             benchmark_timings: false,
             operator_uid: None,
             approver_uid: None,
@@ -579,5 +639,18 @@ mod tests {
         .validate()
         .expect("overlap below the chunk");
         assert_eq!(config.chunk_size, 8192);
+    }
+
+    #[test]
+    fn st_uid_requires_the_two_account_workflow() {
+        let mut options = options();
+        options.audit_health = Some("/run/portstamp/audit/health.json".into());
+        options.audit_trust = Some("/run/portstamp/audit-trust.json".into());
+        options.st_uid = Some(5000);
+        let error = options
+            .validate()
+            .err()
+            .expect("single-account ST uid must be refused");
+        assert!(format!("{error:#}").contains("two-account"), "{error:#}");
     }
 }

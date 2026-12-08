@@ -49,6 +49,9 @@ impl Timings {
 pub struct Control {
     job: i64,
     cancel: Arc<AtomicBool>,
+    /// Set by the audit watch or by a cancel. Tools poll this so an in-flight scanner child or
+    /// extractor stops at its next boundary; `cancel` alone keeps the operator-cancel meaning.
+    stop: Arc<AtomicBool>,
     done: AtomicBool,
 }
 
@@ -57,6 +60,7 @@ impl Control {
         Self {
             job,
             cancel: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
             done: AtomicBool::new(false),
         }
     }
@@ -65,16 +69,25 @@ impl Control {
         Self {
             job: self.job,
             cancel: Arc::clone(&self.cancel),
+            stop: Arc::clone(&self.stop),
             done: AtomicBool::new(false),
         }
     }
 
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
     }
 
+    /// The flag tools poll. It is the combined "stop at the next boundary" signal.
     pub fn flag(&self) -> &AtomicBool {
-        &self.cancel
+        &self.stop
+    }
+
+    /// True for either an operator cancel or an audit pause. Callers that must distinguish the
+    /// two check `cancelled()` first.
+    pub fn interrupted(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
     }
 
     pub fn cancelled(&self) -> bool {
@@ -96,16 +109,55 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn spawn(config: Config, custody: custody::Custody, mut ledger: Ledger, job: i64) -> Self {
+    pub fn spawn(
+        config: Config,
+        custody: custody::Custody,
+        mut ledger: Ledger,
+        job: i64,
+        audit: Arc<crate::audit::Monitor>,
+    ) -> Self {
         let control = Arc::new(Control::new(job));
         let worker_control = Arc::clone(&control);
+        let watch_control = Arc::clone(&control);
+        let watch_audit = Arc::clone(&audit);
+        let finished = Arc::new(AtomicBool::new(false));
+        let watch_finished = Arc::clone(&finished);
+        let _watcher = std::thread::Builder::new()
+            .name(format!("audit-job-{job}"))
+            .spawn(move || {
+                // Stop an in-flight tool when the audit watch latches or a hold is already open.
+                // The coordinator records the durable hold at the next gate; this thread only
+                // makes sure the current unit cannot run on under an audit gap.
+                while !watch_finished.load(Ordering::SeqCst) {
+                    if watch_audit.blocked() {
+                        watch_control.stop.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            })
+            .expect("spawning job audit watch");
         let handle = std::thread::Builder::new()
             .name(format!("job-{job}"))
             .spawn(move || {
-                let result = run_job(&config, &custody, &mut ledger, job, &worker_control);
+                let result = run_job(&config, &custody, &mut ledger, job, &worker_control, &audit);
                 if let Err(e) = result {
                     let detail = format!("job failed: {e:#}");
-                    if ledger.finish(job, &summary_outcome(Processing::Failed, &detail)).is_err() {
+                    // A failure under an audit hold is not a terminal job failure: keep the
+                    // staged work and the hold so only an ST clearance can resume it.
+                    let paused = crate::audit::gate(&config, &mut ledger, Some(&audit))
+                        .ok()
+                        .and_then(|gate| gate.paused().cloned());
+                    if let Some(hold) = paused {
+                        let _ = pause_for_hold(
+                            &mut ledger,
+                            job,
+                            &hold,
+                            "the run stopped on its failure path while the hold was open",
+                        );
+                    } else if ledger
+                        .finish(job, &summary_outcome(Processing::Failed, &detail))
+                        .is_err()
+                    {
                         eprintln!("portstamp-jobd: job {job} failed and the ledger could not record it: {detail}");
                     }
                 }
@@ -116,6 +168,7 @@ impl Worker {
                     eprintln!("portstamp-jobd: job {job} media grant was not released at completion: {e:#}");
                 }
                 worker_control.finish();
+                finished.store(true, Ordering::SeqCst);
             })
             .expect("spawning job worker");
         Self {
@@ -145,6 +198,8 @@ pub struct Engine {
     pub ledger: Ledger,
     pub intake: Intake,
     pub active: Option<Worker>,
+    /// The process-wide audit watch. A hold stops work; recovery never resumes it by itself.
+    pub audit: Arc<crate::audit::Monitor>,
     /// The pinned release approver key, if release authorization is provisioned.
     pub release_trust: Option<ReleaseTrust>,
     /// Release verifications this process is running, including resumed intents.
@@ -154,7 +209,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn open(config: Config) -> Result<Self> {
+    pub fn open(config: Config, audit: Arc<crate::audit::Monitor>) -> Result<Self> {
         let release_trust = config
             .release_trust
             .as_deref()
@@ -175,8 +230,25 @@ impl Engine {
         let intake = Intake::scan(&config.intake, config.source_uid())?;
         reconcile(&custody, &mut ledger)?;
         reconcile_device_grants(&config, &mut ledger);
-        let active = match ledger.active_job()? {
-            Some(job) => {
+        // The gate is evaluated before any worker is spawned, so a restart under an open hold
+        // cannot resume staging, scanning or a publication.
+        let gate = crate::audit::gate(&config, &mut ledger, Some(&audit))?;
+        if let Some(hold) = gate.paused() {
+            if let Some(job) = ledger.active_job()? {
+                pause_for_hold(
+                    &mut ledger,
+                    job,
+                    hold,
+                    "the daemon started while the hold was open",
+                )?;
+            }
+            eprintln!(
+                "portstamp-jobd: audit hold {} is open ({}); work is stopped until authenticated ST clearance",
+                hold.id, hold.reason
+            );
+        }
+        let active = match (gate.paused(), ledger.active_job()?) {
+            (None, Some(job)) => {
                 let worker_custody = custody::Custody::reopen(&config)?;
                 let worker_ledger = Ledger::open(&worker_custody.ledger_path(&config))?;
                 Some(Worker::spawn(
@@ -184,13 +256,14 @@ impl Engine {
                     worker_custody,
                     worker_ledger,
                     job,
+                    Arc::clone(&audit),
                 ))
             }
-            None => None,
+            _ => None,
         };
         // A crash between recording an approved decision and finishing verification leaves the
-        // attempt in `verifying`; resume each one now. The worker rechecks everything, so no
-        // partial verification is adopted.
+        // attempt in `verifying`; resume each one now, unless the audit hold defers it. The
+        // worker rechecks everything, so no partial verification is adopted.
         let verifying = ledger.release_verifying()?;
         if !verifying.is_empty() && release_trust.is_none() {
             eprintln!(
@@ -199,7 +272,12 @@ impl Engine {
             );
         }
         let mut releases = Vec::new();
-        if let Some(trust) = &release_trust {
+        if gate.paused().is_some() && !verifying.is_empty() {
+            eprintln!(
+                "portstamp-jobd: {} release verification(s) deferred by the open audit hold",
+                verifying.len()
+            );
+        } else if let Some(trust) = &release_trust {
             for request_id in verifying {
                 let worker_custody = custody::Custody::reopen(&config)?;
                 let worker_ledger = Ledger::open(&worker_custody.ledger_path(&config))?;
@@ -209,6 +287,7 @@ impl Engine {
                     worker_ledger,
                     request_id,
                     trust.clone(),
+                    Arc::clone(&audit),
                 ));
             }
         }
@@ -218,6 +297,7 @@ impl Engine {
             ledger,
             intake,
             active,
+            audit,
             release_trust,
             releases,
             deliveries: Vec::new(),
@@ -230,8 +310,18 @@ impl Engine {
         peer_uid: u32,
         selections: &[crate::intake::Selection],
     ) -> Result<i64> {
+        if let Some(hold) =
+            crate::audit::gate(&self.config, &mut self.ledger, Some(&self.audit))?.paused()
+        {
+            return Err(crate::audit::hold_error(hold));
+        }
         if self.active.is_some() {
             anyhow::bail!("a job is already active");
+        }
+        if let Some(paused) = self.ledger.active_job()? {
+            anyhow::bail!(
+                "job {paused} is paused and incomplete; wait for authenticated ST clearance or cancel it"
+            );
         }
         let files: Vec<JobFile> = selections
             .iter()
@@ -255,18 +345,78 @@ impl Engine {
             worker_custody,
             worker_ledger,
             job,
+            Arc::clone(&self.audit),
         ));
         Ok(job)
     }
 
     pub fn cancel(&mut self, job: i64) -> bool {
-        match &self.active {
-            Some(worker) if worker.job() == job => {
-                worker.request_cancel();
-                true
-            }
-            _ => false,
+        if let Some(worker) = &self.active
+            && worker.job() == job
+        {
+            worker.request_cancel();
+            return true;
         }
+        // A job paused at an audit hold has no live worker. Cancelling it is safe and does not
+        // resume anything: the incomplete work stays recorded.
+        if self.ledger.active_job().ok().flatten() == Some(job) {
+            let outcome = summary_outcome(
+                Processing::Cancelled,
+                "cancelled by operator during an audit hold; incomplete work is retained",
+            );
+            return self.ledger.finish(job, &outcome).is_ok();
+        }
+        false
+    }
+
+    /// Restarts incomplete work after an authenticated ST clearance. Nothing here is automatic:
+    /// the caller is the clearance handler, and the gate is rechecked first.
+    pub fn resume_incomplete(&mut self) -> Result<usize> {
+        self.reap();
+        let mut resumed = 0;
+        if self.active.is_none()
+            && let Some(job) = self.ledger.active_job()?
+        {
+            match crate::audit::gate(&self.config, &mut self.ledger, Some(&self.audit))? {
+                crate::audit::Gate::Paused { .. } => return Ok(0),
+                crate::audit::Gate::Proceed => {
+                    let worker_custody = custody::Custody::reopen(&self.config)?;
+                    let worker_ledger = Ledger::open(&worker_custody.ledger_path(&self.config))?;
+                    self.active = Some(Worker::spawn(
+                        self.config.clone(),
+                        worker_custody,
+                        worker_ledger,
+                        job,
+                        Arc::clone(&self.audit),
+                    ));
+                    resumed += 1;
+                }
+            }
+        }
+        if let Some(trust) = self.release_trust.clone() {
+            let running: Vec<String> = self
+                .releases
+                .iter()
+                .filter(|worker| !worker.done())
+                .map(|worker| worker.request_id().to_owned())
+                .collect();
+            for request_id in self.ledger.release_verifying()? {
+                if running.contains(&request_id) {
+                    continue;
+                }
+                let worker_custody = custody::Custody::reopen(&self.config)?;
+                let worker_ledger = Ledger::open(&worker_custody.ledger_path(&self.config))?;
+                self.releases.push(release::ReleaseWorker::spawn(
+                    self.config.clone(),
+                    worker_custody,
+                    worker_ledger,
+                    request_id,
+                    trust.clone(),
+                    Arc::clone(&self.audit),
+                ));
+            }
+        }
+        Ok(resumed)
     }
 
     /// Starts the asynchronous verification of one imported approval. The durable `verifying`
@@ -281,6 +431,7 @@ impl Engine {
             worker_ledger,
             request_id.to_owned(),
             trust.clone(),
+            Arc::clone(&self.audit),
         ));
         Ok(())
     }
@@ -302,6 +453,7 @@ impl Engine {
             request_id.to_owned(),
             capability_id.to_owned(),
             token,
+            Arc::clone(&self.audit),
         ));
         Ok(())
     }
@@ -477,9 +629,15 @@ pub fn run_job(
     ledger: &mut Ledger,
     job: i64,
     cancel: &Control,
+    audit: &crate::audit::Monitor,
 ) -> Result<()> {
     let timings = Timings::new(config.benchmark_timings, job);
     let staging_clock = timings.start();
+    // The first gate runs before `reset_attempt`: a hold must not discard the previous attempt's
+    // durable records or restage anything.
+    if boundary(config, ledger, job, cancel, audit, "the staging boundary")? {
+        return Ok(());
+    }
     let mut files = ledger.files(job)?;
     // A published original is always checked in place and never re-read from intake, because the
     // intake is mutable. Only a job that is still staging or selected and whose original was
@@ -495,8 +653,8 @@ pub fn run_job(
         )?;
     }
     for file in files.iter_mut() {
-        if cancel.cancelled() {
-            return finish_cancelled(ledger, job);
+        if boundary(config, ledger, job, cancel, audit, "staging")? {
+            return Ok(());
         }
         let name = crate::protocol::terminal_text(&file.name);
         let held = |e: anyhow::Error| format!("{name}: {e:#}; held for operator review");
@@ -528,23 +686,54 @@ pub fn run_job(
                 };
                 let mut source = match opened {
                     Ok(source) => source,
-                    Err(e) => return finish_failed(ledger, job, &held(e)),
+                    Err(e) => {
+                        if boundary(config, ledger, job, cancel, audit, "staging")? {
+                            return Ok(());
+                        }
+                        return finish_failed(ledger, job, &held(e));
+                    }
                 };
-                custody.stage(job, file.seq, &mut source, file.bytes)?
+                match custody.stage(job, file.seq, &mut source, file.bytes, cancel.flag()) {
+                    Ok(sha) => sha,
+                    Err(e) => {
+                        // A stop during a multi-hour copy leaves only the unpublished `.partial`
+                        // slot; the boundary either records the operator cancel or the audit hold
+                        // and the next attempt removes that partial before copying again.
+                        if boundary(config, ledger, job, cancel, audit, "staging")? {
+                            return Ok(());
+                        }
+                        return finish_failed(ledger, job, &held(e));
+                    }
+                }
             }
-            Err(e) => return finish_failed(ledger, job, &held(e)),
+            Err(e) => {
+                if boundary(config, ledger, job, cancel, audit, "staging")? {
+                    return Ok(());
+                }
+                return finish_failed(ledger, job, &held(e));
+            }
         };
         if file.sha256 != sha {
             file.sha256 = sha;
             ledger.record_hash(job, file.seq, &file.sha256)?;
         }
     }
+    if boundary(config, ledger, job, cancel, audit, "the staged checkpoint")? {
+        return Ok(());
+    }
     ledger.set_processing(job, Processing::Staged, "originals staged and hashed")?;
     timings.emit("staging", staging_clock);
-    if cancel.cancelled() {
-        return finish_cancelled(ledger, job);
-    }
 
+    if boundary(
+        config,
+        ledger,
+        job,
+        cancel,
+        audit,
+        "the extraction boundary",
+    )? {
+        return Ok(());
+    }
     let extraction_clock = timings.start();
     custody.clear_output(job)?;
     ledger.set_processing(
@@ -556,8 +745,8 @@ pub fn run_job(
     // so several archives cannot each spend the full per-source allowance.
     let mut budget = config.limits;
     for (index, file) in files.iter().enumerate() {
-        if cancel.cancelled() {
-            return finish_cancelled(ledger, job);
+        if boundary(config, ledger, job, cancel, audit, "extraction")? {
+            return Ok(());
         }
         let original = custody::original_dir(config, job).join(format!("{:04}", file.seq));
         // A retry starts from an empty per-source directory, so no slot from an earlier attempt
@@ -585,25 +774,41 @@ pub fn run_job(
         // recorded as an extraction issue and holds the job rather than aborting it.
         let mut per_source = budget;
         per_source.files = allowance;
-        let (extraction, used_bytes) =
-            match crate::extract::extract(config, &original, &output, &per_source, cancel) {
-                Ok(extracted) => (extracted.extraction, extracted.bytes),
-                Err(e) => (
-                    crate::lib_contract::Extraction {
-                        kind: crate::lib_contract::ObjectKind::Container,
-                        objects: Vec::new(),
-                        issues: vec![crate::lib_contract::ExtractionIssue {
-                            code: crate::lib_contract::ExtractionCode::Io,
-                            ancestry: Vec::new(),
-                            detail: format!("extraction did not run: {e:#}"),
-                        }],
-                    },
-                    0,
-                ),
-            };
+        let extracted = crate::extract::extract(config, &original, &output, &per_source, cancel);
+        // A stop kills the extractor at its next boundary. The partially written derived tree is
+        // never published: it is cleared before the next attempt, and the source's result is not
+        // recorded for this interrupted unit.
+        if boundary(config, ledger, job, cancel, audit, "extraction")? {
+            return Ok(());
+        }
+        let (extraction, used_bytes) = match extracted {
+            Ok(extracted) => (extracted.extraction, extracted.bytes),
+            Err(e) => (
+                crate::lib_contract::Extraction {
+                    kind: crate::lib_contract::ObjectKind::Container,
+                    objects: Vec::new(),
+                    issues: vec![crate::lib_contract::ExtractionIssue {
+                        code: crate::lib_contract::ExtractionCode::Io,
+                        ancestry: Vec::new(),
+                        detail: format!("extraction did not run: {e:#}"),
+                    }],
+                },
+                0,
+            ),
+        };
         budget.bytes -= used_bytes;
         budget.files = budget.files.saturating_sub(extraction.objects.len() as u32);
         ledger.record_source(job, file.seq, &extraction)?;
+    }
+    if boundary(
+        config,
+        ledger,
+        job,
+        cancel,
+        audit,
+        "the extraction checkpoint",
+    )? {
+        return Ok(());
     }
     ledger.set_processing(
         job,
@@ -611,6 +816,10 @@ pub fn run_job(
         "extraction complete; worker halted before sealing",
     )?;
     timings.emit("extraction", extraction_clock);
+
+    if boundary(config, ledger, job, cancel, audit, "freezing")? {
+        return Ok(());
+    }
     let freeze_clock = timings.start();
     let sources = ledger.sources(job)?;
     // Freeze only after every extraction worker has exited: the extractor process is reaped
@@ -622,8 +831,8 @@ pub fn run_job(
         &format!("frozen {} derived files for inspection", frozen.files.len()),
     )?;
     timings.emit("freeze", freeze_clock);
-    if cancel.cancelled() {
-        return finish_cancelled(ledger, job);
+    if boundary(config, ledger, job, cancel, audit, "the scan boundary")? {
+        return Ok(());
     }
 
     ledger.set_processing(
@@ -637,13 +846,59 @@ pub fn run_job(
         sources,
         frozen,
     };
-    let outcome = scanjob::run(config, ledger, &run, cancel, &timings)?;
-    // Timed around the commit itself and emitted only after it returns, so the harness can wait
-    // for the marker to know the terminal state is durable.
-    let report_clock = timings.start();
-    ledger.finish(job, &outcome)?;
-    timings.emit("report_commit", report_clock);
+    match scanjob::run(config, ledger, &run, cancel, audit, &timings)? {
+        scanjob::ScanRun::Outcome(outcome) => {
+            // Timed around the commit itself and emitted only after it returns, so the harness
+            // can wait for the marker to know the terminal state is durable.
+            let report_clock = timings.start();
+            ledger.finish(job, &outcome)?;
+            timings.emit("report_commit", report_clock);
+        }
+        scanjob::ScanRun::Paused { hold, detail } => {
+            pause_for_hold(ledger, job, &hold, &detail)?;
+        }
+    }
     Ok(())
+}
+
+/// One stage or scan-unit boundary. An operator cancel keeps its existing terminal meaning; an
+/// audit pause leaves the job non-terminal and resumable only after authenticated ST clearance.
+fn boundary(
+    config: &Config,
+    ledger: &mut Ledger,
+    job: i64,
+    cancel: &Control,
+    audit: &crate::audit::Monitor,
+    phase: &str,
+) -> Result<bool> {
+    if cancel.cancelled() {
+        finish_cancelled(ledger, job)?;
+        return Ok(true);
+    }
+    match crate::audit::gate(config, ledger, Some(audit))? {
+        crate::audit::Gate::Proceed => Ok(false),
+        crate::audit::Gate::Paused { hold } => {
+            pause_for_hold(ledger, job, &hold, phase)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Leaves the job non-terminal with a durable explanation. A restart sees the non-terminal state
+/// and the open hold, so it cannot resume the interrupted unit by itself.
+fn pause_for_hold(
+    ledger: &mut Ledger,
+    job: i64,
+    hold: &crate::ledger::AuditHold,
+    phase: &str,
+) -> Result<()> {
+    let current = ledger.processing(job)?;
+    let detail = format!(
+        "paused by audit hold {} ({}): {phase}; staged originals and completed evidence are preserved, the interrupted unit is incomplete, and work resumes only after authenticated ST clearance",
+        hold.id,
+        crate::protocol::terminal_text(&hold.reason)
+    );
+    ledger.set_processing(job, current, &detail)
 }
 
 fn finish_cancelled(ledger: &mut Ledger, job: i64) -> Result<()> {
@@ -690,6 +945,94 @@ mod tests {
             .expect("private state");
         std::fs::create_dir_all(&config.intake).expect("intake directory");
         config
+    }
+
+    fn config_with_audit(root: &std::path::Path, health: &std::path::Path) -> Config {
+        let options = crate::options::Options::parse_from([
+            "portstamp-jobd",
+            "--socket",
+            root.join("jobd.sock").to_str().expect("utf-8 root"),
+            "--intake",
+            root.join("intake").to_str().expect("utf-8 root"),
+            "--state",
+            root.join("state").to_str().expect("utf-8 root"),
+            "--definitions",
+            root.join("definitions").to_str().expect("utf-8 root"),
+            "--audit-health",
+            health.to_str().expect("utf-8 health"),
+        ]);
+        let config = options.validate().expect("valid audit test configuration");
+        std::fs::create_dir_all(&config.state).expect("state directory");
+        std::fs::set_permissions(&config.state, std::fs::Permissions::from_mode(0o700))
+            .expect("private state");
+        std::fs::create_dir_all(&config.intake).expect("intake directory");
+        config
+    }
+
+    fn write_health(path: &std::path::Path, state: &str, checked: u64, record: u64) {
+        let health = serde_json::json!({
+            "schema": portstamp::audit::HEALTH_FORMAT,
+            "boot_id": crate::audit::current_boot_id().expect("kernel boot id"),
+            "state": state,
+            "reason": if state == "ok" { "" } else { "test publisher state" },
+            "checked_unix": checked,
+            "free_bytes": 1024,
+            "log_bytes": 2048,
+            "last_record_unix": record,
+        });
+        std::fs::write(path, serde_json::to_vec(&health).expect("health json"))
+            .expect("writing health");
+    }
+
+    #[test]
+    fn an_audit_hold_pauses_before_staging_and_recovery_does_not_resume() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let health = root.path().join("health.json");
+        let config = config_with_audit(root.path(), &health);
+        let custody = custody::Custody::open(&config).expect("opening custody");
+        let mut ledger = Ledger::open(&custody.ledger_path(&config)).expect("opening ledger");
+        let job = ledger
+            .create_job("req", 1000, &[file(0, 4)])
+            .expect("creating job");
+        custody.create_job(job).expect("job directories");
+        publish(&custody, job, b"data");
+        let now = crate::fsutil::unix_now().max(0) as u64;
+        write_health(&health, "critical", now, now.saturating_sub(2));
+        let audit = crate::audit::Monitor::new(&config);
+        run_job(
+            &config,
+            &custody,
+            &mut ledger,
+            job,
+            &Control::new(job),
+            &audit,
+        )
+        .expect("paused run");
+        let status = ledger.job(job).expect("job").expect("exists");
+        assert!(!status.processing.terminal(), "{status:?}");
+        assert_eq!(status.processing, Processing::Staging, "{status:?}");
+        assert!(status.detail.contains("audit hold"), "{status:?}");
+        let hold = ledger
+            .open_audit_hold()
+            .expect("hold read")
+            .expect("hold recorded");
+        // The published original is untouched by the pause.
+        assert_eq!(stored(&custody, job), digest(b"data"));
+        // The publisher recovers, and the probe reports a post-hold record. The open hold still
+        // prevents the next run from doing any work: only an ST clearance may resume it.
+        write_health(&health, "ok", now + 1, hold.detected_unix + 1);
+        run_job(
+            &config,
+            &custody,
+            &mut ledger,
+            job,
+            &Control::new(job),
+            &audit,
+        )
+        .expect("still paused");
+        let status = ledger.job(job).expect("job").expect("exists");
+        assert!(!status.processing.terminal(), "{status:?}");
+        assert!(status.detail.contains("audit hold"), "{status:?}");
     }
 
     fn file(seq: usize, bytes: u64) -> JobFile {
@@ -756,7 +1099,15 @@ mod tests {
         publish(&custody, job, b"DATA");
         // A matching source still sits in the intake; it must never replace the recorded original.
         std::fs::write(config.intake.join("f0"), b"data").expect("intake source");
-        run_job(&config, &custody, &mut ledger, job, &Control::new(job)).expect("run");
+        run_job(
+            &config,
+            &custody,
+            &mut ledger,
+            job,
+            &Control::new(job),
+            &crate::audit::Monitor::new(&config),
+        )
+        .expect("run");
         let status = held(job, &ledger);
         assert!(status.detail.contains("recorded digest"), "{status:?}");
         assert_eq!(stored(&custody, job), digest(b"DATA"));
@@ -773,7 +1124,15 @@ mod tests {
             .set_processing(job, Processing::Staged, "staged")
             .expect("staged");
         std::fs::write(config.intake.join("f0"), b"data").expect("intake source");
-        run_job(&config, &custody, &mut ledger, job, &Control::new(job)).expect("run");
+        run_job(
+            &config,
+            &custody,
+            &mut ledger,
+            job,
+            &Control::new(job),
+            &crate::audit::Monitor::new(&config),
+        )
+        .expect("run");
         let status = held(job, &ledger);
         assert!(status.detail.contains("missing"), "{status:?}");
         assert!(custody.job(job).is_ok());
@@ -807,7 +1166,15 @@ mod tests {
         custody.create_job(job).expect("job directories");
         publish(&custody, job, b"data");
 
-        run_job(&config, &custody, &mut ledger, job, &Control::new(job)).expect("run");
+        run_job(
+            &config,
+            &custody,
+            &mut ledger,
+            job,
+            &Control::new(job),
+            &crate::audit::Monitor::new(&config),
+        )
+        .expect("run");
         assert!(held(job, &ledger).detail.starts_with("missing:"));
         let files = ledger.files(job).expect("files");
         assert_eq!(files[0].sha256, digest(b"data"));
@@ -829,7 +1196,15 @@ mod tests {
             .record_hash(job, 0, &digest(b"data"))
             .expect("recording digest");
         std::fs::write(config.intake.join("f0"), b"data").expect("intake source");
-        run_job(&config, &custody, &mut ledger, job, &Control::new(job)).expect("run");
+        run_job(
+            &config,
+            &custody,
+            &mut ledger,
+            job,
+            &Control::new(job),
+            &crate::audit::Monitor::new(&config),
+        )
+        .expect("run");
         let status = held(job, &ledger);
         assert!(status.detail.contains("may not stage"), "{status:?}");
         assert!(
@@ -848,7 +1223,15 @@ mod tests {
             .set_processing(job, Processing::Extracting, "extracting")
             .expect("extracting");
         std::fs::write(config.intake.join("f0"), b"data").expect("intake source");
-        run_job(&config, &custody, &mut ledger, job, &Control::new(job)).expect("run");
+        run_job(
+            &config,
+            &custody,
+            &mut ledger,
+            job,
+            &Control::new(job),
+            &crate::audit::Monitor::new(&config),
+        )
+        .expect("run");
         let status = held(job, &ledger);
         assert!(status.detail.contains("may not stage"), "{status:?}");
         assert!(
@@ -862,7 +1245,15 @@ mod tests {
         let (config, custody, mut ledger, job) = setup(root.path());
         publish(&custody, job, b"data!");
         std::fs::write(config.intake.join("f0"), b"data").expect("intake source");
-        run_job(&config, &custody, &mut ledger, job, &Control::new(job)).expect("run");
+        run_job(
+            &config,
+            &custody,
+            &mut ledger,
+            job,
+            &Control::new(job),
+            &crate::audit::Monitor::new(&config),
+        )
+        .expect("run");
         let status = held(job, &ledger);
         assert!(status.detail.contains("selected size"), "{status:?}");
         assert_eq!(stored(&custody, job), digest(b"data!"));
@@ -887,7 +1278,15 @@ mod tests {
         );
         // Nothing was ever staged and the source is gone, so the job holds rather than inventing
         // an original or leaving the daemon unable to start.
-        run_job(&config, &custody, &mut ledger, job, &Control::new(job)).expect("run");
+        run_job(
+            &config,
+            &custody,
+            &mut ledger,
+            job,
+            &Control::new(job),
+            &crate::audit::Monitor::new(&config),
+        )
+        .expect("run");
         held(job, &ledger);
     }
 }

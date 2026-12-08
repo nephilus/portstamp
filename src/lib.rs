@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod definitions;
 pub mod device_allowlist;
 pub mod mediad;

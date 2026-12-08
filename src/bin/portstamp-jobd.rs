@@ -1,5 +1,9 @@
 use clap::Parser;
 
+#[path = "jobd/audit.rs"]
+mod audit;
+#[path = "jobd/audit_trust.rs"]
+mod audit_trust;
 #[path = "jobd/clamd.rs"]
 mod clamd;
 #[path = "jobd/custody.rs"]

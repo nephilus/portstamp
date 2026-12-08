@@ -39,6 +39,7 @@ impl DeliveryWorker {
         request_id: String,
         capability_id: String,
         token: String,
+        audit: std::sync::Arc<crate::audit::Monitor>,
     ) -> Self {
         let control = Arc::new(DeliveryControl {
             done: AtomicBool::new(false),
@@ -55,6 +56,7 @@ impl DeliveryWorker {
                     &request_id,
                     &capability_id,
                     token,
+                    &audit,
                 ) {
                     // The attempt may have failed before it could record its own outcome. A
                     // second failure record is idempotent, and a delivered result is never
@@ -105,6 +107,7 @@ fn run(
     request_id: &str,
     capability_id: &str,
     token: String,
+    audit: &crate::audit::Monitor,
 ) -> Result<()> {
     ensure!(
         token_is_bounded(&token),
@@ -118,6 +121,7 @@ fn run(
         request_id,
         capability_id,
         &mut token,
+        audit,
     );
     wipe(&mut token);
     result
@@ -133,8 +137,17 @@ fn attempt(
     request_id: &str,
     capability_id: &str,
     token: &mut String,
+    audit: &crate::audit::Monitor,
 ) -> Result<()> {
-    let mut session = match prepare(config, custody, ledger, request_id, capability_id, token) {
+    let mut session = match prepare(
+        config,
+        custody,
+        ledger,
+        request_id,
+        capability_id,
+        token,
+        audit,
+    ) {
         Ok(session) => session,
         Err(error) => {
             record_failure(
@@ -222,7 +235,9 @@ fn prepare(
     request_id: &str,
     capability_id: &str,
     token: &mut String,
+    audit: &crate::audit::Monitor,
 ) -> Result<crate::uploader::Handoff> {
+    crate::audit::require_clear(config, ledger, Some(audit))?;
     let record = ledger
         .release(request_id)?
         .context("unknown release request")?;
@@ -354,6 +369,9 @@ fn prepare(
             descriptor,
         }))
     };
+    // The receipt is rendered and the descriptors prepared, but no handoff may expose the
+    // manifest after an audit hold began during preflight.
+    crate::audit::require_clear(config, ledger, Some(audit))?;
     let result = crate::uploader::handoff(
         &config.uploader_socket,
         &header,

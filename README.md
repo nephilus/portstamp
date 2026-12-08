@@ -99,6 +99,34 @@ The checksum detects corruption; it does not authenticate an offline update. Est
 - `/usr/bin/openssl` for signed definitions and waiver or release operations. Bring a compatible definitions set separately; Portstamp does not download it. `portstamp-import-definitions --help` describes the signed offline import.
 - An 80×24 or larger terminal. Launch the operator console with `portstamp-tui --socket PATH`; the `l` key on a reported job opens the masked release-request screen. For a two-account test, configure jobd with `--operator-uid`, `--approver-uid` and `--waiver-trust`, and launch the approver console as the separate account with `portstamp-tui --socket PATH --approver-key PATH`. Add `--release-trust PATH` to enable release authorization records; the release approver console is `portstamp-tui --socket PATH --release-approver-key PATH`, and only the approver account may import a release decision in the two-account workflow. See `portstamp-jobd --help` for the socket directory and intake permissions.
 
+## Audit health and holds
+
+The appliance's audit publisher writes one atomically replaced record to
+`/run/portstamp/audit/health.json` (root-owned, not group- or world-writable) with exactly
+`schema`, `boot_id`, `state` (`ok`, `warning` or `critical`), `reason`, `checked_unix`,
+`free_bytes`, `log_bytes` and `last_record_unix`. `portstamp-jobd --audit-health PATH` consumes it.
+The packaged launcher must pass that absolute path unconditionally; omitting it is a development
+shape that is labelled in the console and never a production mode.
+
+- A `warning` (early low space) is shown persistently in the console with free space and the
+  required ST action, and work continues.
+- A `critical` record, a missing or unreadable file, a wrong `boot_id`, or a `checked_unix` older
+  than 90 seconds records a durable hold. Staging, extraction, scanning, receipt export, release
+  capture, delivery and media mounts stop at safe boundaries; an in-flight scan unit is
+  interrupted rather than recorded as inspected, and completed records plus staged originals are
+  preserved. The console stays up. A hold survives a jobd restart and a reboot.
+- Recovery never clears a hold automatically. `portstamp-audit status` shows the open hold and the
+  live recovery values; `portstamp-audit template` prints the exact unsigned clearance JSON. The
+  ST signs those bytes off this host with its pinned Ed25519 key and `portstamp-audit import
+  --clearance FILE --signature FILE` records it. Clearing additionally requires a fresh live probe
+  whose `last_record_unix` is newer than the hold, and each clearance closes exactly one hold.
+
+Provision the ST trust file with `--audit-trust PATH` (JSON `{"st": "...",
+"public_key_pem": "..."}`, root-owned 0644) and, in the packaged two-account service,
+`--st-uid UID` naming a dedicated ST login account. Only that account may import a clearance; the
+pinned signature is required in every mode. `--audit-trust` requires `--audit-health`, and
+`--st-uid` must differ from the operator, approver, uploader and daemon accounts.
+
 ## Develop and test
 
 Use Rust 1.88 or newer, Python 3.10 or newer, and tmux. Run with synthetic fixtures only. `just dev` opens the development console; `just check`, `just test-fast` and `just test-integration` run the local checks. The integration tests read `PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD` and `PORTSTAMP_LIB_DIR` when the pinned scanner is not at the default paths.

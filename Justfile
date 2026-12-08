@@ -12,6 +12,7 @@ test-fast:
 test-integration:
     cargo build --locked --bins
     python3 -B tests/pipeline.py
+    python3 -B tests/audit.py
     python3 -B tests/waiver.py
     python3 -B tests/release.py
     python3 -B tests/oci.py

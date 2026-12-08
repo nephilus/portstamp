@@ -214,13 +214,28 @@ impl Custody {
         Ok(file)
     }
 
-    pub fn stage(&self, job: i64, seq: usize, source: &mut File, expected: u64) -> Result<String> {
+    pub fn stage(
+        &self,
+        job: i64,
+        seq: usize,
+        source: &mut File,
+        expected: u64,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<String> {
         let dirs = self.job(job)?;
         let name = format!("{seq:04}");
         let tmp = format!(".{name}.partial");
         let _ = fsutil::unlink_at(&dirs.original, &tmp);
         let mut dst = fsutil::create_file_at(&dirs.original, &tmp)?;
-        let (sha256, bytes) = fsutil::copy_hash(source, &mut dst, Some(expected))?;
+        let copied = match fsutil::copy_hash(source, &mut dst, Some(expected), stop) {
+            Ok(copied) => copied,
+            Err(e) => {
+                // A stop leaves an unpublished partial only; it is never renamed into custody.
+                let _ = fsutil::unlink_at(&dirs.original, &tmp);
+                return Err(e.into());
+            }
+        };
+        let (sha256, bytes) = copied;
         if bytes != expected {
             let _ = fsutil::unlink_at(&dirs.original, &tmp);
             bail!("source changed while staging");

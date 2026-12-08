@@ -1,3 +1,4 @@
+use portstamp::audit::AuditState;
 use portstamp::protocol::{Coverage, terminal_text};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -18,13 +19,19 @@ const FOOTER: u16 = 2;
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let header = (3 + u16::from(app.connection.is_some())).min(area.height.saturating_sub(FOOTER));
-    let [head, body, foot] = Layout::vertical([
+    let banner = audit_banner(app);
+    let banner_height = banner.len() as u16;
+    let [head, audit, body, foot] = Layout::vertical([
         Constraint::Length(header),
+        Constraint::Length(banner_height),
         Constraint::Min(1),
         Constraint::Length(FOOTER),
     ])
     .areas(area);
     draw_header(frame, head, app);
+    if banner_height > 0 {
+        frame.render_widget(Paragraph::new(banner), audit);
+    }
     match app.screen {
         Screen::Intake => draw_intake(frame, body, app),
         Screen::Review => draw_review(frame, body, app),
@@ -56,6 +63,107 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::styled(fit(&text, area.width), ALERT));
     }
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// The persistent audit line. A low-space warning stays visible while work continues; a hold
+/// names the reason and that only authenticated ST clearance resumes work. Development without a
+/// source is labelled rather than silently treated as healthy.
+fn audit_banner(app: &App) -> Vec<Line<'static>> {
+    let Some(status) = &app.audit.status else {
+        return Vec::new();
+    };
+    if let Some(hold) = &status.hold {
+        let record_age = unix_age(status.last_record_unix);
+        return vec![
+            Line::styled(
+                format!(
+                    " AUDIT HOLD {}: work stopped at a safe boundary; console stays up{}",
+                    terminal_text(&hold.id),
+                    if status.state == AuditState::Warning {
+                        " (and audit space is low)"
+                    } else {
+                        ""
+                    }
+                ),
+                ALERT,
+            ),
+            Line::styled(
+                format!(
+                    " {}; free {}; last audit record {}. ST: verify a fresh record reached disk, then import a signed clearance.",
+                    fit(&terminal_text(&hold.reason), 36),
+                    human_bytes(status.free_bytes),
+                    record_age
+                ),
+                ALERT,
+            ),
+        ];
+    }
+    if !status.monitored {
+        return vec![Line::styled(
+            " AUDIT HEALTH NOT MONITORED (development); a durable hold still blocks work",
+            DIM,
+        )];
+    }
+    match status.state {
+        AuditState::Ok if status.fresh => Vec::new(),
+        AuditState::Warning => vec![
+            Line::styled(
+                format!(
+                    " AUDIT WARNING: {} free ({} audit log); auditing continues",
+                    human_bytes(status.free_bytes),
+                    human_bytes(status.log_bytes)
+                ),
+                ALERT,
+            ),
+            Line::styled(
+                format!(
+                    " {} — ST action: free audit space or add protected capacity before the critical threshold.",
+                    fit(&terminal_text(&status.reason), 46)
+                ),
+                ALERT,
+            ),
+        ],
+        AuditState::Critical => vec![
+            Line::styled(
+                " AUDIT HEALTH CRITICAL: work is withheld; only authenticated ST clearance resumes it",
+                ALERT,
+            ),
+            Line::styled(
+                format!(
+                    " {} — free {}; last audit record {}. A stale or missing source also fails closed.",
+                    fit(&terminal_text(&status.reason), 34),
+                    human_bytes(status.free_bytes),
+                    unix_age(status.last_record_unix)
+                ),
+                ALERT,
+            ),
+        ],
+        _ => vec![
+            Line::styled(
+                " AUDIT HEALTH UNAVAILABLE: work is withheld (fail closed)",
+                ALERT,
+            ),
+            Line::styled(
+                format!(
+                    " {} — only authenticated ST clearance after a fresh audit record resumes work.",
+                    fit(&terminal_text(&status.reason), 40)
+                ),
+                ALERT,
+            ),
+        ],
+    }
+}
+
+fn unix_age(unix: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if unix == 0 {
+        "never observed".into()
+    } else {
+        format!("{}s ago", now.saturating_sub(unix))
+    }
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {

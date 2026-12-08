@@ -18,6 +18,7 @@ pub enum ReplyKind {
     Waiver,
     Release,
     Device,
+    Audit,
 }
 
 pub struct Answer {
@@ -112,5 +113,6 @@ fn classify(request: &Request) -> ReplyKind {
         Request::DeviceMount { .. }
         | Request::DeviceRelease { .. }
         | Request::DeviceGrants { .. } => ReplyKind::Device,
+        Request::Audit | Request::AuditClearanceImport { .. } => ReplyKind::Audit,
     }
 }

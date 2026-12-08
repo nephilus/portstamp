@@ -271,6 +271,7 @@ fn check_fresh(record: &ScanRecord, definitions_max_age: u64, at: u64) -> Result
 /// One asynchronous release verification. The worker owns its own ledger connection and custody
 /// handles, exactly like the job `Worker`, so verification never blocks the RPC controller.
 pub(crate) struct ReleaseWorker {
+    request_id: String,
     control: Arc<ReleaseControl>,
     handle: Option<JoinHandle<()>>,
 }
@@ -286,32 +287,56 @@ impl ReleaseWorker {
         mut ledger: Ledger,
         request_id: String,
         trust: ReleaseTrust,
+        audit: std::sync::Arc<crate::audit::Monitor>,
     ) -> Self {
         let control = Arc::new(ReleaseControl {
             done: AtomicBool::new(false),
         });
         let worker_control = Arc::clone(&control);
+        let recorded_request = request_id.clone();
         let name = format!("release-{}", &request_id[..request_id.len().min(8)]);
         let handle = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
-                if let Err(error) = run(&config, &custody, &mut ledger, &request_id, &trust) {
-                    let detail = format!("release verification refused: {error:#}");
-                    if let Err(ledger_error) =
-                        ledger.set_release_state(&request_id, ReleaseState::Refused, &detail)
-                    {
+                if let Err(error) = run(
+                    &config,
+                    &custody,
+                    &mut ledger,
+                    &request_id,
+                    &trust,
+                    &audit,
+                ) {
+                    if error.downcast_ref::<crate::audit::HoldError>().is_some() {
+                        // The approval stays recorded and `verifying`; the clearance handler
+                        // restarts verification after the hold closes. Nothing is refused here.
                         eprintln!(
-                            "portstamp-jobd: release {request_id} was refused and the ledger could not record it: {detail}; {ledger_error:#}"
+                            "portstamp-jobd: release {request_id} verification deferred by an audit hold"
                         );
+                    } else {
+                        let detail = format!("release verification refused: {error:#}");
+                        if let Err(ledger_error) = ledger.set_release_state(
+                            &request_id,
+                            ReleaseState::Refused,
+                            &detail,
+                        ) {
+                            eprintln!(
+                                "portstamp-jobd: release {request_id} was refused and the ledger could not record it: {detail}; {ledger_error:#}"
+                            );
+                        }
                     }
                 }
                 worker_control.done.store(true, Ordering::SeqCst);
             })
             .expect("spawning release worker");
         Self {
+            request_id: recorded_request,
             control,
             handle: Some(handle),
         }
+    }
+
+    pub(crate) fn request_id(&self) -> &str {
+        &self.request_id
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -334,7 +359,9 @@ fn run(
     ledger: &mut Ledger,
     request_id: &str,
     trust: &ReleaseTrust,
+    audit: &crate::audit::Monitor,
 ) -> Result<()> {
+    crate::audit::require_clear(config, ledger, Some(audit))?;
     let record = ledger
         .release(request_id)?
         .context("unknown release request")?;
@@ -411,6 +438,9 @@ fn run(
         "recorded scan evidence changed since the release request"
     );
 
+    // Recheck after rehashing: a large job can take a long time, and no capability may be
+    // issued for a manifest that became ineligible under an audit hold.
+    crate::audit::require_clear(config, ledger, Some(audit))?;
     let capability = contract::random_id()?;
     ledger.issue_capability(
         request_id,

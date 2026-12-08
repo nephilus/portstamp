@@ -115,6 +115,16 @@ pub enum Request {
         job: i64,
         offset: u32,
     },
+    /// The appliance-wide audit health, warning and open durable hold. Read-only, and available
+    /// in every role so the console can stay up and explain why work is stopped.
+    Audit,
+    /// Imports a detached Ed25519-signed ST clearance for the open audit hold. `clearance` is
+    /// the exact JSON text the ST signed (UTF-8) and `signature` its 64-byte detached signature
+    /// in hex. Admitted only for the configured ST account.
+    AuditClearanceImport {
+        clearance: String,
+        signature: String,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -178,6 +188,15 @@ pub enum Reply {
     DeviceGrants {
         grants: Vec<crate::device_allowlist::DeviceGrant>,
         more: bool,
+    },
+    /// The current health observation and any open durable hold.
+    Audit(crate::audit::AuditStatus),
+    /// The clearance was recorded and the hold is closed. `resumed` reports whether incomplete
+    /// work was restarted immediately.
+    AuditCleared {
+        hold_id: String,
+        cleared_unix: u64,
+        resumed: bool,
     },
     Error(String),
 }

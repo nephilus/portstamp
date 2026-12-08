@@ -198,6 +198,40 @@ CREATE INDEX IF NOT EXISTS device_grants_job ON device_grants (job, started_unix
 CREATE UNIQUE INDEX IF NOT EXISTS device_grants_open ON device_grants (job) WHERE ended_unix IS NULL;
 ";
 
+/// Additive audit-hold tables. A hold is durable until an authenticated ST clearance row is
+/// inserted; recovery alone never clears it. Holds and clearances are insert-only evidence. The
+/// tables own no part of the job schema and leave `user_version` untouched.
+const AUDIT_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS audit_holds (
+    id TEXT PRIMARY KEY,
+    boot_id TEXT NOT NULL,
+    detected_unix INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    job INTEGER,
+    stage TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '{}',
+    cleared_unix INTEGER,
+    clearance_id TEXT,
+    cleared_by_uid INTEGER
+);
+CREATE INDEX IF NOT EXISTS audit_holds_open ON audit_holds (cleared_unix, detected_unix DESC);
+CREATE TABLE IF NOT EXISTS audit_clearances (
+    id TEXT PRIMARY KEY,
+    hold_id TEXT NOT NULL UNIQUE REFERENCES audit_holds (id),
+    clearance_sha256 TEXT NOT NULL,
+    clearance_bytes TEXT NOT NULL,
+    signature_hex TEXT NOT NULL,
+    st_name TEXT NOT NULL,
+    key_sha256 TEXT NOT NULL,
+    boot_id TEXT NOT NULL,
+    recovery_last_record_unix INTEGER NOT NULL,
+    recovery_checked_unix INTEGER NOT NULL,
+    imported_by_uid INTEGER NOT NULL,
+    imported_unix INTEGER NOT NULL
+);
+";
+
 const VERSION: i64 = 3;
 
 pub struct Ledger {
@@ -219,6 +253,7 @@ impl Ledger {
                 tx.execute_batch(WAIVER_SCHEMA)?;
                 tx.execute_batch(RELEASE_SCHEMA)?;
                 tx.execute_batch(DEVICE_SCHEMA)?;
+                tx.execute_batch(AUDIT_SCHEMA)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.commit()?;
             }
@@ -230,6 +265,7 @@ impl Ledger {
                 tx.execute_batch(WAIVER_SCHEMA)?;
                 tx.execute_batch(RELEASE_SCHEMA)?;
                 tx.execute_batch(DEVICE_SCHEMA)?;
+                tx.execute_batch(AUDIT_SCHEMA)?;
                 tx.commit()?;
             }
             _ => bail!("unsupported ledger schema version {version}"),
@@ -1633,6 +1669,208 @@ impl Ledger {
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+
+    /// The open audit hold, if any. A hold recorded in an earlier boot remains open until an
+    /// authenticated clearance closes it; a restart or reboot never clears it.
+    pub fn open_audit_hold(&self) -> Result<Option<AuditHold>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, boot_id, detected_unix, reason, detail, job, stage
+                 FROM audit_holds WHERE cleared_unix IS NULL
+                 ORDER BY detected_unix DESC, rowid DESC LIMIT 1",
+                [],
+                audit_hold_row,
+            )
+            .optional()?)
+    }
+
+    /// Records the durable hold before any work is stopped. Repeated observations while the same
+    /// hold is open return it rather than creating a second hold; a hold that was cleared stays
+    /// cleared and a later critical observation records a new one. The active job and its stage
+    /// are captured so the interruption is attributable even if the daemon restarts.
+    pub fn ensure_audit_hold(
+        &mut self,
+        boot_id: &str,
+        reason: &str,
+        detail: &str,
+        evidence: &str,
+    ) -> Result<AuditHold> {
+        ensure!(
+            !boot_id.is_empty() && crate::lib_contract::audit::valid_boot_id(boot_id),
+            "audit hold needs the current boot id"
+        );
+        ensure!(
+            evidence.len() <= crate::lib_contract::audit::HEALTH_MAX_BYTES as usize,
+            "audit hold evidence exceeds its bound"
+        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(hold) = tx
+            .query_row(
+                "SELECT id, boot_id, detected_unix, reason, detail, job, stage
+                 FROM audit_holds WHERE cleared_unix IS NULL
+                 ORDER BY detected_unix DESC, rowid DESC LIMIT 1",
+                [],
+                audit_hold_row,
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok(hold);
+        }
+        let active: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT job, processing FROM jobs
+                 WHERE processing NOT IN ('reported', 'failed', 'cancelled')
+                 ORDER BY job DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (job, stage) = match active {
+            Some((job, stage)) => (Some(job), stage),
+            None => (None, "idle".to_owned()),
+        };
+        let id = format!("hold-{}", fsutil::random_hex(8));
+        let reason = clip(reason);
+        let detail = clip(detail);
+        tx.execute(
+            "INSERT INTO audit_holds
+             (id, boot_id, detected_unix, reason, detail, job, stage, evidence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                boot_id,
+                fsutil::unix_now(),
+                reason,
+                detail,
+                job,
+                stage,
+                evidence
+            ],
+        )?;
+        let hold = tx.query_row(
+            "SELECT id, boot_id, detected_unix, reason, detail, job, stage
+             FROM audit_holds WHERE id = ?1",
+            params![id],
+            audit_hold_row,
+        )?;
+        tx.commit()?;
+        Ok(hold)
+    }
+
+    /// Closes one open hold with an authenticated, single-use clearance. The clearance row and
+    /// the hold's cleared fields commit together, so a replay finds the hold closed and the
+    /// clearance unique constraint refuses a second record for the same hold.
+    pub fn clear_audit_hold(
+        &mut self,
+        imported: &crate::lib_contract::audit::ImportedAuditClearance,
+    ) -> Result<AuditHold> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let hold = tx
+            .query_row(
+                "SELECT id, boot_id, detected_unix, reason, detail, job, stage
+                 FROM audit_holds WHERE id = ?1 AND cleared_unix IS NULL",
+                params![imported.clearance.hold_id],
+                audit_hold_row,
+            )
+            .optional()?
+            .with_context(|| format!("audit hold {} is not open", imported.clearance.hold_id))?;
+        ensure!(
+            imported.clearance_sha256.len() == 64
+                && imported.signature_hex.len() == 128
+                && imported.clearance_sha256 == sha256_hex(imported.clearance_bytes.as_bytes()),
+            "clearance evidence does not match its signed body"
+        );
+        ensure!(
+            imported.boot_id == imported.clearance.boot_id,
+            "clearance is not bound to the current boot"
+        );
+        let clearance_id = format!("clearance-{}", fsutil::random_hex(8));
+        tx.execute(
+            "INSERT INTO audit_clearances
+             (id, hold_id, clearance_sha256, clearance_bytes, signature_hex, st_name,
+              key_sha256, boot_id, recovery_last_record_unix, recovery_checked_unix,
+              imported_by_uid, imported_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                clearance_id,
+                hold.id,
+                imported.clearance_sha256,
+                imported.clearance_bytes,
+                imported.signature_hex,
+                imported.st_name,
+                imported.key_sha256,
+                imported.boot_id,
+                imported.clearance.recovery_last_record_unix as i64,
+                imported.recovery_checked_unix as i64,
+                i64::from(imported.imported_by_uid),
+                imported.imported_unix as i64,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE audit_holds
+             SET cleared_unix = ?2, clearance_id = ?3, cleared_by_uid = ?4
+             WHERE id = ?1 AND cleared_unix IS NULL",
+            params![
+                hold.id,
+                imported.imported_unix,
+                clearance_id,
+                i64::from(imported.imported_by_uid)
+            ],
+        )?;
+        let hold = tx.query_row(
+            "SELECT id, boot_id, detected_unix, reason, detail, job, stage
+             FROM audit_holds WHERE id = ?1",
+            params![hold.id],
+            audit_hold_row,
+        )?;
+        tx.commit()?;
+        Ok(hold)
+    }
+}
+
+/// One durable audit hold. `view` carries what the console and protocol expose; the raw evidence
+/// and clearance linkage stay available to the daemon.
+#[derive(Clone, Debug)]
+pub struct AuditHold {
+    pub id: String,
+    pub boot_id: String,
+    pub detected_unix: u64,
+    pub reason: String,
+    pub detail: String,
+    pub job: Option<i64>,
+    pub stage: String,
+}
+
+impl AuditHold {
+    pub fn view(&self) -> crate::lib_contract::audit::AuditHoldView {
+        crate::lib_contract::audit::AuditHoldView {
+            id: self.id.clone(),
+            boot_id: self.boot_id.clone(),
+            detected_unix: self.detected_unix,
+            reason: self.reason.clone(),
+            detail: self.detail.clone(),
+            job: self.job,
+            stage: self.stage.clone(),
+        }
+    }
+}
+
+fn audit_hold_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditHold> {
+    Ok(AuditHold {
+        id: row.get(0)?,
+        boot_id: row.get(1)?,
+        detected_unix: row.get::<_, i64>(2)?.max(0) as u64,
+        reason: row.get(3)?,
+        detail: row.get(4)?,
+        job: row.get(5)?,
+        stage: row.get(6)?,
+    })
 }
 
 /// The digest the stored request text is bound by, and the one a decision must name.

@@ -6,6 +6,7 @@ use portstamp::waiver::{WaiverInput, WaiverRecord};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
+use crate::audit_trust::AuditTrust;
 use crate::options::Roles;
 use crate::protocol::{Reply, Request};
 use crate::release as release_auth;
@@ -28,8 +29,13 @@ pub(crate) enum Access {
     Legacy { service: u32, uploader: Option<u32> },
     /// The two-account workflow: the operator intakes, starts, tracks and exports, and captures
     /// and reads its own waiver requests; the approver only reviews the queue and imports
-    /// signed decisions; the dedicated uploader may only present a capability.
-    Roles { roles: Roles, uploader: Option<u32> },
+    /// signed decisions; the dedicated uploader may only present a capability; the provisioned
+    /// ST account may read audit state and import a signed clearance, and nothing else.
+    Roles {
+        roles: Roles,
+        uploader: Option<u32>,
+        st: Option<u32>,
+    },
 }
 
 impl Access {
@@ -38,6 +44,7 @@ impl Access {
             Some(roles) => Self::Roles {
                 roles,
                 uploader: config.uploader_uid,
+                st: config.st_uid,
             },
             None => Self::Legacy {
                 // SAFETY: geteuid has no preconditions and cannot fail.
@@ -77,23 +84,30 @@ impl Access {
                     bail!("local peer uid {uid} is not a permitted account")
                 }
             }
-            Self::Roles { roles, uploader } => {
+            Self::Roles {
+                roles,
+                uploader,
+                st,
+            } => {
                 let role = if uid == roles.operator {
                     Role::Operator
                 } else if uid == roles.approver {
                     Role::Approver
                 } else if *uploader == Some(uid) {
                     Role::Uploader
+                } else if *st == Some(uid) {
+                    Role::Maintenance
                 } else {
                     bail!(
-                        "local peer uid {uid} is neither the operator, the approver, nor the uploader"
+                        "local peer uid {uid} is none of the operator, approver, uploader, or ST account"
                     );
                 };
                 match role {
                     Role::Approver => ensure!(
                         matches!(
                             request,
-                            Request::WaiverQueue { .. }
+                            Request::Audit
+                                | Request::WaiverQueue { .. }
                                 | Request::WaiverShow { .. }
                                 | Request::WaiverImport { .. }
                                 | Request::ReleaseQueue { .. }
@@ -102,7 +116,7 @@ impl Access {
                                 | Request::ReleaseStatus { .. }
                                 | Request::ReleaseDeliver { .. }
                         ),
-                        "the approver may only review queue entries, import signed decisions, and start a delivery"
+                        "the approver may only review queue entries, import signed decisions, start a delivery, and read audit state"
                     ),
                     Role::Operator => {
                         ensure!(
@@ -123,10 +137,21 @@ impl Access {
                             !matches!(request, Request::DeliveryVerify { .. }),
                             "only the release uploader may verify a delivery"
                         );
+                        ensure!(
+                            !matches!(request, Request::AuditClearanceImport { .. }),
+                            "only the authenticated ST account may import an audit clearance"
+                        );
                     }
                     Role::Uploader => ensure!(
                         matches!(request, Request::DeliveryVerify { .. }),
                         "the release uploader may only present a capability"
+                    ),
+                    Role::Maintenance => ensure!(
+                        matches!(
+                            request,
+                            Request::Audit | Request::AuditClearanceImport { .. }
+                        ),
+                        "the ST account may only read audit state and import a signed clearance"
                     ),
                     Role::Legacy => {}
                 }
@@ -148,6 +173,9 @@ enum Role {
     /// The dedicated release uploader: capability verification only. The terminal result
     /// travels on the handoff connection jobd opened.
     Uploader,
+    /// The provisioned ST account: audit state and signed clearance import only. It is never the
+    /// operator, approver, uploader or daemon, and the pinned signature is still required.
+    Maintenance,
 }
 
 struct Controller {
@@ -158,6 +186,8 @@ struct Controller {
     /// second grant against the first.
     grants: Mutex<()>,
     waiver_trust: Option<Trust>,
+    /// The pinned ST key for audit-hold clearances, if provisioned.
+    audit_trust: Option<AuditTrust>,
     access: Access,
 }
 
@@ -167,8 +197,15 @@ pub fn serve(config: crate::options::Config) -> Result<()> {
         .as_deref()
         .map(Trust::load)
         .transpose()?;
+    let audit_trust = config
+        .audit_trust
+        .as_deref()
+        .map(AuditTrust::load)
+        .transpose()?;
     let access = Access::of(&config);
-    let engine = Engine::open(config)?;
+    let audit = crate::audit::Monitor::new(&config);
+    let engine = Engine::open(config, Arc::clone(&audit))?;
+    audit.start(engine.config.state.join("ledger.sqlite3"));
     let release_note = if engine.release_trust.is_some() {
         "; release authorization records enabled; OCI delivery only through the release uploader"
     } else {
@@ -181,12 +218,22 @@ pub fn serve(config: crate::options::Config) -> Result<()> {
             roles.operator, roles.approver
         );
     }
+    match &engine.config.audit_health {
+        Some(path) => eprintln!(
+            "portstamp-jobd: audit health monitored at {}; a critical or stale source records a durable hold",
+            path.display()
+        ),
+        None => eprintln!(
+            "portstamp-jobd: AUDIT HEALTH IS NOT MONITORED (development); a durable hold recorded earlier still blocks work"
+        ),
+    }
     let socket = crate::server::Socket::bind(&engine.config.socket, access.shared())?;
     let controller = Arc::new(Controller {
         engine: Mutex::new(engine),
         export: Mutex::new(()),
         grants: Mutex::new(()),
         waiver_trust,
+        audit_trust,
         access,
     });
     if matches!(access, Access::Legacy { .. }) {
@@ -287,6 +334,9 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     return Reply::Error("receipt export unavailable".into());
                 }
             };
+            if let Err(e) = require_audit_clear(&mut engine) {
+                return Reply::Error(format!("export withheld during an audit hold: {e:#}"));
+            }
             let snapshot = match crate::receipt::ExportSnapshot::capture(&engine.ledger, job) {
                 Ok(snapshot) => snapshot,
                 Err(e) => return Reply::Error(format!("export refused: {e}")),
@@ -315,6 +365,9 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
             Role::Operator => waiver_reply(read_for_operator(controller, &engine, &id, uid)),
             Role::Uploader => {
                 Reply::Error("waiver refused: the release uploader cannot read waivers".into())
+            }
+            Role::Maintenance => {
+                Reply::Error("waiver refused: the ST account cannot read waivers".into())
             }
         },
         Request::WaiverList { job, offset } => {
@@ -347,6 +400,8 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
         }
         Request::ReleaseRequest { job, input } => {
             let result = (|| {
+                require_audit_clear(&mut engine)
+                    .context("release requests are withheld during an audit hold")?;
                 let trust = engine
                     .release_trust
                     .clone()
@@ -392,6 +447,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     read_release_for_operator(&engine, &id, uid, controller.access.operator())
                 }
                 Role::Uploader => Err(anyhow!("the release uploader cannot read release records")),
+                Role::Maintenance => Err(anyhow!("the ST account cannot read release records")),
             };
             release_reply(result)
         }
@@ -449,6 +505,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     )?,
                     Role::Legacy => release_auth::check_requester(&record, uid)?,
                     Role::Uploader => bail!("the release uploader cannot read release status"),
+                    Role::Maintenance => bail!("the ST account cannot read release status"),
                 }
                 Ok(Reply::ReleaseStatus(Some(status)))
             })();
@@ -462,6 +519,8 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
             token,
         } => {
             let result = (|| {
+                require_audit_clear(&mut engine)
+                    .context("delivery is withheld during an audit hold")?;
                 let trust = engine
                     .release_trust
                     .clone()
@@ -494,6 +553,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                         uid,
                     )?,
                     Role::Uploader => bail!("the release uploader may not start a delivery"),
+                    Role::Maintenance => bail!("the ST account may not start a delivery"),
                 }
                 match record.status.state {
                     ReleaseState::Issued => {}
@@ -553,6 +613,8 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
         }
         Request::DeliveryVerify { capability } => {
             let result = (|| {
+                require_audit_clear(&mut engine)
+                    .context("delivery verification is withheld during an audit hold")?;
                 let delivery = engine
                     .ledger
                     .delivery_for_capability(&capability)?
@@ -601,7 +663,47 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                 Reply::Error(format!("media grants refused: {e:#}"))
             })
         }
+        Request::Audit => match crate::audit::status(&engine.config, &engine.ledger) {
+            Ok(status) => Reply::Audit(status),
+            Err(e) => Reply::Error(format!("audit status unavailable: {e:#}")),
+        },
+        Request::AuditClearanceImport {
+            clearance,
+            signature,
+        } => {
+            let result = (|| {
+                let trust = controller
+                    .audit_trust
+                    .as_ref()
+                    .context("no audit trust file is configured")?;
+                let config = engine.config.clone();
+                let audit = Arc::clone(&engine.audit);
+                let imported = crate::audit::clear(
+                    &config,
+                    &mut engine.ledger,
+                    &audit,
+                    trust,
+                    clearance,
+                    signature,
+                    uid,
+                )?;
+                let resumed = engine.resume_incomplete()?;
+                Ok(Reply::AuditCleared {
+                    hold_id: imported.clearance.hold_id,
+                    cleared_unix: imported.imported_unix,
+                    resumed: resumed > 0,
+                })
+            })();
+            result.unwrap_or_else(|e: anyhow::Error| {
+                Reply::Error(format!("audit clearance refused: {e:#}"))
+            })
+        }
     }
+}
+
+/// Every effect that could publish or continue work checks the live source and the durable hold.
+fn require_audit_clear(engine: &mut Engine) -> Result<()> {
+    crate::audit::require_clear(&engine.config, &mut engine.ledger, Some(&engine.audit))
 }
 
 fn device_reply(result: Result<DeviceGrant>) -> Reply {
@@ -624,6 +726,8 @@ fn mount_device(controller: &Controller, job: i64, uid: u32) -> Result<DeviceGra
             .engine
             .lock()
             .map_err(|_| anyhow!("controller unavailable"))?;
+        require_audit_clear(&mut engine)
+            .context("media mounts are withheld during an audit hold")?;
         ensure!(engine.ledger.job(job)?.is_some(), "unknown job {job}");
         ensure!(
             engine.ledger.peer_uid(job)? == uid,
@@ -890,6 +994,7 @@ fn import_release(
             check_release_approver_scope(&record, &trust, controller.access.operator(), uid)?;
         }
         Role::Uploader => bail!("the release uploader may not import a release decision"),
+        Role::Maintenance => bail!("the ST account may not import a release decision"),
     }
     let at = portstamp::release::now()?;
     release_auth::check_decision(&record, &decision, &trust, at)?;
@@ -1084,6 +1189,7 @@ fn import_waiver(
             record.request.requested_by_uid
         }
         Role::Uploader => bail!("the release uploader may not import a waiver decision"),
+        Role::Maintenance => bail!("the ST account may not import a waiver decision"),
     };
     if role == Role::Legacy {
         waiver::check_requester(&record, requester)?;
@@ -1153,6 +1259,7 @@ mod tests {
     const OPERATOR: u32 = 2000;
     const APPROVER: u32 = 3000;
     const UPLOADER: u32 = 4000;
+    const ST: u32 = 5000;
     const SERVICE: u32 = 1000;
     const POLICY: &str = "c";
     const KEY: &str = "b";
@@ -1164,6 +1271,7 @@ mod tests {
                 approver: APPROVER,
             },
             uploader: Some(UPLOADER),
+            st: Some(ST),
         }
     }
 
@@ -1194,6 +1302,13 @@ mod tests {
             },
             Request::DeviceGrants { job: 1, offset: 0 },
         ]
+    }
+
+    fn st_requests() -> Vec<Request> {
+        vec![Request::AuditClearanceImport {
+            clearance: "{}".into(),
+            signature: "0".repeat(128),
+        }]
     }
 
     fn uploader_requests() -> Vec<Request> {
@@ -1318,6 +1433,45 @@ mod tests {
             );
             assert!(access.admit(SERVICE, &request).is_err());
         }
+        // Audit state is a shared read: the operator and approver need it to explain a hold;
+        // import of a clearance is the ST account's alone.
+        assert_eq!(
+            access
+                .admit(OPERATOR, &Request::Audit)
+                .expect("operator audit"),
+            Role::Operator
+        );
+        assert_eq!(
+            access
+                .admit(APPROVER, &Request::Audit)
+                .expect("approver audit"),
+            Role::Approver
+        );
+        assert_eq!(
+            access.admit(ST, &Request::Audit).expect("ST audit"),
+            Role::Maintenance
+        );
+        assert!(access.admit(UPLOADER, &Request::Audit).is_err());
+        assert!(access.admit(SERVICE, &Request::Audit).is_err());
+        for request in st_requests() {
+            assert_eq!(
+                access.admit(ST, &request).expect("ST request"),
+                Role::Maintenance
+            );
+            assert!(access.admit(OPERATOR, &request).is_err());
+            assert!(access.admit(APPROVER, &request).is_err());
+            assert!(access.admit(UPLOADER, &request).is_err());
+            assert!(access.admit(SERVICE, &request).is_err());
+            assert!(access.admit(0, &request).is_err());
+        }
+        // No other role may import a clearance even though all may read audit state.
+        let clearance = Request::AuditClearanceImport {
+            clearance: "{}".into(),
+            signature: "0".repeat(128),
+        };
+        assert!(access.admit(OPERATOR, &clearance).is_err());
+        assert!(access.admit(APPROVER, &clearance).is_err());
+        assert!(access.admit(UPLOADER, &clearance).is_err());
         // The operator may never import a decision, even one it could otherwise read.
         let import = Request::WaiverImport {
             decision: "{}".into(),

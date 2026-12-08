@@ -35,6 +35,7 @@ readonly TARGET_TRIPLE=${PORTSTAMP_TARGET_TRIPLE:-x86_64-unknown-linux-gnu}
 readonly CARGO_ABOUT_VERSION=0.9.3
 # The release binaries, and nothing else: no development harness, fixtures or tests.
 readonly BINARIES=(
+    portstamp-audit
     portstamp-import-definitions
     portstamp-jobd
     portstamp-mediad
@@ -197,7 +198,7 @@ for name in "${BINARIES[@]}"; do
         usage_text=$("$extract/$bundle/bin/$name" --help 2>&1) ||
             die "extracted $name --help failed: $usage_text"
         case $name in
-            portstamp-tui | portstamp-waiver) grep -qF -- '--socket' <<<"$usage_text" ;;
+            portstamp-audit | portstamp-tui | portstamp-waiver) grep -qF -- '--socket' <<<"$usage_text" ;;
             portstamp-uploader) grep -qF -- '--jobd-socket' <<<"$usage_text" ;;
             portstamp-jobd) grep -qF -- '--intake' <<<"$usage_text" ;;
             portstamp-mediad) grep -qF -- '--allowlist' <<<"$usage_text" ;;

@@ -182,13 +182,13 @@ impl ScannerShared {
         kind: ObjectKind,
         cancel: &crate::worker::Control,
     ) -> Result<ScanEvidence> {
-        let flag = Arc::new(AtomicBool::new(cancel.cancelled()));
+        let flag = Arc::new(AtomicBool::new(cancel.interrupted()));
         let watcher = {
             let flag = Arc::clone(&flag);
             let control = cancel.clone_control();
             std::thread::spawn(move || {
                 while !flag.load(Ordering::Relaxed) {
-                    if control.cancelled() {
+                    if control.interrupted() {
                         flag.store(true, Ordering::Relaxed);
                         break;
                     }

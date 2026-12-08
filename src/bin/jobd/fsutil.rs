@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub fn cstr(bytes: &[u8]) -> Result<std::ffi::CString> {
     std::ffi::CString::new(bytes).map_err(|_| anyhow::anyhow!("path contains a NUL byte"))
@@ -127,16 +128,24 @@ pub fn nlink(fd: &impl AsFd) -> io::Result<u64> {
     Ok(st.st_nlink as u64)
 }
 
-/// Copies and hashes in one pass. Returns the SHA-256 and the byte count actually read.
+/// Copies and hashes in one pass, stopping at the next read when `stop` is set. The caller owns
+/// the partial destination and must remove it; the copy never publishes a partial file.
 pub fn copy_hash(
     src: &mut impl Read,
     dst: &mut File,
     cap: Option<u64>,
+    stop: &AtomicBool,
 ) -> io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     let mut total = 0u64;
     loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "staging stopped at an audit hold or operator cancel",
+            ));
+        }
         let n = src.read(&mut buf)?;
         if n == 0 {
             break;
