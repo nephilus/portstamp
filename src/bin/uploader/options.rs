@@ -1,0 +1,98 @@
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use std::path::PathBuf;
+
+/// One transport request carries at most this many payload bytes. These are OCI upload parts,
+/// not scanner chunks, and the cap keeps one request bounded even for a multi-terabyte original.
+pub const MAX_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "portstamp-uploader",
+    version,
+    about = "Portstamp release uploader: OCI push evidence for an authorized capability"
+)]
+pub struct Options {
+    /// The uploader's restricted socket. jobd hands one delivery here.
+    #[arg(long, value_name = "PATH", default_value = portstamp::uploader::DEFAULT_SOCKET)]
+    pub socket: PathBuf,
+    /// The jobd socket used to re-verify the capability before every registry request.
+    #[arg(long, value_name = "PATH")]
+    pub jobd_socket: PathBuf,
+    /// The uid of the job service allowed to hand over a delivery. Defaults to this process's
+    /// own account, which is the local-development shape; the appliance passes the daemon uid.
+    #[arg(long, value_name = "UID")]
+    pub jobd_uid: Option<u32>,
+    /// Deadline for each registry request. Capability expiry is checked separately before
+    /// every request.
+    #[arg(long, value_name = "SECS", default_value_t = 3600)]
+    pub request_timeout_secs: u64,
+    /// Private, owner-only directory for resumable upload checkpoints. It must be on the
+    /// encrypted quarantine volume in the appliance. Defaults to the `state` child of the
+    /// socket directory.
+    #[arg(long, value_name = "PATH")]
+    pub state_dir: Option<PathBuf>,
+    /// Maximum payload bytes in one registry PATCH/PUT request. This bounds transport requests;
+    /// it does not change how the scanner chunks files.
+    #[arg(long, value_name = "BYTES", default_value_t = MAX_CHUNK_BYTES)]
+    pub chunk_bytes: u64,
+    /// An additional origin allowed to issue registry bearer tokens. The destination origin is
+    /// always accepted. Repeat for each approved token service; a Bearer challenge naming any
+    /// other origin is refused before credentials are sent.
+    #[arg(long = "token-issuer", value_name = "ORIGIN")]
+    pub token_issuers: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub socket: PathBuf,
+    pub jobd_socket: PathBuf,
+    pub jobd_uid: u32,
+    pub request_timeout_secs: u64,
+    pub state_dir: PathBuf,
+    pub chunk_bytes: u64,
+    pub token_issuers: Vec<String>,
+}
+
+impl Options {
+    pub fn validate(self) -> Result<Config> {
+        if !self.socket.is_absolute() || !self.jobd_socket.is_absolute() {
+            bail!("--socket and --jobd-socket must be absolute paths");
+        }
+        if self.request_timeout_secs == 0 {
+            bail!("--request-timeout-secs must be positive");
+        }
+        if self.chunk_bytes == 0 || self.chunk_bytes > MAX_CHUNK_BYTES {
+            bail!("--chunk-bytes must be positive and at most {MAX_CHUNK_BYTES}");
+        }
+        let state_dir = match self.state_dir {
+            Some(path) => {
+                if !path.is_absolute() {
+                    bail!("--state-dir must be an absolute path");
+                }
+                path
+            }
+            None => self
+                .socket
+                .parent()
+                .context("--socket must be inside a directory so --state-dir can default")?
+                .join("state"),
+        };
+        let mut token_issuers = Vec::with_capacity(self.token_issuers.len());
+        for issuer in &self.token_issuers {
+            token_issuers
+                .push(crate::registry::issuer_origin(issuer).context("invalid --token-issuer")?);
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let jobd_uid = self.jobd_uid.unwrap_or_else(|| unsafe { libc::geteuid() });
+        Ok(Config {
+            socket: self.socket,
+            jobd_socket: self.jobd_socket,
+            jobd_uid,
+            request_timeout_secs: self.request_timeout_secs,
+            state_dir,
+            chunk_bytes: self.chunk_bytes,
+            token_issuers,
+        })
+    }
+}

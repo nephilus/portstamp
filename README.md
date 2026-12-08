@@ -2,17 +2,92 @@
 
 Portstamp stages files from a local intake directory, extracts supported archives under resource limits, and scans the originals and derived files with ClamAV. The Linux console shows coverage, disposition, and receipts. Portstamp does not encrypt its own storage; provision the quarantine volume separately.
 
-**Report only.** A scan is not a malware-free certification. A signed waiver records a decision but does not change scan coverage or release a held job. Portstamp has no upload or delivery workflow.
+**Report only.** A scan is not a malware-free certification. A signed waiver records a decision but does not change scan coverage or release a held job. A release authorization request and the approver's signed decision are recorded as evidence; an approved decision may issue a short-lived capability binding. A separate `portstamp-uploader` service can then push the exact authorized originals as an OCI artifact to a destination the release policy permits, and jobd records the registry-confirmed manifest digest. Delivery is evidence of an authorized transport, not a malware-free certification.
+
+## Release uploader (phase 3)
+
+`portstamp-uploader` is a separate unprivileged service with the only network access in the
+deployment. jobd is off the network and has no destination credentials; it hands the uploader one
+issued capability, the destination, the expiry and the receipt, plus read-only descriptors for
+exactly the originals the authorization binds. The uploader cannot open a path in the quarantine
+tree. It rechecks the capability with jobd before each registry request.
+
+There is no login command and no credential store. When an issued capability is deliverable, the
+release screen asks for a registry username and its password or access token. The username shows
+as typed; the secret is masked. Both live only in the console's memory and the RPC message that
+starts the delivery, never on disk, in an argument, an environment value or a log line, and jobd
+does not store them. Entering both starts one delivery for the current capability and nothing
+else.
+
+The uploader sends the two values packed as `username:secret` for Basic authentication on the
+registry's protected repository request. If the registry answers that request with a Bearer
+challenge, the uploader fetches a token scoped to exactly `repository:<name>:pull,push` from the
+issuer the challenge names and pushes with that token; a registry that accepts Basic directly gets
+no token exchange. The issuer must share the destination's origin. Repeat
+`--token-issuer <ORIGIN>` only to allow an approved separate token service; a challenge naming any
+other origin is refused before the Basic credential is sent. Nexus's OCI `/v2/` handshake and
+ordinary registry Basic auth both fit this path, including a registry whose `/v2/` answers 200 and
+challenges only the protected repository.
+
+Each original remains one uncompressed OCI layer. The uploader streams one transport chunk at a
+time, up to 128 MiB, using `POST`, `PATCH` with `Content-Range`, and a final digest `PUT`. These
+are transport requests, not scan chunks. The receipt JSON is the config blob
+(`application/vnd.portstamp.receipt.v1+json`). The uploader commits `job-{id}` only after all
+blobs are verified.
+
+After a dropped response, the uploader asks the registry for the confirmed offset before sending
+more bytes. Its private `--state-dir` holds opaque session URLs, offsets and pending manifest
+metadata. It never holds original bytes or registry credentials. Retrying requires a still-valid
+authorization and re-entering the credential. Already stored blobs are reused by digest. If the
+registry has discarded an upload session, only that unfinished blob starts again.
+
+The manifest still allows at most 4096 originals. Chunking bounds request size; it does not
+raise the registry's maximum blob size. Registry limits and 4–40 TB delivery times need
+qualification on the pilot target.
+`oci://` destinations require TLS; `oci+http://` is accepted only for a loopback test registry.
+
+A local mock registry exercise lives in `tests/oci.py`; the real-Nexus proof is gated behind
+`PORTSTAMP_NEXUS_URL`, `PORTSTAMP_NEXUS_USER` and `PORTSTAMP_NEXUS_PASSWORD` (never production).
+The real proof ran against a disposable `sonatype/nexus3:latest` (Community Edition, 3.99.0)
+container with an OCI hosted repository on a dedicated `httpPort` connector and the
+`OciBearerToken` realm active. Two deployment facts it surfaced: the Community Edition blocks
+all uploads until an administrator accepts the EULA
+(`GET`/`POST /service/rest/v1/system/eula`), and the OCI connector's port is set through the
+`oci.httpPort` attribute — `http.connector.port` does not bind a connector for OCI repositories.
+The community container has no User Token realm, so the proof used ordinary administrator
+Basic credentials; Nexus user tokens are a licensed feature and their acceptance in the
+`/v2/` Bearer handshake remains a production-side prerequisite to confirm on the licensed
+installation before the first real release.
+
+## USB media broker (phase 2)
+
+`portstamp-mediad` is a separate, privileged media broker. It ships in the 0.1.3 release archive
+and runs as its own service alongside jobd. jobd defaults its socket to
+`/run/portstamp/mediad/mediad.sock` and never touches USBGuard itself.
+
+The broker verifies a signed `portstamp-device-allowlist/1` body against a pinned Ed25519 trust
+file, selects the one attached mass-storage device by physical port and descriptor hash, authorizes
+exactly that device through USBGuard, and mounts it read-only (`ro,nodev,nosuid,noexec`) in a
+private mount namespace. It refuses hubs, devices behind a hub, composites, network interfaces and
+anything that is not a single mass-storage interface. Without a provisioned allowlist it starts but
+refuses every mount. The trust file, signed allowlist and signature are runtime files under
+`/etc/portstamp`; none is part of the repository or an image.
+
+The operator requests and ends grants through jobd (`DeviceMount`, `DeviceRelease`, `DeviceGrants`
+on the jobd protocol); only the job's submitting account is admitted. Each grant is recorded in the
+additive `device_grants` ledger table and appears in the receipt's `intake.device_grants` section
+with the device evidence, mount options and window. The broker's own deployment (account, unit,
+capability limits, USBGuard baseline) lives in the `portstamp-bootc` repository.
 
 ## Linux release
 
-[GitHub Releases](https://github.com/nephilus/portstamp/releases) publishes an application-only tarball for x86-64 Linux, built on Ubuntu 24.04. It contains jobd, the operator and approver TUI, the extraction worker, the waiver CLI, the definitions importer, and license notices. It does not include an OS image, scanner, definitions, account setup, or service units.
+[GitHub Releases](https://github.com/nephilus/portstamp/releases) publishes an application-only tarball for x86-64 Linux, built on Ubuntu 24.04. It contains jobd, the operator and approver TUI, the media broker, the release uploader, the extraction worker, the waiver CLI, the definitions importer, and license notices. It does not include an OS image, scanner, definitions, account setup, or service units.
 
 Verify and unpack the two downloaded assets together:
 
 ```sh
-sha256sum --check portstamp-0.1.2-linux-x86_64.tar.gz.sha256
-tar -xzf portstamp-0.1.2-linux-x86_64.tar.gz
+sha256sum --check portstamp-0.1.3-linux-x86_64.tar.gz.sha256
+tar -xzf portstamp-0.1.3-linux-x86_64.tar.gz
 ```
 
 The checksum detects corruption; it does not authenticate an offline update. Establish the source of the expected checksum before moving the package to a disconnected host.
@@ -21,14 +96,21 @@ The checksum detects corruption; it does not authenticate an offline update. Est
 
 - Linux x86-64 with glibc compatible with Ubuntu 24.04, user namespaces, and `/usr/bin/bwrap`.
 - `libarchive.so.13` and ClamAV 1.5.4. jobd uses `clamscan` and defaults to the `clamd` backend. Use `--clamscan`, `--clamd` and `--lib-dir` if the pinned scanner is installed outside the system paths.
-- `/usr/bin/openssl` for signed definitions and waiver operations. Bring a compatible definitions set separately; Portstamp does not download it. `portstamp-import-definitions --help` describes the signed offline import.
-- An 80×24 or larger terminal. Launch the operator console with `portstamp-tui --socket PATH`. For a two-account test, configure jobd with `--operator-uid`, `--approver-uid` and `--waiver-trust`, and launch the approver console as the separate account with `portstamp-tui --socket PATH --approver-key PATH`. See `portstamp-jobd --help` for the socket directory and intake permissions.
+- `/usr/bin/openssl` for signed definitions and waiver or release operations. Bring a compatible definitions set separately; Portstamp does not download it. `portstamp-import-definitions --help` describes the signed offline import.
+- An 80×24 or larger terminal. Launch the operator console with `portstamp-tui --socket PATH`; the `l` key on a reported job opens the masked release-request screen. For a two-account test, configure jobd with `--operator-uid`, `--approver-uid` and `--waiver-trust`, and launch the approver console as the separate account with `portstamp-tui --socket PATH --approver-key PATH`. Add `--release-trust PATH` to enable release authorization records; the release approver console is `portstamp-tui --socket PATH --release-approver-key PATH`, and only the approver account may import a release decision in the two-account workflow. See `portstamp-jobd --help` for the socket directory and intake permissions.
 
 ## Develop and test
 
 Use Rust 1.88 or newer, Python 3.10 or newer, and tmux. Run with synthetic fixtures only. `just dev` opens the development console; `just check`, `just test-fast` and `just test-integration` run the local checks. The integration tests read `PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD` and `PORTSTAMP_LIB_DIR` when the pinned scanner is not at the default paths.
 
 On a disposable Linux test host with root access, `sudo --preserve-env=PORTSTAMP_CLAMSCAN,PORTSTAMP_LIB_DIR unshare --net python3 -B tests/approval.py --roles` runs the synthetic waiver flow under three distinct numeric UIDs. Build debug binaries first. The proof does not create accounts or configure login services. It is not a substitute for testing the actual laptop.
+
+`python3 -B tests/usb.py` proves the media broker with a fake sysfs tree, a fake USBGuard CLI and a
+protocol-faithful jobd fixture broker: signed-allowlist refusal and expiry, port-authority refusal,
+hub/composite/NIC classification, grant rollback when a mount is refused, the operator RPCs, the
+additive ledger table and the receipt evidence. It needs no real USB device, no root and no
+scanner. The successful privileged mount path is covered by the broker's unit tests with an
+explicit fake mount backend; an actual mount still requires the appliance deployment.
 
 ## Build and publish
 
@@ -37,9 +119,9 @@ Install [cargo-about 0.9.3](https://github.com/EmbarkStudios/cargo-about/release
 ```sh
 cargo fetch --locked
 cargo build --locked --release --bins
-scripts/package-release.sh 0.1.2 target dist
+scripts/package-release.sh 0.1.3 target dist
 ```
 
-`cargo fetch --locked` resolves the whole lockfile, including packages that are not built on Linux, because the offline license collection reads every locked package. Use the version in `Cargo.toml`. The script packages the five executables and notices, then checks the archive and runs the extracted binaries without requiring a scanner. For GitHub publishing, push an annotated tag such as `v0.1.2` on a commit reachable from `main`. The release workflow checks the tag against `Cargo.toml`, runs CI, and publishes the archive and checksum only after the checks pass.
+`cargo fetch --locked` resolves the whole lockfile, including packages that are not built on Linux, because the offline license collection reads every locked package. Use the version in `Cargo.toml`. The script packages the seven executables and notices, then checks the archive and runs the extracted binaries without requiring a scanner. For GitHub publishing, push an annotated tag such as `v0.1.3` on a commit reachable from `main`. The release workflow checks the tag and `Cargo.lock` against `Cargo.toml`, runs CI, and publishes the archive and checksum only after the checks pass.
 
 Portstamp is licensed under [Apache-2.0](LICENSE). The archive also includes notices for bundled dependencies.

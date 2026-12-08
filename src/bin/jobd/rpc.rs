@@ -1,10 +1,15 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use portstamp::device_allowlist::{DeviceGrant, GrantState};
+use portstamp::release::{DeliveryState, ReleaseOutcome, ReleaseRecord, ReleaseState};
+use portstamp::uploader::token_is_bounded;
 use portstamp::waiver::{WaiverInput, WaiverRecord};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use crate::options::Roles;
 use crate::protocol::{Reply, Request};
+use crate::release as release_auth;
+use crate::release_trust::ReleaseTrust;
 use crate::waiver::{self, Candidate};
 use crate::waiver_trust::Trust;
 use crate::worker::Engine;
@@ -18,35 +23,40 @@ const MAX_REPLY: usize = 200 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
     /// The single-account report-only daemon. `service` is the daemon's own account, which is
-    /// the only account the owner-only socket admits.
-    Legacy { service: u32 },
+    /// the only account the owner-only socket admits; `uploader` is the optional dedicated
+    /// release uploader account.
+    Legacy { service: u32, uploader: Option<u32> },
     /// The two-account workflow: the operator intakes, starts, tracks and exports, and captures
     /// and reads its own waiver requests; the approver only reviews the queue and imports
-    /// signed decisions.
-    Roles(Roles),
+    /// signed decisions; the dedicated uploader may only present a capability.
+    Roles { roles: Roles, uploader: Option<u32> },
 }
 
 impl Access {
     fn of(config: &crate::options::Config) -> Self {
         match config.roles {
-            Some(roles) => Self::Roles(roles),
+            Some(roles) => Self::Roles {
+                roles,
+                uploader: config.uploader_uid,
+            },
             None => Self::Legacy {
                 // SAFETY: geteuid has no preconditions and cannot fail.
                 service: unsafe { libc::geteuid() },
+                uploader: config.uploader_uid,
             },
         }
     }
 
     /// Whether the socket must be reachable by more than its owner's account.
     fn shared(&self) -> bool {
-        matches!(self, Self::Roles(_))
+        matches!(self, Self::Roles { .. })
     }
 
     /// The operator account of the two-account workflow; only meaningful in role mode.
     fn operator(&self) -> u32 {
         match self {
-            Self::Roles(roles) => roles.operator,
-            Self::Legacy { service } => *service,
+            Self::Roles { roles, .. } => roles.operator,
+            Self::Legacy { service, .. } => *service,
         }
     }
 
@@ -54,20 +64,30 @@ impl Access {
     /// controller is touched, so an unauthorised peer can neither read state nor start work.
     fn admit(&self, uid: u32, request: &Request) -> Result<Role> {
         match self {
-            Self::Legacy { service } => {
-                ensure!(
-                    uid == *service,
-                    "local peer uid {uid} is not the daemon's account"
-                );
-                Ok(Role::Legacy)
+            Self::Legacy { service, uploader } => {
+                if uid == *service {
+                    Ok(Role::Legacy)
+                } else if *uploader == Some(uid) {
+                    ensure!(
+                        matches!(request, Request::DeliveryVerify { .. }),
+                        "the release uploader may only present a capability"
+                    );
+                    Ok(Role::Uploader)
+                } else {
+                    bail!("local peer uid {uid} is not a permitted account")
+                }
             }
-            Self::Roles(roles) => {
+            Self::Roles { roles, uploader } => {
                 let role = if uid == roles.operator {
                     Role::Operator
                 } else if uid == roles.approver {
                     Role::Approver
+                } else if *uploader == Some(uid) {
+                    Role::Uploader
                 } else {
-                    bail!("local peer uid {uid} is neither the operator nor the approver");
+                    bail!(
+                        "local peer uid {uid} is neither the operator, the approver, nor the uploader"
+                    );
                 };
                 match role {
                     Role::Approver => ensure!(
@@ -76,15 +96,37 @@ impl Access {
                             Request::WaiverQueue { .. }
                                 | Request::WaiverShow { .. }
                                 | Request::WaiverImport { .. }
+                                | Request::ReleaseQueue { .. }
+                                | Request::ReleaseShow { .. }
+                                | Request::ReleaseImport { .. }
+                                | Request::ReleaseStatus { .. }
+                                | Request::ReleaseDeliver { .. }
                         ),
-                        "the approver may only review the waiver queue and import signed decisions"
+                        "the approver may only review queue entries, import signed decisions, and start a delivery"
                     ),
-                    Role::Operator => ensure!(
-                        !matches!(
-                            request,
-                            Request::WaiverQueue { .. } | Request::WaiverImport { .. }
-                        ),
-                        "only the approver reviews the waiver queue and imports decisions"
+                    Role::Operator => {
+                        ensure!(
+                            !matches!(
+                                request,
+                                Request::WaiverQueue { .. } | Request::WaiverImport { .. }
+                            ),
+                            "only the approver reviews the waiver queue and imports decisions"
+                        );
+                        ensure!(
+                            !matches!(
+                                request,
+                                Request::ReleaseQueue { .. } | Request::ReleaseImport { .. }
+                            ),
+                            "only the approver reviews the release queue and imports release decisions"
+                        );
+                        ensure!(
+                            !matches!(request, Request::DeliveryVerify { .. }),
+                            "only the release uploader may verify a delivery"
+                        );
+                    }
+                    Role::Uploader => ensure!(
+                        matches!(request, Request::DeliveryVerify { .. }),
+                        "the release uploader may only present a capability"
                     ),
                     Role::Legacy => {}
                 }
@@ -100,13 +142,21 @@ enum Role {
     Legacy,
     /// The two-account operator: every operator request, and its own waiver requests.
     Operator,
-    /// The two-account approver: the queue, review and import only.
+    /// The two-account approver: the queue, review, import and the credential entry that starts a
+    /// delivery.
     Approver,
+    /// The dedicated release uploader: capability verification only. The terminal result
+    /// travels on the handoff connection jobd opened.
+    Uploader,
 }
 
 struct Controller {
     engine: Mutex<Engine>,
     export: Mutex<()>,
+    /// Serialises media grant requests across the broker call. The engine lock is dropped while
+    /// the broker mounts or unmounts, so this guard is what keeps two operators from racing a
+    /// second grant against the first.
+    grants: Mutex<()>,
     waiver_trust: Option<Trust>,
     access: Access,
 }
@@ -118,23 +168,30 @@ pub fn serve(config: crate::options::Config) -> Result<()> {
         .map(Trust::load)
         .transpose()?;
     let access = Access::of(&config);
-    if let Access::Roles(roles) = access {
+    let engine = Engine::open(config)?;
+    let release_note = if engine.release_trust.is_some() {
+        "; release authorization records enabled; OCI delivery only through the release uploader"
+    } else {
+        "; no content delivery"
+    };
+    if let Access::Roles { roles, .. } = access {
         eprintln!(
-            "portstamp-jobd: two-account report-only workflow; operator uid {}, approver uid {}; \
-             no release authority, no Cyber approval",
+            "portstamp-jobd: two-account workflow; operator uid {}, approver uid {}; \
+             no Cyber approval{release_note}",
             roles.operator, roles.approver
         );
     }
-    let socket = crate::server::Socket::bind(&config.socket, access.shared())?;
+    let socket = crate::server::Socket::bind(&engine.config.socket, access.shared())?;
     let controller = Arc::new(Controller {
-        engine: Mutex::new(Engine::open(config)?),
+        engine: Mutex::new(engine),
         export: Mutex::new(()),
+        grants: Mutex::new(()),
         waiver_trust,
         access,
     });
     if matches!(access, Access::Legacy { .. }) {
         eprintln!(
-            "portstamp-jobd: local development report-only intake; no production isolation, no release authority, no Cyber approval"
+            "portstamp-jobd: local development intake; no production isolation, no Cyber approval{release_note}"
         );
     }
     loop {
@@ -256,6 +313,9 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
             Role::Approver => waiver_reply(read_for_approver(controller, &engine, &id, uid)),
             Role::Legacy => waiver_reply(read_waiver(&engine, &id, uid)),
             Role::Operator => waiver_reply(read_for_operator(controller, &engine, &id, uid)),
+            Role::Uploader => {
+                Reply::Error("waiver refused: the release uploader cannot read waivers".into())
+            }
         },
         Request::WaiverList { job, offset } => {
             let result = (|| {
@@ -285,7 +345,570 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
             })();
             result.unwrap_or_else(|e: anyhow::Error| Reply::Error(format!("waiver refused: {e:#}")))
         }
+        Request::ReleaseRequest { job, input } => {
+            let result = (|| {
+                let trust = engine
+                    .release_trust
+                    .clone()
+                    .context("no release trust file is configured")?;
+                let definitions_max_age = engine.config.definitions_max_age.as_secs();
+                let engine = &mut *engine;
+                release_auth::capture(
+                    &mut engine.ledger,
+                    &engine.custody,
+                    job,
+                    uid,
+                    input,
+                    &trust,
+                    definitions_max_age,
+                )
+            })();
+            release_reply(result)
+        }
+        Request::ReleaseImport {
+            decision,
+            signature,
+        } => {
+            let trust = match engine.release_trust.clone() {
+                Some(trust) => trust,
+                None => {
+                    return Reply::Error(
+                        "release refused: no release trust file is configured".into(),
+                    );
+                }
+            };
+            drop(engine);
+            release_reply(import_release(
+                controller, role, uid, trust, decision, signature,
+            ))
+        }
+        Request::ReleaseShow { id } => {
+            let result = match role {
+                Role::Approver => {
+                    read_release_for_approver(&engine, &id, uid, controller.access.operator())
+                }
+                Role::Legacy => read_release(&engine, &id, uid),
+                Role::Operator => {
+                    read_release_for_operator(&engine, &id, uid, controller.access.operator())
+                }
+                Role::Uploader => Err(anyhow!("the release uploader cannot read release records")),
+            };
+            release_reply(result)
+        }
+        Request::ReleaseQueue { offset } => {
+            let result = (|| {
+                let trust = engine
+                    .release_trust
+                    .as_ref()
+                    .context("no release trust file is configured")?;
+                let (entries, more) = engine.ledger.release_queue(
+                    &trust.policy_sha256,
+                    &trust.key_sha256,
+                    controller.access.operator(),
+                    uid,
+                    offset,
+                )?;
+                Ok(Reply::ReleaseQueue { entries, more })
+            })();
+            result
+                .unwrap_or_else(|e: anyhow::Error| Reply::Error(format!("release refused: {e:#}")))
+        }
+        Request::ReleaseStatus { job } => {
+            engine.reap();
+            let result = (|| {
+                let trust = engine
+                    .release_trust
+                    .as_ref()
+                    .context("no release trust file is configured")?;
+                ensure!(engine.ledger.job(job)?.is_some(), "unknown job");
+                if role != Role::Approver {
+                    ensure!(
+                        engine.ledger.peer_uid(job)? == uid,
+                        "release status is restricted to the job's submitting UID"
+                    );
+                }
+                let Some(status) = engine.ledger.release_status(job)? else {
+                    return Ok(Reply::ReleaseStatus(None));
+                };
+                let record = engine
+                    .ledger
+                    .release(&status.request_id)?
+                    .context("release request disappeared")?;
+                match role {
+                    Role::Approver => check_release_approver_scope(
+                        &record,
+                        trust,
+                        controller.access.operator(),
+                        uid,
+                    )?,
+                    Role::Operator => check_release_operator_scope(
+                        &record,
+                        trust,
+                        controller.access.operator(),
+                        uid,
+                    )?,
+                    Role::Legacy => release_auth::check_requester(&record, uid)?,
+                    Role::Uploader => bail!("the release uploader cannot read release status"),
+                }
+                Ok(Reply::ReleaseStatus(Some(status)))
+            })();
+            result.unwrap_or_else(|e: anyhow::Error| {
+                Reply::Error(format!("release status refused: {e:#}"))
+            })
+        }
+        Request::ReleaseDeliver {
+            job,
+            request_id,
+            token,
+        } => {
+            let result = (|| {
+                let trust = engine
+                    .release_trust
+                    .clone()
+                    .context("no release trust file is configured")?;
+                ensure!(
+                    token_is_bounded(&token),
+                    "the delivery credential must be nonempty, trimmed, at most {} bytes, and contain no control characters",
+                    portstamp::uploader::MAX_TOKEN_BYTES
+                );
+                let record = engine
+                    .ledger
+                    .release(&request_id)?
+                    .context("unknown release request")?;
+                ensure!(
+                    record.request.job == job,
+                    "release request names a different job"
+                );
+                match role {
+                    Role::Legacy => release_auth::check_requester(&record, uid)?,
+                    Role::Operator => check_release_operator_scope(
+                        &record,
+                        &trust,
+                        controller.access.operator(),
+                        uid,
+                    )?,
+                    Role::Approver => check_release_approver_scope(
+                        &record,
+                        &trust,
+                        controller.access.operator(),
+                        uid,
+                    )?,
+                    Role::Uploader => bail!("the release uploader may not start a delivery"),
+                }
+                match record.status.state {
+                    ReleaseState::Issued => {}
+                    ReleaseState::Expired => {
+                        bail!("release capability expired before delivery")
+                    }
+                    _ => bail!("release authorization is not issued; nothing can be delivered"),
+                }
+                let capability = engine
+                    .ledger
+                    .capability_for_request(&request_id)?
+                    .context("release authorization has no issued capability")?;
+                ensure!(
+                    capability.manifest_sha256 == record.request.manifest_sha256
+                        && capability.destination == record.request.input.destination,
+                    "release capability does not bind the recorded manifest and destination"
+                );
+                let at = portstamp::release::now()?;
+                ensure!(
+                    at < capability.expires_unix,
+                    "release capability expired before delivery"
+                );
+                if let Some(delivery) = &record.status.delivery {
+                    match delivery.state {
+                        // A completed delivery is idempotent: the recorded digest is the result.
+                        DeliveryState::Delivered => {
+                            return Ok(Reply::DeliveryStarted { job, request_id });
+                        }
+                        DeliveryState::Delivering => {
+                            bail!("a delivery is already in progress for this authorization")
+                        }
+                        DeliveryState::Failed => {}
+                    }
+                }
+                if engine
+                    .ledger
+                    .begin_delivery(&request_id, &capability.id, job, at)?
+                    .is_some()
+                {
+                    return Ok(Reply::DeliveryStarted { job, request_id });
+                }
+                if let Err(error) = engine.start_delivery(&request_id, &capability.id, token) {
+                    let detail = format!("the delivery handoff could not start: {error:#}");
+                    let _ = engine.ledger.record_delivery(
+                        &capability.id,
+                        DeliveryState::Failed,
+                        None,
+                        &detail,
+                        at,
+                    );
+                    return Err(error);
+                }
+                Ok(Reply::DeliveryStarted { job, request_id })
+            })();
+            result
+                .unwrap_or_else(|e: anyhow::Error| Reply::Error(format!("delivery refused: {e:#}")))
+        }
+        Request::DeliveryVerify { capability } => {
+            let result = (|| {
+                let delivery = engine
+                    .ledger
+                    .delivery_for_capability(&capability)?
+                    .context("no delivery is recorded for this capability")?;
+                ensure!(
+                    delivery.state == DeliveryState::Delivering,
+                    "delivery is not in progress"
+                );
+                let at = portstamp::release::now()?;
+                ensure!(
+                    at < delivery.expires_unix,
+                    "release capability expired during delivery"
+                );
+                Ok(Reply::DeliveryVerified {
+                    expires_unix: delivery.expires_unix,
+                    manifest_sha256: delivery.manifest_sha256,
+                })
+            })();
+            result.unwrap_or_else(|e: anyhow::Error| {
+                Reply::Error(format!("delivery verification refused: {e:#}"))
+            })
+        }
+        Request::DeviceMount { job } => {
+            drop(engine);
+            device_reply(mount_device(controller, job, uid))
+        }
+        Request::DeviceRelease { grant } => {
+            drop(engine);
+            device_reply(release_device(controller, &grant, uid))
+        }
+        Request::DeviceGrants { job, offset } => {
+            let result = (|| {
+                ensure!(engine.ledger.job(job)?.is_some(), "unknown job");
+                ensure!(
+                    engine.ledger.peer_uid(job)? == uid,
+                    "media grants are restricted to the job's submitting UID"
+                );
+                let (grants, more) = engine.ledger.device_grant_page(
+                    job,
+                    offset as usize,
+                    crate::protocol::PAGE_SIZE,
+                )?;
+                Ok(Reply::DeviceGrants { grants, more })
+            })();
+            result.unwrap_or_else(|e: anyhow::Error| {
+                Reply::Error(format!("media grants refused: {e:#}"))
+            })
+        }
     }
+}
+
+fn device_reply(result: Result<DeviceGrant>) -> Reply {
+    match result {
+        Ok(grant) => Reply::DeviceGrant(Box::new(grant)),
+        Err(e) => Reply::Error(format!("media grant refused: {e:#}")),
+    }
+}
+
+/// Requests one transient mount from the broker. The durable intent row is committed first; a
+/// refusal or a failed mount closes it, a mounted grant keeps the broker's evidence. The engine
+/// lock is not held across the broker call.
+fn mount_device(controller: &Controller, job: i64, uid: u32) -> Result<DeviceGrant> {
+    let _operation = controller
+        .grants
+        .try_lock()
+        .map_err(|_| anyhow!("a media grant request is already in progress"))?;
+    let (client, request_id, grant_id, started) = {
+        let mut engine = controller
+            .engine
+            .lock()
+            .map_err(|_| anyhow!("controller unavailable"))?;
+        ensure!(engine.ledger.job(job)?.is_some(), "unknown job {job}");
+        ensure!(
+            engine.ledger.peer_uid(job)? == uid,
+            "media mounts are restricted to the job's submitting UID"
+        );
+        ensure!(
+            engine.ledger.open_grant(job)?.is_none(),
+            "a media grant is already open for job {job}"
+        );
+        let request_id = engine.ledger.request_id(job)?;
+        let grant_id = portstamp::release::random_id()?;
+        let started = crate::fsutil::unix_now().max(0) as u64;
+        engine
+            .ledger
+            .begin_device_grant(&grant_id, job, &request_id, started)?;
+        (
+            crate::mediad::Client::new(&engine.config.mediad_socket),
+            request_id,
+            grant_id,
+            started,
+        )
+    };
+    match client.grant(&grant_id, job, &request_id) {
+        Ok(grant) => {
+            let mut engine = controller
+                .engine
+                .lock()
+                .map_err(|_| anyhow!("controller unavailable"))?;
+            if let Err(error) = engine.ledger.complete_device_grant(&grant) {
+                // The mount exists but the evidence row could not be completed. Revoke the
+                // mount and close the durable intent as failed; if either step itself fails,
+                // the open row is left for startup reconciliation.
+                let release = client.release(&grant_id);
+                let detail = match &release {
+                    Ok(_) => format!("recording the mounted media grant failed: {error:#}"),
+                    Err(release_error) => format!(
+                        "recording the mounted media grant failed: {error:#}; revoking the mount also failed: {release_error:#}"
+                    ),
+                };
+                let ended = crate::fsutil::unix_now().max(0) as u64;
+                if release.is_ok()
+                    && let Err(ledger_error) = engine.ledger.end_device_grant(
+                        &grant_id,
+                        GrantState::Failed,
+                        &detail,
+                        ended,
+                    )
+                {
+                    eprintln!(
+                        "portstamp-jobd: failed media grant {grant_id} could not be recorded: {ledger_error:#}"
+                    );
+                }
+                return Err(error).context("recording the mounted media grant");
+            }
+            Ok(grant)
+        }
+        Err(error) => {
+            if let Ok(mut engine) = controller.engine.lock()
+                && let Err(ledger_error) = engine.ledger.end_device_grant(
+                    &grant_id,
+                    GrantState::Refused,
+                    &format!("{error:#}"),
+                    started,
+                )
+            {
+                eprintln!(
+                    "portstamp-jobd: refused media grant {grant_id} could not be recorded: {ledger_error:#}"
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Ends one grant through the broker, then records the end. An already terminal grant is returned
+/// as-is; a broker that no longer holds it is still recorded as released.
+fn release_device(controller: &Controller, grant_id: &str, uid: u32) -> Result<DeviceGrant> {
+    let _operation = controller
+        .grants
+        .try_lock()
+        .map_err(|_| anyhow!("a media grant request is already in progress"))?;
+    let (client, current) = {
+        let engine = controller
+            .engine
+            .lock()
+            .map_err(|_| anyhow!("controller unavailable"))?;
+        let grant = engine
+            .ledger
+            .device_grant(grant_id)?
+            .with_context(|| format!("unknown media grant {grant_id}"))?;
+        ensure!(
+            engine.ledger.peer_uid(grant.job)? == uid,
+            "media grants are restricted to the job's submitting UID"
+        );
+        if grant.state.terminal() {
+            return Ok(grant);
+        }
+        (
+            crate::mediad::Client::new(&engine.config.mediad_socket),
+            grant,
+        )
+    };
+    let ended = client.release(grant_id)?;
+    let mut engine = controller
+        .engine
+        .lock()
+        .map_err(|_| anyhow!("controller unavailable"))?;
+    match ended {
+        Some(grant) => {
+            ensure!(
+                grant.id == grant_id,
+                "media broker answered for another grant"
+            );
+            let ended_unix = grant
+                .ended_unix
+                .context("media broker returned an open released grant")?;
+            engine.ledger.end_device_grant(
+                grant_id,
+                GrantState::Released,
+                &grant.detail,
+                ended_unix,
+            )?;
+        }
+        None => {
+            let ended_unix = crate::fsutil::unix_now().max(0) as u64;
+            engine.ledger.end_device_grant(
+                grant_id,
+                GrantState::Released,
+                &format!(
+                    "broker no longer held the grant; recorded as released from state {}",
+                    current.state.as_str()
+                ),
+                ended_unix,
+            )?;
+        }
+    }
+    engine
+        .ledger
+        .device_grant(grant_id)?
+        .context("media grant disappeared after release")
+}
+
+fn release_reply(result: Result<ReleaseRecord>) -> Reply {
+    match result {
+        Ok(record) => Reply::ReleaseRecord(Box::new(record)),
+        Err(e) => Reply::Error(format!("release refused: {e:#}")),
+    }
+}
+
+fn read_release(engine: &Engine, id: &str, uid: u32) -> Result<ReleaseRecord> {
+    let record = engine
+        .ledger
+        .release(id)?
+        .context("unknown release request")?;
+    release_auth::check_requester(&record, uid)?;
+    Ok(record)
+}
+
+/// The approver's review read: scope is the current policy, pinned key and operator account,
+/// never the requester, so a request captured under a retired policy or by an account that is
+/// no longer the operator is invisible even when its ID is known.
+fn read_release_for_approver(
+    engine: &Engine,
+    id: &str,
+    uid: u32,
+    operator: u32,
+) -> Result<ReleaseRecord> {
+    let trust = engine
+        .release_trust
+        .as_ref()
+        .context("no release trust file is configured")?;
+    let record = engine
+        .ledger
+        .release_for_approver(id)?
+        .context("unknown release request")?;
+    check_release_approver_scope(&record, trust, operator, uid)?;
+    Ok(record)
+}
+
+fn read_release_for_operator(
+    engine: &Engine,
+    id: &str,
+    uid: u32,
+    operator: u32,
+) -> Result<ReleaseRecord> {
+    let trust = engine
+        .release_trust
+        .as_ref()
+        .context("no release trust file is configured")?;
+    let record = engine
+        .ledger
+        .release_for_approver(id)?
+        .context("unknown release request")?;
+    check_release_operator_scope(&record, trust, operator, uid)?;
+    Ok(record)
+}
+
+fn check_release_operator_scope(
+    record: &ReleaseRecord,
+    trust: &ReleaseTrust,
+    operator: u32,
+    uid: u32,
+) -> Result<()> {
+    check_release_approver_scope(record, trust, operator, u32::MAX)?;
+    ensure!(
+        record.request.requested_by_uid == uid,
+        "release requests are restricted to the requesting UID"
+    );
+    Ok(())
+}
+
+/// The approver's scope: the request was captured under the policy and pinned key this daemon
+/// holds, by the live operator account, and the approver is not its own requester.
+fn check_release_approver_scope(
+    record: &ReleaseRecord,
+    trust: &ReleaseTrust,
+    operator: u32,
+    uid: u32,
+) -> Result<()> {
+    let request = &record.request;
+    ensure!(
+        request.policy_sha256 == trust.policy_sha256
+            && request.approver_key_sha256 == trust.key_sha256,
+        "release request was captured under a different policy or approver key"
+    );
+    ensure!(
+        request.requested_by_uid == operator,
+        "release request was captured by an account that is not the current operator"
+    );
+    ensure!(
+        request.requested_by_uid != uid,
+        "the approver may not decide a release it requested itself"
+    );
+    Ok(())
+}
+
+/// The importer records the signed decision and the durable verification intent, then returns
+/// without waiting on custody: release verification rehashes the payload asynchronously.
+fn import_release(
+    controller: &Controller,
+    role: Role,
+    uid: u32,
+    trust: ReleaseTrust,
+    signed_json: String,
+    signature_hex: String,
+) -> Result<ReleaseRecord> {
+    let decision = trust.verify(&signed_json, &signature_hex)?;
+    let mut engine = controller
+        .engine
+        .lock()
+        .map_err(|_| anyhow!("controller unavailable"))?;
+    let mut record = engine
+        .ledger
+        .release(&decision.request_id)?
+        .context("unknown release request")?;
+    match role {
+        // Legacy: the importer must be the account that captured the request. Two-account: the
+        // importer is the approver account, and the stored requester must be the live operator.
+        Role::Legacy => release_auth::check_requester(&record, uid)?,
+        Role::Operator => {
+            bail!("the operator may not import a release decision; the approver imports it")
+        }
+        Role::Approver => {
+            check_release_approver_scope(&record, &trust, controller.access.operator(), uid)?;
+        }
+        Role::Uploader => bail!("the release uploader may not import a release decision"),
+    }
+    let at = portstamp::release::now()?;
+    release_auth::check_decision(&record, &decision, &trust, at)?;
+    release_auth::check_binding(&engine.ledger, &engine.custody, &record.request)?;
+    let imported = release_auth::imported(decision, signed_json, signature_hex, &trust, uid, at);
+    engine.ledger.insert_release_decision(&imported)?;
+    if imported.decision.outcome == ReleaseOutcome::Approved
+        && let Err(e) = engine.start_release(&record.request.id, &trust)
+    {
+        eprintln!(
+            "portstamp-jobd: release {} recorded but verification could not start: {e:#}",
+            record.request.id
+        );
+    }
+    record = engine
+        .ledger
+        .release(&record.request.id)?
+        .context("release request disappeared after import")?;
+    Ok(record)
 }
 
 fn waiver_reply(result: Result<WaiverRecord>) -> Reply {
@@ -460,6 +1083,7 @@ fn import_waiver(
             check_approver_scope(&record, trust, controller.access.operator(), uid)?;
             record.request.requested_by_uid
         }
+        Role::Uploader => bail!("the release uploader may not import a waiver decision"),
     };
     if role == Role::Legacy {
         waiver::check_requester(&record, requester)?;
@@ -528,15 +1152,19 @@ mod tests {
 
     const OPERATOR: u32 = 2000;
     const APPROVER: u32 = 3000;
+    const UPLOADER: u32 = 4000;
     const SERVICE: u32 = 1000;
     const POLICY: &str = "c";
     const KEY: &str = "b";
 
     fn roles() -> Access {
-        Access::Roles(Roles {
-            operator: OPERATOR,
-            approver: APPROVER,
-        })
+        Access::Roles {
+            roles: Roles {
+                operator: OPERATOR,
+                approver: APPROVER,
+            },
+            uploader: Some(UPLOADER),
+        }
     }
 
     fn operator_requests() -> Vec<Request> {
@@ -556,7 +1184,22 @@ mod tests {
                 input: input(),
             },
             Request::WaiverList { job: 1, offset: 0 },
+            Request::ReleaseRequest {
+                job: 1,
+                input: release_input(),
+            },
+            Request::DeviceMount { job: 1 },
+            Request::DeviceRelease {
+                grant: "a".repeat(64),
+            },
+            Request::DeviceGrants { job: 1, offset: 0 },
         ]
+    }
+
+    fn uploader_requests() -> Vec<Request> {
+        vec![Request::DeliveryVerify {
+            capability: "a".repeat(64),
+        }]
     }
 
     fn approver_requests() -> Vec<Request> {
@@ -567,7 +1210,24 @@ mod tests {
                 decision: "{}".into(),
                 signature: "0".repeat(128),
             },
+            Request::ReleaseQueue { offset: 0 },
+            Request::ReleaseImport {
+                decision: "{}".into(),
+                signature: "0".repeat(128),
+            },
+            Request::ReleaseDeliver {
+                job: 1,
+                request_id: "a".repeat(64),
+                token: "token".into(),
+            },
         ]
+    }
+
+    fn release_input() -> portstamp::release::ReleaseInput {
+        portstamp::release::ReleaseInput {
+            destination: "s3://approved".into(),
+            justification: "approved migration".into(),
+        }
     }
 
     fn input() -> WaiverInput {
@@ -664,6 +1324,102 @@ mod tests {
             signature: "0".repeat(128),
         };
         assert!(access.admit(OPERATOR, &import).is_err());
+        // The release decision is approver-only in the same way, and the release queue is the
+        // approver's alone; browsing a request and polling its status are shared reads.
+        let release_import = Request::ReleaseImport {
+            decision: "{}".into(),
+            signature: "0".repeat(128),
+        };
+        assert!(
+            access.admit(OPERATOR, &release_import).is_err(),
+            "operator admitted to release import"
+        );
+        assert_eq!(
+            access
+                .admit(APPROVER, &release_import)
+                .expect("approver release import"),
+            Role::Approver
+        );
+        assert!(
+            access
+                .admit(OPERATOR, &Request::ReleaseQueue { offset: 0 })
+                .is_err()
+        );
+        assert!(
+            access
+                .admit(
+                    APPROVER,
+                    &Request::ReleaseRequest {
+                        job: 1,
+                        input: release_input()
+                    }
+                )
+                .is_err(),
+            "approver admitted to release capture"
+        );
+        let release_show = Request::ReleaseShow { id: "x".into() };
+        assert_eq!(
+            access
+                .admit(APPROVER, &release_show)
+                .expect("approver release review"),
+            Role::Approver
+        );
+        assert_eq!(
+            access
+                .admit(OPERATOR, &release_show)
+                .expect("operator release review"),
+            Role::Operator
+        );
+        let release_status = Request::ReleaseStatus { job: 1 };
+        assert_eq!(
+            access
+                .admit(APPROVER, &release_status)
+                .expect("approver release status"),
+            Role::Approver
+        );
+        assert_eq!(
+            access
+                .admit(OPERATOR, &release_status)
+                .expect("operator release status"),
+            Role::Operator
+        );
+        // Delivery starts from the issued authorization. Both the job's operator and the
+        // approver holding the token may start it under their own scope rule.
+        let deliver = Request::ReleaseDeliver {
+            job: 1,
+            request_id: "a".repeat(64),
+            token: "token".into(),
+        };
+        assert_eq!(
+            access.admit(OPERATOR, &deliver).expect("operator delivery"),
+            Role::Operator
+        );
+        assert_eq!(
+            access.admit(APPROVER, &deliver).expect("approver delivery"),
+            Role::Approver
+        );
+        // Capability verification is the uploader's alone. Neither workflow account may present
+        // a capability, and the uploader may do nothing else; the terminal result travels on the
+        // handoff connection instead of an RPC.
+        for request in uploader_requests() {
+            assert_eq!(
+                access.admit(UPLOADER, &request).expect("uploader request"),
+                Role::Uploader
+            );
+            assert!(access.admit(OPERATOR, &request).is_err());
+            assert!(access.admit(APPROVER, &request).is_err());
+            assert!(access.admit(SERVICE, &request).is_err());
+        }
+        for request in [
+            Request::Active,
+            Request::ReleaseDeliver {
+                job: 1,
+                request_id: "a".repeat(64),
+                token: "token".into(),
+            },
+        ] {
+            assert!(access.admit(UPLOADER, &request).is_err());
+        }
         // The queue is the approver's alone; the operator tracks its own requests per job.
         assert!(
             access
@@ -696,7 +1452,10 @@ mod tests {
 
     #[test]
     fn legacy_admits_only_the_service_account() {
-        let access = Access::Legacy { service: SERVICE };
+        let access = Access::Legacy {
+            service: SERVICE,
+            uploader: Some(UPLOADER),
+        };
         assert_eq!(
             access
                 .admit(SERVICE, &Request::Intake { offset: 0 })
@@ -714,6 +1473,18 @@ mod tests {
                 .is_err()
         );
         assert!(access.admit(0, &Request::Active).is_err());
+        assert_eq!(
+            access
+                .admit(
+                    UPLOADER,
+                    &Request::DeliveryVerify {
+                        capability: "a".repeat(64)
+                    }
+                )
+                .expect("uploader callback"),
+            Role::Uploader
+        );
+        assert!(access.admit(UPLOADER, &Request::Active).is_err());
         assert!(!access.shared());
         assert!(roles().shared());
     }

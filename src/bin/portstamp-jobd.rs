@@ -4,6 +4,8 @@ use clap::Parser;
 mod clamd;
 #[path = "jobd/custody.rs"]
 mod custody;
+#[path = "jobd/delivery.rs"]
+mod delivery;
 #[path = "jobd/extract.rs"]
 mod extract;
 #[path = "jobd/fsutil.rs"]
@@ -12,10 +14,16 @@ mod fsutil;
 mod intake;
 #[path = "jobd/ledger.rs"]
 mod ledger;
+#[path = "jobd/mediad.rs"]
+mod mediad;
 #[path = "jobd/options.rs"]
 mod options;
 #[path = "jobd/receipt.rs"]
 mod receipt;
+#[path = "jobd/release.rs"]
+mod release;
+#[path = "jobd/release_trust.rs"]
+mod release_trust;
 #[path = "jobd/rpc.rs"]
 mod rpc;
 #[path = "jobd/scanjob.rs"]
@@ -28,6 +36,8 @@ mod server;
 mod source;
 #[path = "jobd/state.rs"]
 mod state;
+#[path = "jobd/uploader.rs"]
+mod uploader;
 #[path = "jobd/waiver.rs"]
 mod waiver;
 #[path = "jobd/waiver_trust.rs"]

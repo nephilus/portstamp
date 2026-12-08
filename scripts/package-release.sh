@@ -12,8 +12,8 @@
 #   portstamp-VERSION-linux-x86_64.tar.gz
 #   portstamp-VERSION-linux-x86_64.tar.gz.sha256
 #
-# The archive holds one directory, portstamp-VERSION-linux-x86_64/, with bin/ (the five
-# executables), README.md, LICENSE and THIRD-PARTY-NOTICES.md. Every member is owned by
+# The archive holds one directory, portstamp-VERSION-linux-x86_64/, with bin/ (the executables
+# listed below), README.md, LICENSE and THIRD-PARTY-NOTICES.md. Every member is owned by
 # root:root with fixed modes and mtimes, so the same inputs produce the same archive bytes.
 #
 # The dependency notices are rendered by cargo-about 0.9.3 (install it with
@@ -24,8 +24,8 @@
 # including packages that are not built on Linux (such as Windows-only dependencies).
 #
 # After writing the archive the script extracts it and checks it without any scanner: the
-# extracted binaries must be byte-identical to the staged ones, and each of the five must run
-# and print its usage from the extracted tree. It exits non-zero on any failure and leaves no
+# extracted binaries must be byte-identical to the staged ones, and each must run and print its
+# usage from the extracted tree. It exits non-zero on any failure and leaves no
 # partial asset behind.
 set -euo pipefail
 
@@ -35,11 +35,13 @@ readonly TARGET_TRIPLE=${PORTSTAMP_TARGET_TRIPLE:-x86_64-unknown-linux-gnu}
 readonly CARGO_ABOUT_VERSION=0.9.3
 # The release binaries, and nothing else: no development harness, fixtures or tests.
 readonly BINARIES=(
+    portstamp-import-definitions
     portstamp-jobd
+    portstamp-mediad
     portstamp-tui
+    portstamp-uploader
     portstamp-waiver
     portstamp-worker-extract
-    portstamp-import-definitions
 )
 
 usage() {
@@ -142,7 +144,13 @@ chmod 644 -- "$notices"
 # --- archive --------------------------------------------------------------------------------
 
 # Fixed ownership, modes and mtimes keep the archive reproducible; sorted names keep the member
-# order stable.
+# order stable. The executables are exactly BINARIES, so a staged binary cannot be left out of the
+# archive by a second hand-maintained list.
+members=("$bundle" "$bundle/bin")
+for name in "${BINARIES[@]}"; do
+    members+=("$bundle/bin/$name")
+done
+members+=("$bundle/LICENSE" "$bundle/README.md" "$bundle/THIRD-PARTY-NOTICES.md")
 tar --create --file "$work/$bundle.tar" \
     --directory "$work" \
     --owner=0 --group=0 --numeric-owner \
@@ -151,9 +159,7 @@ tar --create --file "$work/$bundle.tar" \
     --format=gnu \
     --mode='u+rwX,go+rX,go-w' \
     --no-recursion \
-    "$bundle" "$bundle/bin" "$bundle/bin/portstamp-jobd" "$bundle/bin/portstamp-import-definitions" \
-    "$bundle/bin/portstamp-tui" "$bundle/bin/portstamp-waiver" "$bundle/bin/portstamp-worker-extract" \
-    "$bundle/LICENSE" "$bundle/README.md" "$bundle/THIRD-PARTY-NOTICES.md"
+    "${members[@]}"
 gzip -9 -n -- "$work/$bundle.tar"
 
 # --- verify the written archive -------------------------------------------------------------
@@ -192,8 +198,11 @@ for name in "${BINARIES[@]}"; do
             die "extracted $name --help failed: $usage_text"
         case $name in
             portstamp-tui | portstamp-waiver) grep -qF -- '--socket' <<<"$usage_text" ;;
+            portstamp-uploader) grep -qF -- '--jobd-socket' <<<"$usage_text" ;;
             portstamp-jobd) grep -qF -- '--intake' <<<"$usage_text" ;;
+            portstamp-mediad) grep -qF -- '--allowlist' <<<"$usage_text" ;;
             portstamp-import-definitions) grep -qF -- '--bundle' <<<"$usage_text" ;;
+            *) die "no --help assertion for $name; add one for every allowlisted binary" ;;
         esac || die "extracted $name --help does not describe itself"
     fi
 done

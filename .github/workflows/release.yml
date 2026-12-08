@@ -26,7 +26,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Tag is the manifest version on main
+      - name: Tag and lockfile are the manifest version on main
         id: version
         env:
           TAG: ${{ github.ref_name }}
@@ -34,6 +34,12 @@ jobs:
           manifest=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
           if [[ ! $manifest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || $TAG != "v$manifest" ]]; then
             echo "::error::tag $TAG does not match the manifest version $manifest"
+            exit 1
+          fi
+          # Cargo.lock names the package version too; a stale lockfile fails the --locked build.
+          lock=$(sed -n '/^name = "portstamp"$/{n;s/^version = "\(.*\)"$/\1/p;q;}' Cargo.lock)
+          if [[ $lock != "$manifest" ]]; then
+            echo "::error::Cargo.lock records portstamp ${lock:-<none>}, not $manifest"
             exit 1
           fi
           if [[ $(git cat-file -t "refs/tags/$TAG") != tag ]]; then

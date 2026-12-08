@@ -184,6 +184,10 @@ mod tests {
             scan_workers: 2,
             extractor: "/e".into(),
             waiver_trust: None,
+            release_trust: None,
+            mediad_socket: portstamp::mediad::DEFAULT_SOCKET.into(),
+            uploader_socket: portstamp::uploader::DEFAULT_SOCKET.into(),
+            uploader_uid: None,
             benchmark_timings: false,
             roles: None,
         }

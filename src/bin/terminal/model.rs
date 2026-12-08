@@ -10,6 +10,89 @@ pub enum Screen {
     Active,
     History,
     Results,
+    Release,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseStage {
+    /// The operator is entering the destination and justification; both render masked.
+    Form,
+    /// The request is submitted and the console waits for jobd to record it.
+    Waiting,
+    /// The recorded request and its authorization state are shown.
+    Status,
+    /// The operator is entering the registry username and password or access token. The secret
+    /// renders masked, and both values are wiped from this structure as soon as they have been
+    /// handed to the RPC thread.
+    Credential,
+    /// The delivery intent is recorded and jobd is handing the capability to the uploader.
+    DeliveryWaiting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseField {
+    Destination,
+    Justification,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialField {
+    Username,
+    Secret,
+}
+
+pub struct Release {
+    pub job: i64,
+    pub stage: ReleaseStage,
+    pub destination: String,
+    pub justification: String,
+    pub field: ReleaseField,
+    pub request_id: Option<String>,
+    pub status: Option<portstamp::release::ReleaseStatus>,
+    /// The registry username while it is being typed. Rendered plainly: it identifies the
+    /// account and is not a secret.
+    pub username: String,
+    /// The registry password or access token while it is being typed. Never rendered, never
+    /// copied into a notice.
+    pub secret: String,
+    /// Which credential field receives keystrokes.
+    pub credential_field: CredentialField,
+    pub notice: Option<String>,
+    pub last_seen: Option<Instant>,
+}
+
+impl Release {
+    pub fn new(job: i64) -> Self {
+        Self {
+            job,
+            stage: ReleaseStage::Form,
+            destination: String::new(),
+            justification: String::new(),
+            field: ReleaseField::Destination,
+            request_id: None,
+            status: None,
+            username: String::new(),
+            secret: String::new(),
+            credential_field: CredentialField::Username,
+            notice: None,
+            last_seen: None,
+        }
+    }
+
+    /// Overwrites and clears the typed username and secret. The secret is a bearer credential;
+    /// this shortens its lifetime in the console process but is not a claim that memory is
+    /// unrecoverable.
+    pub fn wipe_credential(&mut self) {
+        // SAFETY: NUL bytes keep the buffer valid UTF-8, and the string is cleared before it is
+        // read again.
+        unsafe {
+            self.username.as_bytes_mut().fill(0);
+            self.secret.as_bytes_mut().fill(0);
+        }
+        self.username.clear();
+        self.secret.clear();
+        self.credential_field = CredentialField::Username;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +151,8 @@ pub struct App {
     pub connection: Option<String>,
     /// Newest job still being processed, from `Active` discovery; not the tracked job's state.
     pub running: Option<i64>,
+    /// The operator release-authorization screen's state.
+    pub release: Release,
 }
 
 impl App {
@@ -112,6 +197,7 @@ impl App {
             notice: None,
             connection: None,
             running: None,
+            release: Release::new(0),
         }
     }
 
@@ -169,6 +255,11 @@ impl App {
             notice: None,
         };
         self.screen = Screen::Results;
+    }
+
+    pub fn open_release(&mut self, job: i64) {
+        self.release = Release::new(job);
+        self.screen = Screen::Release;
     }
 
     pub fn visible_rows(&self) -> Vec<Row<'_>> {

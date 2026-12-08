@@ -198,6 +198,22 @@ impl Custody {
         Ok(Published::Intact(sha))
     }
 
+    /// Opens one published original for the delivery handoff. The caller has already checked the
+    /// recorded digest; this checks the exact size and refuses a second link, so the descriptor
+    /// handed to the uploader names the one file the ledger binds.
+    pub fn open_original(&self, job: i64, seq: usize, expected: u64) -> Result<File> {
+        let dirs = self.job(job)?;
+        let name = format!("{seq:04}");
+        let file = fsutil::open_regular_at(&dirs.original, &name)?;
+        if fsutil::nlink(&file)? != 1 {
+            bail!("original {seq} has extra links");
+        }
+        if fsutil::file_size(&file)? != expected {
+            bail!("original {seq} no longer has its selected size");
+        }
+        Ok(file)
+    }
+
     pub fn stage(&self, job: i64, seq: usize, source: &mut File, expected: u64) -> Result<String> {
         let dirs = self.job(job)?;
         let name = format!("{seq:04}");
@@ -264,10 +280,18 @@ impl Custody {
         Ok(tree)
     }
 
-    pub fn validate_frozen(&self, job: i64) -> Result<FrozenTree> {
+    /// The controller-published frozen manifest without re-reading the tree. This is only for
+    /// constructing a release request or rechecking its binding; `validate_frozen` is the custody
+    /// check, and release verification calls it before issuing a capability.
+    pub fn frozen_manifest(&self, job: i64) -> Result<Vec<FrozenFile>> {
         let dirs = self.job(job)?;
         let bytes = fsutil::read_at(&dirs.job, FROZEN)?.context("frozen manifest missing")?;
-        let rows: Vec<FrozenFile> = serde_json::from_slice(&bytes)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn validate_frozen(&self, job: i64) -> Result<FrozenTree> {
+        let dirs = self.job(job)?;
+        let rows = self.frozen_manifest(job)?;
         let mut files = Vec::with_capacity(rows.len());
         for row in rows {
             let FrozenFile {

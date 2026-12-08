@@ -1,5 +1,9 @@
 pub mod definitions;
+pub mod device_allowlist;
+pub mod mediad;
 pub mod protocol;
+pub mod release;
+pub mod uploader;
 pub mod waiver;
 
 use serde::{Deserialize, Serialize};

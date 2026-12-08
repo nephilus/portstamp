@@ -23,7 +23,7 @@ enum ScanBackend {
 #[command(
     name = "portstamp-jobd",
     version,
-    about = "Portstamp local intake: report-only first slice, no release authority"
+    about = "Portstamp local intake: report-only first slice with release authorization and OCI delivery evidence"
 )]
 pub struct Options {
     #[arg(long, value_name = "PATH")]
@@ -95,6 +95,28 @@ pub struct Options {
     /// file_classes (array), and allow_limited_chunk_evidence (boolean).
     #[arg(long, value_name = "PATH")]
     pub waiver_trust: Option<PathBuf>,
+    /// Enable release authorization records with a separate operator-provisioned trust file.
+    ///
+    /// Absolute path to a JSON object with policy_id, approver, public_key_pem (Ed25519), and
+    /// the destinations the policy permits. With --operator-uid and --approver-uid, only the
+    /// approver account may import a signed decision; in the single-account development mode the
+    /// daemon account imports it, exactly as waiver decisions work. An accepted authorization
+    /// issues a capability record; no content is delivered by this slice.
+    #[arg(long, value_name = "PATH")]
+    pub release_trust: Option<PathBuf>,
+    /// The media broker's restricted socket. jobd asks it to mount the one attached, allowlisted
+    /// device for an operator request. Without a reachable broker every USB mount request is
+    /// refused; the rest of the intake path is unaffected.
+    #[arg(long, value_name = "PATH", default_value = portstamp::mediad::DEFAULT_SOCKET)]
+    pub mediad_socket: PathBuf,
+    /// The release uploader's restricted socket. jobd hands one issued capability and the
+    /// exact bound descriptors to this service; it never pushes content itself.
+    #[arg(long, value_name = "PATH", default_value = portstamp::uploader::DEFAULT_SOCKET)]
+    pub uploader_socket: PathBuf,
+    /// Dedicated uploader account. Only this uid may verify capabilities in the two-account
+    /// workflow. Delivery results return on the handoff connection.
+    #[arg(long, value_name = "UID", requires = "release_trust")]
+    pub uploader_uid: Option<u32>,
     /// Development benchmark: emit one JSON timing line per completed phase on stderr.
     #[arg(long)]
     pub benchmark_timings: bool,
@@ -134,6 +156,13 @@ pub struct Config {
     pub scan_workers: u32,
     pub extractor: PathBuf,
     pub waiver_trust: Option<PathBuf>,
+    pub release_trust: Option<PathBuf>,
+    /// The media broker socket. It stays configured even when the broker is absent; a USB mount
+    /// request then fails closed rather than the daemon refusing to start.
+    pub mediad_socket: PathBuf,
+    pub uploader_socket: PathBuf,
+    /// The account allowed to act as the release uploader; never the operator or approver.
+    pub uploader_uid: Option<u32>,
     pub benchmark_timings: bool,
     /// Present only when both `--operator-uid` and `--approver-uid` were given; otherwise the
     /// daemon keeps the single-account legacy behaviour.
@@ -221,9 +250,13 @@ impl Options {
         if !self.intake.is_absolute()
             || !self.state.is_absolute()
             || !self.socket.is_absolute()
+            || !self.mediad_socket.is_absolute()
+            || !self.uploader_socket.is_absolute()
             || !definitions.is_absolute()
         {
-            bail!("--intake, --state, --socket and the definitions path must be absolute");
+            bail!(
+                "--intake, --state, --socket, --mediad-socket, --uploader-socket and the definitions path must be absolute"
+            );
         }
         let extractor = match self.extractor {
             Some(path) => path,
@@ -246,6 +279,18 @@ impl Options {
             (None, None) => None,
             _ => bail!("--operator-uid and --approver-uid must be given together"),
         };
+        if let Some(uploader) = self.uploader_uid {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            if uploader == 0 || uploader == euid {
+                bail!("--uploader-uid must not be root or the daemon's own uid {euid}");
+            }
+            if let Some(roles) = roles
+                && (uploader == roles.operator || uploader == roles.approver)
+            {
+                bail!("--uploader-uid must be a different account from the operator and approver");
+            }
+        }
         Ok(Config {
             socket: self.socket,
             intake: self.intake,
@@ -270,6 +315,10 @@ impl Options {
             scan_workers: self.scan_workers,
             extractor,
             waiver_trust: self.waiver_trust,
+            release_trust: self.release_trust,
+            mediad_socket: self.mediad_socket,
+            uploader_socket: self.uploader_socket,
+            uploader_uid: self.uploader_uid,
             benchmark_timings: self.benchmark_timings,
             roles,
         })
@@ -335,6 +384,10 @@ mod tests {
             scan_workers: DEFAULT_SCAN_WORKERS,
             extractor: Some("/e".into()),
             waiver_trust: None,
+            release_trust: None,
+            mediad_socket: portstamp::mediad::DEFAULT_SOCKET.into(),
+            uploader_socket: portstamp::uploader::DEFAULT_SOCKET.into(),
+            uploader_uid: None,
             benchmark_timings: false,
             operator_uid: None,
             approver_uid: None,

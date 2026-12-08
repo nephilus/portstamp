@@ -13,11 +13,13 @@ use portstamp::protocol::Request;
 pub mod approval;
 mod approval_sign;
 mod model;
+pub mod release_approval;
+mod release_sign;
 mod rpc;
 mod ui;
 mod update;
 
-use model::App;
+use model::{App, ReleaseStage, Screen};
 use rpc::Client;
 use ui::draw;
 use update::{apply, handle, poll_due};
@@ -76,6 +78,19 @@ fn event_loop(app: &mut App, client: &mut Client, terminal: &mut Console) -> io:
                     job: app.active.job,
                 });
             }
+        }
+        if app.screen == Screen::Release
+            && app.release.stage == ReleaseStage::Status
+            && client.pending() == 0
+            && app
+                .release
+                .last_seen
+                .is_none_or(|seen| seen.elapsed().as_secs() >= 1)
+        {
+            app.release.last_seen = Some(std::time::Instant::now());
+            client.send(Request::ReleaseStatus {
+                job: app.release.job,
+            });
         }
         terminal.draw(|frame| draw(frame, app))?;
         if event::poll(TICK)? {

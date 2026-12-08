@@ -1,14 +1,36 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use crate::fsutil;
+use crate::lib_contract::device_allowlist::{DeviceEvidence, DeviceGrant, GrantState};
+use crate::lib_contract::release::{
+    DeliveryState, ImportedReleaseDecision, ReleaseDelivery, ReleaseQueueEntry, ReleaseRecord,
+    ReleaseRequest, ReleaseState, ReleaseStatus,
+};
 use crate::lib_contract::waiver::{
     ImportedDecision, WaiverQueueEntry, WaiverRecord, WaiverRequest,
 };
 use crate::protocol::{Coverage, Disposition, JobSummary, Processing};
 use crate::state::{JobFile, ObjectRecord, Outcome};
+
+/// The one capability an authorization can issue. Its bearer value never leaves jobd except in
+/// the handoff to the uploader; the ledger returns it only to that internal caller.
+pub(crate) struct CapabilityRecord {
+    pub id: String,
+    pub manifest_sha256: String,
+    pub destination: String,
+    pub expires_unix: u64,
+}
+
+/// One delivery attempt joined with the capability it consumes. `expires_unix` is the capability
+/// window that must still cover every verification and the final completion.
+pub(crate) struct DeliveryRecord {
+    pub state: DeliveryState,
+    pub expires_unix: u64,
+    pub manifest_sha256: String,
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS jobs (
@@ -93,6 +115,89 @@ CREATE TABLE IF NOT EXISTS waiver_decisions (
 );
 ";
 
+/// Additive release-authorization tables. Like the waiver tables, they are created on every
+/// open, own no part of the job schema, and leave `user_version` at 3 so an older reader still
+/// opens the file. Requests, decisions and capabilities are insert-only: a request ID names one
+/// immutable claim set, a request has at most one signed decision, and a request has at most one
+/// capability. The attempt row is the durable release intent and its verification state.
+const RELEASE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS release_requests (
+    id TEXT PRIMARY KEY,
+    job INTEGER NOT NULL REFERENCES jobs (job),
+    request_sha256 TEXT NOT NULL,
+    request_bytes TEXT NOT NULL,
+    created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS release_requests_job ON release_requests (job, created DESC, id DESC);
+CREATE TABLE IF NOT EXISTS release_decisions (
+    request_id TEXT PRIMARY KEY REFERENCES release_requests (id),
+    request_sha256 TEXT NOT NULL,
+    decision_bytes TEXT NOT NULL,
+    signature_hex TEXT NOT NULL,
+    approver TEXT NOT NULL,
+    key_sha256 TEXT NOT NULL,
+    imported_by_uid INTEGER NOT NULL,
+    imported_unix INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS release_attempts (
+    request_id TEXT PRIMARY KEY REFERENCES release_requests (id),
+    job INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    started_unix INTEGER NOT NULL,
+    updated_unix INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS release_capabilities (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE REFERENCES release_requests (id),
+    job INTEGER NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    issued_unix INTEGER NOT NULL,
+    expires_unix INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS release_deliveries (
+    request_id TEXT PRIMARY KEY REFERENCES release_requests (id),
+    capability_id TEXT NOT NULL UNIQUE REFERENCES release_capabilities (id),
+    job INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    oci_manifest_digest TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    started_unix INTEGER NOT NULL,
+    updated_unix INTEGER NOT NULL
+);
+";
+
+/// Additive media-grant table. One row records the durable intent before the broker is called and
+/// the exact device evidence, mount options and window the broker answered with. A partial unique
+/// index keeps at most one open grant per job; a refused or failed attempt closes immediately so a
+/// retry is a new row. The table owns no part of the job schema and never rewrites a job row.
+const DEVICE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS device_grants (
+    id TEXT PRIMARY KEY,
+    job INTEGER NOT NULL REFERENCES jobs (job),
+    request_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    via_port TEXT NOT NULL DEFAULT '',
+    vendor_id TEXT NOT NULL DEFAULT '',
+    product_id TEXT NOT NULL DEFAULT '',
+    serial TEXT NOT NULL DEFAULT '',
+    descriptor_sha256 TEXT NOT NULL DEFAULT '',
+    block_device TEXT NOT NULL DEFAULT '',
+    filesystem TEXT NOT NULL DEFAULT '',
+    mount_options TEXT NOT NULL DEFAULT '',
+    allowlist_policy_sha256 TEXT NOT NULL DEFAULT '',
+    allowlist_sha256 TEXT NOT NULL DEFAULT '',
+    started_unix INTEGER NOT NULL,
+    ended_unix INTEGER
+);
+CREATE INDEX IF NOT EXISTS device_grants_job ON device_grants (job, started_unix DESC, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS device_grants_open ON device_grants (job) WHERE ended_unix IS NULL;
+";
+
 const VERSION: i64 = 3;
 
 pub struct Ledger {
@@ -112,14 +217,19 @@ impl Ledger {
                 let tx = conn.transaction()?;
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(WAIVER_SCHEMA)?;
+                tx.execute_batch(RELEASE_SCHEMA)?;
+                tx.execute_batch(DEVICE_SCHEMA)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.commit()?;
             }
             VERSION => {
-                // A v3 ledger predates exception capture. The tables are additive and the
-                // version is left alone, so an older reader still accepts the file.
+                // A v3 ledger predates exception capture and release authorization. The tables
+                // are additive and the version is left alone, so an older reader still accepts
+                // the file.
                 let tx = conn.transaction()?;
                 tx.execute_batch(WAIVER_SCHEMA)?;
+                tx.execute_batch(RELEASE_SCHEMA)?;
+                tx.execute_batch(DEVICE_SCHEMA)?;
                 tx.commit()?;
             }
             _ => bail!("unsupported ledger schema version {version}"),
@@ -737,6 +847,792 @@ impl Ledger {
         }
         Ok(())
     }
+
+    /// Captures one release request, serialized exactly once. The stored text is the canonical
+    /// body its digest and any later decision bind; it is written with `INSERT`, never replaced.
+    /// The attempt row is the durable intent that shows the request is awaiting authorization.
+    pub fn insert_release_request(&mut self, request: &ReleaseRequest) -> Result<ReleaseRecord> {
+        let (body, sha256) = release_request_body(request)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO release_requests (id, job, request_sha256, request_bytes, created)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                request.id,
+                request.job,
+                sha256,
+                body,
+                request.requested_unix as i64
+            ],
+        )?;
+        if inserted == 0 {
+            let stored: String = tx.query_row(
+                "SELECT request_sha256 FROM release_requests WHERE id = ?1",
+                params![request.id],
+                |row| row.get(0),
+            )?;
+            if stored != sha256 {
+                bail!(
+                    "release request {} already recorded with different content",
+                    request.id
+                );
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO release_attempts
+                 (request_id, job, state, detail, manifest_sha256, destination, started_unix, updated_unix)
+             VALUES (?1, ?2, 'pending', 'awaiting approver authorization', ?3, ?4, ?5, ?5)",
+            params![
+                request.id,
+                request.job,
+                request.manifest_sha256,
+                request.input.destination,
+                request.requested_unix as i64
+            ],
+        )?;
+        tx.commit()?;
+        self.release(&request.id)?
+            .context("release request disappeared after capture")
+    }
+
+    /// One release request with its decision, durable attempt state and capability expiry. The
+    /// stored request text is re-hashed on read so a row cannot silently disagree with its digest.
+    pub fn release(&self, id: &str) -> Result<Option<ReleaseRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT r.request_bytes, r.request_sha256,
+                        d.decision_bytes, d.approver, d.key_sha256, d.imported_by_uid,
+                        d.imported_unix, d.signature_hex,
+                        a.state, a.detail, a.manifest_sha256, a.destination, a.updated_unix,
+                        c.expires_unix,
+                        dl.state, dl.oci_manifest_digest, dl.detail, dl.updated_unix
+                 FROM release_requests r
+                 LEFT JOIN release_decisions d ON d.request_id = r.id
+                 LEFT JOIN release_attempts a ON a.request_id = r.id
+                 LEFT JOIN release_capabilities c ON c.request_id = r.id
+                 LEFT JOIN release_deliveries dl ON dl.request_id = r.id
+                 WHERE r.id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, Option<i64>>(12)?,
+                        row.get::<_, Option<i64>>(13)?,
+                        row.get::<_, Option<String>>(14)?,
+                        row.get::<_, Option<String>>(15)?,
+                        row.get::<_, Option<String>>(16)?,
+                        row.get::<_, Option<i64>>(17)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            body,
+            request_sha256,
+            decision,
+            approver,
+            key_sha256,
+            uid,
+            imported,
+            signature,
+            state,
+            detail,
+            manifest,
+            destination,
+            updated,
+            capability_expires,
+            delivery_state,
+            delivery_digest,
+            delivery_detail,
+            delivery_updated,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        if sha256_hex(body.as_bytes()) != request_sha256 {
+            bail!("stored release request digest does not match its body");
+        }
+        let request: ReleaseRequest =
+            serde_json::from_str(&body).context("reading stored release request")?;
+        let decision = match (decision, approver, key_sha256, uid, imported, signature) {
+            (
+                Some(body),
+                Some(approver),
+                Some(key_sha256),
+                Some(uid),
+                Some(imported),
+                Some(signature),
+            ) => Some(ImportedReleaseDecision {
+                decision: serde_json::from_str(&body).context("reading stored release decision")?,
+                signed_json: body,
+                signature_hex: signature,
+                approver,
+                key_sha256,
+                imported_by_uid: uid.max(0) as u32,
+                imported_unix: imported.max(0) as u64,
+            }),
+            (None, None, None, None, None, None) => None,
+            _ => bail!("release decision {id} is stored incompletely"),
+        };
+        let state_text = state.unwrap_or_else(|| "pending".into());
+        let delivery = delivery_state.map(|state| ReleaseDelivery {
+            state: DeliveryState::parse(&state).unwrap_or(DeliveryState::Failed),
+            oci_manifest_digest: delivery_digest,
+            detail: delivery_detail.unwrap_or_default(),
+            updated_unix: delivery_updated
+                .map(|value| value.max(0) as u64)
+                .unwrap_or(request.requested_unix),
+        });
+        let mut status = ReleaseStatus {
+            request_id: request.id.clone(),
+            job: request.job,
+            state: ReleaseState::parse(&state_text).unwrap_or(ReleaseState::Pending),
+            detail: detail.unwrap_or_default(),
+            manifest_sha256: manifest.unwrap_or_else(|| request.manifest_sha256.clone()),
+            destination: destination.unwrap_or_else(|| request.input.destination.clone()),
+            expires_unix: decision.as_ref().map(|record| record.decision.expires_unix),
+            capability_expires_unix: capability_expires.map(|value| value.max(0) as u64),
+            delivery: delivery.clone(),
+            updated_unix: updated
+                .map(|value| value.max(0) as u64)
+                .unwrap_or(request.requested_unix),
+        };
+        // Expiry is a read-time property of an issued capability, never a stored transition. A
+        // delivered release keeps its issued state: the delivery evidence outlives the window.
+        if status.state == ReleaseState::Issued
+            && delivery
+                .as_ref()
+                .is_none_or(|delivery| delivery.state != DeliveryState::Delivered)
+            && status
+                .capability_expires_unix
+                .is_some_and(|expires| expires <= fsutil::unix_now().max(0) as u64)
+        {
+            status.state = ReleaseState::Expired;
+        }
+        Ok(Some(ReleaseRecord {
+            request,
+            request_sha256,
+            request_json: body,
+            decision,
+            status,
+        }))
+    }
+
+    /// One bounded page of release requests the approver may act on now, newest capture first:
+    /// still pending, captured under the current policy and pinned key by the live operator
+    /// account, and not submitted by the approver. Filtered in SQL, like the waiver queue.
+    pub fn release_queue(
+        &self,
+        policy_sha256: &str,
+        approver_key_sha256: &str,
+        operator_uid: u32,
+        approver_uid: u32,
+        offset: u32,
+    ) -> Result<(Vec<ReleaseQueueEntry>, bool)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.job, r.request_bytes FROM release_requests r
+             LEFT JOIN release_decisions d ON d.request_id = r.id
+             WHERE d.request_id IS NULL
+               AND json_extract(r.request_bytes, '$.policy_sha256') = ?1
+               AND json_extract(r.request_bytes, '$.approver_key_sha256') = ?2
+               AND json_extract(r.request_bytes, '$.requested_by_uid') = ?3
+               AND json_extract(r.request_bytes, '$.requested_by_uid') <> ?4
+             ORDER BY r.created DESC, r.id DESC LIMIT ?5 OFFSET ?6",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                policy_sha256,
+                approver_key_sha256,
+                i64::from(operator_uid),
+                i64::from(approver_uid),
+                crate::protocol::PAGE_SIZE as i64 + 1,
+                i64::from(offset)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        let mut entries = Vec::new();
+        let mut more = false;
+        for row in rows {
+            if entries.len() == crate::protocol::PAGE_SIZE {
+                more = true;
+                break;
+            }
+            let (id, job, body) = row?;
+            let request: ReleaseRequest =
+                serde_json::from_str(&body).context("reading stored release request")?;
+            entries.push(ReleaseQueueEntry {
+                id,
+                job,
+                requested_by_uid: request.requested_by_uid,
+                destination: request.input.destination,
+            });
+        }
+        Ok((entries, more))
+    }
+
+    /// The approver's review read. The caller still checks the policy and key scope against the
+    /// loaded release trust.
+    pub fn release_for_approver(&self, id: &str) -> Result<Option<ReleaseRecord>> {
+        self.release(id)
+    }
+
+    /// The newest release request for a job, whether pending, decided or concluded. Used by the
+    /// status poll and the receipt's release section.
+    pub fn latest_release(&self, job: i64) -> Result<Option<ReleaseRecord>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM release_requests WHERE job = ?1 ORDER BY created DESC, id DESC LIMIT 1",
+                params![job],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.release(&id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn release_status(&self, job: i64) -> Result<Option<ReleaseStatus>> {
+        Ok(self.latest_release(job)?.map(|record| record.status))
+    }
+
+    /// Records an imported signed release decision. The request digest is taken from the
+    /// decision itself and must match the stored request, and the request must not already have
+    /// a decision, so the insert is one atomic statement. An approval moves the durable attempt
+    /// to `verifying` in the same transaction: the release worker may then rehash custody without
+    /// the decision or intent being lost to a crash. A denial is a concluded state.
+    pub fn insert_release_decision(&mut self, imported: &ImportedReleaseDecision) -> Result<()> {
+        let decision = &imported.decision;
+        let bound = decision.request_sha256.as_str();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT INTO release_decisions
+                 (request_id, request_sha256, decision_bytes, signature_hex, approver, key_sha256, imported_by_uid, imported_unix)
+             SELECT id, request_sha256, ?3, ?4, ?5, ?6, ?7, ?8
+             FROM release_requests WHERE id = ?1 AND request_sha256 = ?2",
+            params![
+                decision.request_id,
+                bound,
+                imported.signed_json,
+                imported.signature_hex,
+                imported.approver,
+                imported.key_sha256,
+                imported.imported_by_uid,
+                imported.imported_unix as i64,
+            ],
+        )?;
+        if inserted == 0 {
+            bail!(
+                "release decision for {} does not bind the stored request, or one is already recorded",
+                decision.request_id
+            );
+        }
+        let (state, detail) = match decision.outcome {
+            crate::lib_contract::release::ReleaseOutcome::Approved => (
+                ReleaseState::Verifying,
+                "decision recorded; release verification starts",
+            ),
+            crate::lib_contract::release::ReleaseOutcome::Denied => {
+                (ReleaseState::Denied, "release authorization was denied")
+            }
+        };
+        let changed = tx.execute(
+            "UPDATE release_attempts SET state = ?2, detail = ?3, updated_unix = ?4
+             WHERE request_id = ?1 AND state = 'pending'",
+            params![
+                decision.request_id,
+                state.as_str(),
+                detail,
+                imported.imported_unix as i64
+            ],
+        )?;
+        if changed == 0 {
+            bail!(
+                "release attempt for {} is not awaiting a decision",
+                decision.request_id
+            );
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Advances a durable release attempt after verification. Only a `verifying` attempt may
+    /// transition, so a stale or duplicate worker can never overwrite an issued capability or a
+    /// recorded refusal.
+    pub fn set_release_state(
+        &mut self,
+        request_id: &str,
+        state: ReleaseState,
+        detail: &str,
+    ) -> Result<()> {
+        ensure!(
+            matches!(
+                state,
+                ReleaseState::Verifying | ReleaseState::Issued | ReleaseState::Refused
+            ),
+            "invalid release state transition"
+        );
+        let detail = clip(detail);
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE release_attempts SET state = ?2, detail = ?3, updated_unix = ?4
+             WHERE request_id = ?1 AND state = 'verifying'",
+            params![request_id, state.as_str(), detail, fsutil::unix_now()],
+        )?;
+        if changed == 0 {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM release_attempts WHERE request_id = ?1",
+                    params![request_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match current.as_deref() {
+                // An earlier attempt already reached a durable conclusion; keep it.
+                Some("issued") | Some("refused") | Some("denied") => {}
+                Some(other) => bail!("release attempt is {other}, not verifying"),
+                None => bail!("release attempt is missing"),
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Issues the one capability an authorization can have, binding the job, manifest digest,
+    /// destination and expiry. Inserting is atomic with moving the attempt to `issued`; a
+    /// repeated attempt with the identical binding is accepted, a different one is refused.
+    pub fn issue_capability(
+        &mut self,
+        request_id: &str,
+        id: &str,
+        manifest_sha256: &str,
+        destination: &str,
+        issued_unix: u64,
+        expires_unix: u64,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO release_capabilities
+                 (id, request_id, job, manifest_sha256, destination, issued_unix, expires_unix)
+             SELECT ?1, r.id, r.job, ?2, ?3, ?4, ?5
+             FROM release_requests r JOIN release_attempts a ON a.request_id = r.id
+             WHERE r.id = ?6 AND a.state = 'verifying'",
+            params![
+                id,
+                manifest_sha256,
+                destination,
+                issued_unix as i64,
+                expires_unix as i64,
+                request_id
+            ],
+        )?;
+        if inserted == 0 {
+            let existing: Option<(String, String, i64)> = tx
+                .query_row(
+                    "SELECT manifest_sha256, destination, expires_unix FROM release_capabilities WHERE request_id = ?1",
+                    params![request_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            match existing {
+                Some((manifest, recorded_destination, expires))
+                    if manifest == manifest_sha256
+                        && recorded_destination == destination
+                        && expires == expires_unix as i64 => {}
+                Some(_) => bail!(
+                    "a different release capability is already recorded for this authorization"
+                ),
+                None => bail!("release attempt is not awaiting verification"),
+            }
+        }
+        tx.execute(
+            "UPDATE release_attempts SET state = 'issued', detail = 'release capability issued', updated_unix = ?2
+             WHERE request_id = ?1 AND state IN ('verifying', 'issued')",
+            params![request_id, fsutil::unix_now()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The one capability issued for an authorization, including its expiry. Never returned to a
+    /// terminal; only jobd uses it to hand the bearer value to the uploader.
+    pub fn capability_for_request(&self, request_id: &str) -> Result<Option<CapabilityRecord>> {
+        self.conn
+            .query_row(
+                "SELECT id, manifest_sha256, destination, expires_unix
+                 FROM release_capabilities WHERE request_id = ?1",
+                params![request_id],
+                |row| {
+                    Ok(CapabilityRecord {
+                        id: row.get(0)?,
+                        manifest_sha256: row.get(1)?,
+                        destination: row.get(2)?,
+                        expires_unix: row.get::<_, i64>(3)?.max(0) as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Records the durable intent to deliver before the uploader is contacted. A delivered
+    /// authorization is idempotent and returns its evidence; an attempt still in progress is
+    /// refused rather than duplicated. A failed attempt may be retried under the same capability
+    /// and expiry.
+    pub fn begin_delivery(
+        &mut self,
+        request_id: &str,
+        capability_id: &str,
+        job: i64,
+        at: u64,
+    ) -> Result<Option<ReleaseDelivery>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO release_deliveries
+                 (request_id, capability_id, job, state, oci_manifest_digest, detail, started_unix, updated_unix)
+             SELECT ?1, c.id, c.job, 'delivering', NULL, 'delivery started', ?3, ?3
+             FROM release_capabilities c
+             WHERE c.id = ?2 AND c.request_id = ?1 AND c.job = ?4",
+            params![request_id, capability_id, at as i64, job],
+        )?;
+        if inserted == 0 {
+            let existing: Option<(String, Option<String>, String, i64)> = tx
+                .query_row(
+                    "SELECT state, oci_manifest_digest, detail, updated_unix
+                     FROM release_deliveries WHERE request_id = ?1 AND capability_id = ?2",
+                    params![request_id, capability_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let Some((state, digest, detail, updated)) = existing else {
+                bail!("release capability is not recorded for this authorization");
+            };
+            match DeliveryState::parse(&state) {
+                Some(DeliveryState::Delivered) => {
+                    tx.commit()?;
+                    return Ok(Some(ReleaseDelivery {
+                        state: DeliveryState::Delivered,
+                        oci_manifest_digest: digest,
+                        detail,
+                        updated_unix: updated.max(0) as u64,
+                    }));
+                }
+                Some(DeliveryState::Delivering) => {
+                    bail!("a delivery is already in progress for this authorization")
+                }
+                Some(DeliveryState::Failed) | None => {
+                    let changed = tx.execute(
+                        "UPDATE release_deliveries
+                         SET state = 'delivering', oci_manifest_digest = NULL,
+                             detail = 'delivery retried', started_unix = ?2, updated_unix = ?2
+                         WHERE request_id = ?1 AND capability_id = ?3 AND state <> 'delivered'",
+                        params![request_id, at as i64, capability_id],
+                    )?;
+                    if changed == 0 {
+                        bail!("the delivery record changed while starting a retry");
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// One delivery and the capability it consumes, looked up by the bearer value the uploader
+    /// presents back. The capability is unique, so at most one row matches.
+    pub fn delivery_for_capability(&self, capability: &str) -> Result<Option<DeliveryRecord>> {
+        self.conn
+            .query_row(
+                "SELECT d.state, c.expires_unix, c.manifest_sha256
+                 FROM release_deliveries d
+                 JOIN release_capabilities c ON c.id = d.capability_id
+                 WHERE d.capability_id = ?1",
+                params![capability],
+                |row| {
+                    Ok(DeliveryRecord {
+                        state: DeliveryState::parse(&row.get::<_, String>(0)?)
+                            .unwrap_or(DeliveryState::Failed),
+                        expires_unix: row.get::<_, i64>(1)?.max(0) as u64,
+                        manifest_sha256: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Records a terminal delivery result. Only a `delivering` row may transition, so a stale
+    /// uploader cannot overwrite a completed delivery. An identical repeated success (the same
+    /// registry-confirmed manifest digest) is accepted as idempotent.
+    pub fn record_delivery(
+        &mut self,
+        capability: &str,
+        state: DeliveryState,
+        digest: Option<&str>,
+        detail: &str,
+        at: u64,
+    ) -> Result<()> {
+        ensure!(
+            matches!(state, DeliveryState::Delivered | DeliveryState::Failed),
+            "invalid delivery result state"
+        );
+        let detail = clip(detail);
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE release_deliveries
+             SET state = ?2, oci_manifest_digest = ?3, detail = ?4, updated_unix = ?5
+             WHERE capability_id = ?1 AND state = 'delivering'",
+            params![capability, state.as_str(), digest, detail, at as i64],
+        )?;
+        if changed == 0 {
+            let current: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT state, oci_manifest_digest FROM release_deliveries WHERE capability_id = ?1",
+                    params![capability],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match current {
+                Some((current, recorded))
+                    if current == DeliveryState::Delivered.as_str()
+                        && state == DeliveryState::Delivered
+                        && recorded.as_deref() == digest => {}
+                Some((current, _))
+                    if current == DeliveryState::Failed.as_str()
+                        && state == DeliveryState::Failed => {}
+                Some(_) => bail!("a different delivery result is already recorded"),
+                None => bail!("no delivery is recorded for this capability"),
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks every attempt a crash left in progress as failed. A restarted daemon has no live
+    /// handoff for these rows, so none of them can be completed by their original uploader.
+    pub fn abandon_delivering(&mut self, detail: &str, at: u64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE release_deliveries
+             SET state = 'failed', oci_manifest_digest = NULL, detail = ?1, updated_unix = ?2
+             WHERE state = 'delivering'",
+            params![clip(detail), at as i64],
+        )?)
+    }
+
+    /// Every attempt a crash left in `verifying`, so startup can resume it.
+    pub fn release_verifying(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT request_id FROM release_attempts WHERE state = 'verifying' ORDER BY started_unix, request_id",
+        )?;
+        Ok(stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records the durable intent to mount before the broker is asked. The partial unique index
+    /// allows one open grant per job, so a retry after a crash is reconciled rather than stacked.
+    pub fn begin_device_grant(
+        &mut self,
+        id: &str,
+        job: i64,
+        request_id: &str,
+        started_unix: u64,
+    ) -> Result<()> {
+        ensure!(
+            crate::lib_contract::device_allowlist::is_lower_hex(id, 64),
+            "media grant id must be 64 lowercase hex characters"
+        );
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE job = ?1",
+            params![job],
+            |row| row.get(0),
+        )?;
+        ensure!(exists == 1, "unknown job {job}");
+        self.conn
+            .execute(
+                "INSERT INTO device_grants (id, job, request_id, state, detail, started_unix)
+                 VALUES (?1, ?2, ?3, 'requesting', ?4, ?5)",
+                params![
+                    id,
+                    job,
+                    request_id,
+                    clip("requested a media mount grant"),
+                    started_unix as i64
+                ],
+            )
+            .with_context(|| {
+                format!("recording the media grant intent for job {job} (one grant may be open)")
+            })?;
+        Ok(())
+    }
+
+    /// Stores the broker's mounted grant over the intent row. The broker has already validated
+    /// that the grant binds this job and request; this repeats the binding before storage.
+    pub fn complete_device_grant(&mut self, grant: &DeviceGrant) -> Result<()> {
+        grant.validate_mounted(grant.job, &grant.request_id)?;
+        let changed = self.conn.execute(
+            "UPDATE device_grants SET
+                 state = 'mounted',
+                 detail = ?2,
+                 via_port = ?3,
+                 vendor_id = ?4,
+                 product_id = ?5,
+                 serial = ?6,
+                 descriptor_sha256 = ?7,
+                 block_device = ?8,
+                 filesystem = ?9,
+                 mount_options = ?10,
+                 allowlist_policy_sha256 = ?11,
+                 allowlist_sha256 = ?12,
+                 started_unix = ?13
+             WHERE id = ?1 AND ended_unix IS NULL",
+            params![
+                grant.id,
+                clip(&grant.detail),
+                grant.device.via_port,
+                grant.device.vendor_id,
+                grant.device.product_id,
+                grant.device.serial,
+                grant.device.descriptor_sha256,
+                grant.device.block_device,
+                grant.device.filesystem,
+                grant.mount_options,
+                grant.allowlist_policy_sha256,
+                grant.allowlist_sha256,
+                grant.started_unix as i64,
+            ],
+        )?;
+        ensure!(changed == 1, "media grant {} is not open", grant.id);
+        Ok(())
+    }
+
+    /// Closes one open grant. A refusal or failure that happened before a mount keeps the empty
+    /// device evidence; a release keeps the evidence the mount recorded. Repeating a close is
+    /// idempotent: the first end wins and the row is never reopened.
+    pub fn end_device_grant(
+        &mut self,
+        id: &str,
+        state: crate::lib_contract::device_allowlist::GrantState,
+        detail: &str,
+        ended_unix: u64,
+    ) -> Result<()> {
+        ensure!(
+            state.terminal(),
+            "only a terminal grant state may close a grant"
+        );
+        let changed = self.conn.execute(
+            "UPDATE device_grants SET state = ?2, detail = ?3, ended_unix = ?4
+             WHERE id = ?1 AND ended_unix IS NULL",
+            params![id, state.as_str(), clip(detail), ended_unix as i64],
+        )?;
+        if changed == 0 {
+            ensure!(self.device_grant(id)?.is_some(), "unknown media grant {id}");
+        }
+        Ok(())
+    }
+
+    pub fn device_grant(&self, id: &str) -> Result<Option<DeviceGrant>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, job, request_id, state, detail, via_port, vendor_id, product_id,
+                        serial, descriptor_sha256, block_device, filesystem, mount_options,
+                        allowlist_policy_sha256, allowlist_sha256, started_unix, ended_unix
+                 FROM device_grants WHERE id = ?1",
+                params![id],
+                grant_row,
+            )
+            .optional()?)
+    }
+
+    pub fn open_grant(&self, job: i64) -> Result<Option<DeviceGrant>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, job, request_id, state, detail, via_port, vendor_id, product_id,
+                        serial, descriptor_sha256, block_device, filesystem, mount_options,
+                        allowlist_policy_sha256, allowlist_sha256, started_unix, ended_unix
+                 FROM device_grants WHERE job = ?1 AND ended_unix IS NULL",
+                params![job],
+                grant_row,
+            )
+            .optional()?)
+    }
+
+    /// Every grant of one job, newest first, for the receipt. Never paged: the receipt is the
+    /// complete evidence record.
+    pub fn device_grants(&self, job: i64) -> Result<Vec<DeviceGrant>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, job, request_id, state, detail, via_port, vendor_id, product_id,
+                    serial, descriptor_sha256, block_device, filesystem, mount_options,
+                    allowlist_policy_sha256, allowlist_sha256, started_unix, ended_unix
+             FROM device_grants WHERE job = ?1 ORDER BY started_unix DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![job], grant_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn device_grant_page(
+        &self,
+        job: i64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<DeviceGrant>, bool)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, job, request_id, state, detail, via_port, vendor_id, product_id,
+                    serial, descriptor_sha256, block_device, filesystem, mount_options,
+                    allowlist_policy_sha256, allowlist_sha256, started_unix, ended_unix
+             FROM device_grants WHERE job = ?1 ORDER BY started_unix DESC, rowid DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![job, limit as i64 + 1, offset as i64], grant_row)?;
+        let mut out = Vec::new();
+        let mut more = false;
+        for row in rows {
+            if out.len() == limit {
+                more = true;
+                break;
+            }
+            out.push(row?);
+        }
+        Ok((out, more))
+    }
+
+    /// Open intents and mounts, for startup reconciliation against the broker.
+    pub fn open_device_grants(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT job, id FROM device_grants WHERE ended_unix IS NULL ORDER BY started_unix, rowid",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
 }
 
 /// The digest the stored request text is bound by, and the one a decision must name.
@@ -748,6 +1644,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// to the store so a service and the ledger cannot disagree about what was serialized.
 fn waiver_request_body(request: &WaiverRequest) -> Result<(String, String)> {
     let body = serde_json::to_string(request).context("serializing waiver request")?;
+    let digest = sha256_hex(body.as_bytes());
+    Ok((body, digest))
+}
+
+/// The canonical release request body and the digest a decision's `request_sha256` must name.
+fn release_request_body(request: &ReleaseRequest) -> Result<(String, String)> {
+    let body = serde_json::to_string(request).context("serializing release request")?;
     let digest = sha256_hex(body.as_bytes());
     Ok((body, digest))
 }
@@ -779,6 +1682,39 @@ fn object_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ObjectRecord> {
         evidence: serde_json::from_str(&evidence).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(e))
         })?,
+    })
+}
+
+fn grant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceGrant> {
+    let state_text: String = row.get(3)?;
+    let state = GrantState::parse(&state_text).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            anyhow::anyhow!("unknown media grant state {state_text}").into(),
+        )
+    })?;
+    let device = DeviceEvidence {
+        via_port: row.get(5)?,
+        vendor_id: row.get(6)?,
+        product_id: row.get(7)?,
+        serial: row.get(8)?,
+        descriptor_sha256: row.get(9)?,
+        block_device: row.get(10)?,
+        filesystem: row.get(11)?,
+    };
+    Ok(DeviceGrant {
+        id: row.get(0)?,
+        job: row.get(1)?,
+        request_id: row.get(2)?,
+        state,
+        detail: row.get(4)?,
+        device,
+        mount_options: row.get(12)?,
+        allowlist_policy_sha256: row.get(13)?,
+        allowlist_sha256: row.get(14)?,
+        started_unix: row.get::<_, i64>(15)? as u64,
+        ended_unix: row.get::<_, Option<i64>>(16)?.map(|value| value as u64),
     })
 }
 
@@ -1197,12 +2133,333 @@ mod tests {
         ledger
             .insert_waiver_request(&waiver_request("waiver-1", 1))
             .expect("capturing request");
+        ledger
+            .insert_release_request(&release_request("release-1", 1))
+            .expect("capturing release request");
+        ledger
+            .begin_device_grant(&"a".repeat(64), 1, "req", 1)
+            .expect("recording a media grant intent");
         drop(ledger);
         let conn = Connection::open(&path).expect("reopening v3 ledger");
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("version");
         assert_eq!(version, 3);
+    }
+
+    fn release_request(id: &str, job: i64) -> crate::lib_contract::release::ReleaseRequest {
+        crate::lib_contract::release::ReleaseRequest {
+            format: crate::lib_contract::release::REQUEST_FORMAT.into(),
+            id: id.into(),
+            job,
+            job_request: "req".into(),
+            requested_by_uid: 1000,
+            requested_unix: 1,
+            policy_id: "release-policy-1".into(),
+            policy_sha256: "c".repeat(64),
+            approver_key_sha256: "b".repeat(64),
+            manifest_sha256: "d".repeat(64),
+            scan_sha256: "e".repeat(64),
+            definitions_digest: "f".repeat(64),
+            original_count: 1,
+            derived_count: 0,
+            coverage: crate::protocol::Coverage::CompleteConfiguredInspection,
+            disposition: crate::protocol::Disposition::Held,
+            scan_decision: "fresh".into(),
+            input: crate::lib_contract::release::ReleaseInput {
+                destination: "s3://approved".into(),
+                justification: "approved migration".into(),
+            },
+        }
+    }
+
+    fn release_decision(
+        request: &crate::lib_contract::release::ReleaseRequest,
+        digest: &str,
+        outcome: crate::lib_contract::release::ReleaseOutcome,
+    ) -> crate::lib_contract::release::ReleaseDecision {
+        crate::lib_contract::release::ReleaseDecision {
+            format: crate::lib_contract::release::DECISION_FORMAT.into(),
+            request_id: request.id.clone(),
+            request_sha256: digest.into(),
+            policy_id: request.policy_id.clone(),
+            outcome,
+            destination: request.input.destination.clone(),
+            justification: "approved".into(),
+            issued_unix: 2,
+            expires_unix: 100,
+        }
+    }
+
+    fn imported_release(
+        decision: crate::lib_contract::release::ReleaseDecision,
+    ) -> crate::lib_contract::release::ImportedReleaseDecision {
+        let signed_json = serde_json::to_string(&decision).expect("decision body");
+        crate::lib_contract::release::ImportedReleaseDecision {
+            decision,
+            signed_json,
+            signature_hex: "ab".repeat(64),
+            approver: "release-approver".into(),
+            key_sha256: "b".repeat(64),
+            imported_by_uid: 1001,
+            imported_unix: 4,
+        }
+    }
+
+    #[test]
+    fn release_request_is_stored_once_and_starts_pending() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let request = release_request("release-1", job);
+        let (body, digest) = release_request_body(&request).expect("canonical body");
+        let record = ledger
+            .insert_release_request(&request)
+            .expect("capturing request");
+        assert_eq!(record.request_sha256, digest);
+        assert_eq!(
+            record.status.state,
+            crate::lib_contract::release::ReleaseState::Pending
+        );
+        assert!(record.decision.is_none());
+        assert_eq!(record.request_json, body);
+
+        ledger
+            .insert_release_request(&request)
+            .expect("identical retry");
+        let mut changed = request.clone();
+        changed.input.destination = "s3://elsewhere".into();
+        assert!(ledger.insert_release_request(&changed).is_err());
+        assert_eq!(
+            ledger
+                .latest_release(job)
+                .expect("reading request")
+                .expect("request exists")
+                .request
+                .input
+                .destination,
+            "s3://approved"
+        );
+        assert!(
+            ledger
+                .release_status(job)
+                .expect("reading status")
+                .expect("request exists")
+                .capability_expires_unix
+                .is_none()
+        );
+        assert!(ledger.release("absent").expect("reading request").is_none());
+    }
+
+    #[test]
+    fn release_decision_binds_the_request_digest_once_and_sets_the_intent() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let request = release_request("release-1", job);
+        let record = ledger
+            .insert_release_request(&request)
+            .expect("capturing request");
+
+        let wrong = imported_release(release_decision(
+            &request,
+            &"0".repeat(64),
+            crate::lib_contract::release::ReleaseOutcome::Approved,
+        ));
+        assert!(ledger.insert_release_decision(&wrong).is_err());
+        assert!(
+            ledger
+                .release("release-1")
+                .expect("reading request")
+                .expect("request exists")
+                .decision
+                .is_none()
+        );
+
+        let signed = imported_release(release_decision(
+            &request,
+            &record.request_sha256,
+            crate::lib_contract::release::ReleaseOutcome::Approved,
+        ));
+        let exact = signed.signed_json.clone();
+        ledger
+            .insert_release_decision(&signed)
+            .expect("importing decision");
+        let stored = ledger
+            .release("release-1")
+            .expect("reading request")
+            .expect("request exists");
+        assert_eq!(
+            stored.status.state,
+            crate::lib_contract::release::ReleaseState::Verifying
+        );
+        let decision = stored.decision.expect("decision recorded");
+        assert_eq!(decision.signed_json, exact);
+        assert_eq!(decision.imported_by_uid, 1001);
+        // A second decision for the same request is refused, never replaced.
+        let mut replay = signed;
+        replay.signature_hex = "cd".repeat(64);
+        assert!(ledger.insert_release_decision(&replay).is_err());
+    }
+
+    #[test]
+    fn denied_release_decision_concludes_without_verification() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let request = release_request("release-1", job);
+        let record = ledger
+            .insert_release_request(&request)
+            .expect("capturing request");
+        ledger
+            .insert_release_decision(&imported_release(release_decision(
+                &request,
+                &record.request_sha256,
+                crate::lib_contract::release::ReleaseOutcome::Denied,
+            )))
+            .expect("importing denial");
+        assert_eq!(
+            ledger
+                .release("release-1")
+                .expect("reading request")
+                .expect("request exists")
+                .status
+                .state,
+            crate::lib_contract::release::ReleaseState::Denied
+        );
+        assert!(
+            ledger
+                .release_verifying()
+                .expect("reading intents")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn release_capability_is_one_shot_and_bound_to_the_attempt() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let request = release_request("release-1", job);
+        let record = ledger
+            .insert_release_request(&request)
+            .expect("capturing request");
+        let expires = fsutil::unix_now().max(0) as u64 + 3600;
+        // Nothing may be issued before verification is due.
+        assert!(
+            ledger
+                .issue_capability("release-1", &"a".repeat(64), "d", "dest", 5, expires)
+                .is_err()
+        );
+        ledger
+            .insert_release_decision(&imported_release(release_decision(
+                &request,
+                &record.request_sha256,
+                crate::lib_contract::release::ReleaseOutcome::Approved,
+            )))
+            .expect("importing decision");
+        assert_eq!(
+            ledger.release_verifying().expect("reading intents"),
+            vec!["release-1".to_owned()]
+        );
+        ledger
+            .issue_capability(
+                "release-1",
+                &"a".repeat(64),
+                &request.manifest_sha256,
+                &request.input.destination,
+                5,
+                expires,
+            )
+            .expect("issuing capability");
+        let status = ledger
+            .release("release-1")
+            .expect("reading request")
+            .expect("request exists")
+            .status;
+        assert_eq!(
+            status.state,
+            crate::lib_contract::release::ReleaseState::Issued
+        );
+        assert_eq!(status.capability_expires_unix, Some(expires));
+        // An identical retry is idempotent; a different binding is refused.
+        ledger
+            .issue_capability(
+                "release-1",
+                &"b".repeat(64),
+                &request.manifest_sha256,
+                &request.input.destination,
+                5,
+                expires,
+            )
+            .expect("identical capability retry");
+        assert!(
+            ledger
+                .issue_capability(
+                    "release-1",
+                    &"c".repeat(64),
+                    &"0".repeat(64),
+                    &request.input.destination,
+                    5,
+                    expires,
+                )
+                .is_err()
+        );
+        // Once issued, a stale refusal cannot overwrite the durable conclusion.
+        ledger
+            .set_release_state(
+                "release-1",
+                crate::lib_contract::release::ReleaseState::Refused,
+                "late",
+            )
+            .expect("late refusal is ignored");
+        assert_eq!(
+            ledger
+                .release("release-1")
+                .expect("reading request")
+                .expect("request exists")
+                .status
+                .state,
+            crate::lib_contract::release::ReleaseState::Issued
+        );
+    }
+
+    #[test]
+    fn release_queue_lists_only_pending_in_scope_requests_from_the_operator() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let policy = "c".repeat(64);
+        let key = "b".repeat(64);
+        let mut retired = release_request("release-retired", job);
+        retired.requested_by_uid = 1000;
+        ledger
+            .insert_release_request(&retired)
+            .expect("capturing request");
+        let mut theirs = release_request("release-theirs", job);
+        theirs.requested_by_uid = 2000;
+        ledger
+            .insert_release_request(&theirs)
+            .expect("capturing request");
+        let mut decided = release_request("release-decided", job);
+        decided.requested_by_uid = 2000;
+        let record = ledger
+            .insert_release_request(&decided)
+            .expect("capturing request");
+        ledger
+            .insert_release_decision(&imported_release(release_decision(
+                &decided,
+                &record.request_sha256,
+                crate::lib_contract::release::ReleaseOutcome::Approved,
+            )))
+            .expect("importing decision");
+        let (queue, more) = ledger
+            .release_queue(&policy, &key, 2000, 3000, 0)
+            .expect("approver queue");
+        assert!(!more);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, "release-theirs");
+        assert_eq!(queue[0].job, job);
+        assert_eq!(queue[0].destination, "s3://approved");
+        let (none, _) = ledger
+            .release_queue(&policy, &key, 3000, 3000, 0)
+            .expect("approver queue");
+        assert!(none.is_empty());
     }
 
     #[test]
@@ -1291,5 +2548,155 @@ mod tests {
             .expect("second page");
         assert_eq!(second.len(), 1);
         assert!(!more);
+    }
+
+    fn mounted_grant(id: &str, job: i64, request_id: &str) -> DeviceGrant {
+        DeviceGrant {
+            id: id.into(),
+            job,
+            request_id: request_id.into(),
+            state: crate::lib_contract::device_allowlist::GrantState::Mounted,
+            detail: "mounted test device".into(),
+            device: DeviceEvidence {
+                via_port: "1-2".into(),
+                vendor_id: "0781".into(),
+                product_id: "5567".into(),
+                serial: "0123456789".into(),
+                descriptor_sha256: "d".repeat(64),
+                block_device: "/dev/sda".into(),
+                filesystem: "exfat".into(),
+            },
+            mount_options: crate::lib_contract::device_allowlist::MOUNT_OPTIONS.into(),
+            allowlist_policy_sha256: "b".repeat(64),
+            allowlist_sha256: "c".repeat(64),
+            started_unix: 10,
+            ended_unix: None,
+        }
+    }
+
+    #[test]
+    fn device_grant_intent_mount_and_release_are_recorded_once() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let id = "a".repeat(64);
+        ledger
+            .begin_device_grant(&id, job, "req", 10)
+            .expect("beginning grant");
+        let open = ledger
+            .open_grant(job)
+            .expect("open grant")
+            .expect("grant exists");
+        assert_eq!(
+            open.state,
+            crate::lib_contract::device_allowlist::GrantState::Requesting
+        );
+        assert_eq!(open.device.block_device, "");
+        // One open grant per job; a second intent is refused, not stacked.
+        assert!(
+            ledger
+                .begin_device_grant(&"b".repeat(64), job, "req", 11)
+                .is_err()
+        );
+
+        let grant = mounted_grant(&id, job, "req");
+        ledger
+            .complete_device_grant(&grant)
+            .expect("completing grant");
+        let open = ledger
+            .open_grant(job)
+            .expect("open grant")
+            .expect("grant exists");
+        assert_eq!(
+            open.state,
+            crate::lib_contract::device_allowlist::GrantState::Mounted
+        );
+        assert_eq!(open.device.block_device, "/dev/sda");
+        assert_eq!(open.device.filesystem, "exfat");
+        let all = ledger.device_grants(job).expect("all grants");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, id);
+        let (page, more) = ledger
+            .device_grant_page(job, 0, crate::protocol::PAGE_SIZE)
+            .expect("grant page");
+        assert_eq!(page.len(), 1);
+        assert!(!more);
+
+        ledger
+            .end_device_grant(
+                &id,
+                crate::lib_contract::device_allowlist::GrantState::Released,
+                "released",
+                20,
+            )
+            .expect("releasing grant");
+        let ended = ledger
+            .device_grant(&id)
+            .expect("reading grant")
+            .expect("grant exists");
+        assert_eq!(
+            ended.state,
+            crate::lib_contract::device_allowlist::GrantState::Released
+        );
+        assert_eq!(ended.ended_unix, Some(20));
+        assert_eq!(ended.device.block_device, "/dev/sda");
+        assert!(ledger.open_grant(job).expect("open grant").is_none());
+        assert!(ledger.open_device_grants().expect("open grants").is_empty());
+        // The first end wins; a later close never rewrites the recorded window.
+        ledger
+            .end_device_grant(
+                &id,
+                crate::lib_contract::device_allowlist::GrantState::Failed,
+                "late",
+                30,
+            )
+            .expect("idempotent close");
+        let ended = ledger
+            .device_grant(&id)
+            .expect("reading grant")
+            .expect("grant exists");
+        assert_eq!(ended.ended_unix, Some(20));
+        assert_eq!(ended.detail, "released");
+        // A terminal grant frees the job for a new intent.
+        ledger
+            .begin_device_grant(&"b".repeat(64), job, "req", 40)
+            .expect("new intent after release");
+    }
+
+    #[test]
+    fn a_refused_grant_closes_and_a_retry_is_a_new_row() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let id = "a".repeat(64);
+        ledger
+            .begin_device_grant(&id, job, "req", 10)
+            .expect("beginning grant");
+        ledger
+            .end_device_grant(
+                &id,
+                crate::lib_contract::device_allowlist::GrantState::Refused,
+                "no signed allowlist",
+                11,
+            )
+            .expect("refusing grant");
+        let refused = ledger
+            .device_grant(&id)
+            .expect("reading grant")
+            .expect("grant exists");
+        assert_eq!(
+            refused.state,
+            crate::lib_contract::device_allowlist::GrantState::Refused
+        );
+        assert_eq!(refused.device.via_port, "");
+        assert!(ledger.open_grant(job).expect("open grant").is_none());
+        ledger
+            .begin_device_grant(&"b".repeat(64), job, "req", 12)
+            .expect("retry after refusal");
+        let (_, open) = ledger
+            .open_device_grants()
+            .expect("open grants")
+            .into_iter()
+            .next()
+            .expect("one open grant");
+        assert_eq!(open, "b".repeat(64));
     }
 }

@@ -5,12 +5,15 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::custody;
-#[cfg(test)]
+use crate::delivery;
 use crate::fsutil;
 use crate::intake::Intake;
 use crate::ledger::Ledger;
+use crate::mediad as media;
 use crate::options::Config;
 use crate::protocol::{Coverage, Disposition, Processing};
+use crate::release;
+use crate::release_trust::ReleaseTrust;
 use crate::scanjob::{self, Run};
 use crate::state::{EffectiveConfig, JobFile, Outcome};
 
@@ -106,6 +109,12 @@ impl Worker {
                         eprintln!("portstamp-jobd: job {job} failed and the ledger could not record it: {detail}");
                     }
                 }
+                // A grant is transient: work ending for any reason ends the mount. The broker
+                // unmounts and re-blocks the device; an unavailable broker leaves the row open
+                // for the operator or the next startup to reconcile.
+                if let Err(e) = finish_open_grant(&config, &mut ledger, job, "job reached a terminal state") {
+                    eprintln!("portstamp-jobd: job {job} media grant was not released at completion: {e:#}");
+                }
                 worker_control.finish();
             })
             .expect("spawning job worker");
@@ -136,14 +145,36 @@ pub struct Engine {
     pub ledger: Ledger,
     pub intake: Intake,
     pub active: Option<Worker>,
+    /// The pinned release approver key, if release authorization is provisioned.
+    pub release_trust: Option<ReleaseTrust>,
+    /// Release verifications this process is running, including resumed intents.
+    pub releases: Vec<release::ReleaseWorker>,
+    /// Delivery handoffs this process is running. The uploader reports its result separately.
+    pub deliveries: Vec<delivery::DeliveryWorker>,
 }
 
 impl Engine {
     pub fn open(config: Config) -> Result<Self> {
+        let release_trust = config
+            .release_trust
+            .as_deref()
+            .map(ReleaseTrust::load)
+            .transpose()?;
         let custody = custody::Custody::open(&config)?;
         let mut ledger = Ledger::open(&custody.ledger_path(&config))?;
+        // No handoff from a previous process is live. Any attempt still marked in progress is
+        // an orphan; the uploader side is fenced by the closed connection and its checkpoint
+        // lock, so recording the attempt failed cannot race a push.
+        let abandoned = ledger.abandon_delivering(
+            "delivery interrupted by a daemon restart",
+            fsutil::unix_now().max(0) as u64,
+        )?;
+        if abandoned > 0 {
+            eprintln!("portstamp-jobd: marked {abandoned} interrupted delivery attempt(s) failed");
+        }
         let intake = Intake::scan(&config.intake, config.source_uid())?;
         reconcile(&custody, &mut ledger)?;
+        reconcile_device_grants(&config, &mut ledger);
         let active = match ledger.active_job()? {
             Some(job) => {
                 let worker_custody = custody::Custody::reopen(&config)?;
@@ -157,12 +188,39 @@ impl Engine {
             }
             None => None,
         };
+        // A crash between recording an approved decision and finishing verification leaves the
+        // attempt in `verifying`; resume each one now. The worker rechecks everything, so no
+        // partial verification is adopted.
+        let verifying = ledger.release_verifying()?;
+        if !verifying.is_empty() && release_trust.is_none() {
+            eprintln!(
+                "portstamp-jobd: {} release verification(s) are pending but no --release-trust is configured",
+                verifying.len()
+            );
+        }
+        let mut releases = Vec::new();
+        if let Some(trust) = &release_trust {
+            for request_id in verifying {
+                let worker_custody = custody::Custody::reopen(&config)?;
+                let worker_ledger = Ledger::open(&worker_custody.ledger_path(&config))?;
+                releases.push(release::ReleaseWorker::spawn(
+                    config.clone(),
+                    worker_custody,
+                    worker_ledger,
+                    request_id,
+                    trust.clone(),
+                ));
+            }
+        }
         Ok(Self {
             config,
             custody: Arc::new(custody),
             ledger,
             intake,
             active,
+            release_trust,
+            releases,
+            deliveries: Vec::new(),
         })
     }
 
@@ -211,6 +269,43 @@ impl Engine {
         }
     }
 
+    /// Starts the asynchronous verification of one imported approval. The durable `verifying`
+    /// intent is already committed; this only spawns the worker that will rehash custody and
+    /// issue or refuse the capability.
+    pub fn start_release(&mut self, request_id: &str, trust: &ReleaseTrust) -> Result<()> {
+        let worker_custody = custody::Custody::reopen(&self.config)?;
+        let worker_ledger = Ledger::open(&worker_custody.ledger_path(&self.config))?;
+        self.releases.push(release::ReleaseWorker::spawn(
+            self.config.clone(),
+            worker_custody,
+            worker_ledger,
+            request_id.to_owned(),
+            trust.clone(),
+        ));
+        Ok(())
+    }
+
+    /// Starts the asynchronous handoff for one delivery whose durable intent is already
+    /// recorded. The uploader reports its terminal result on that same connection.
+    pub fn start_delivery(
+        &mut self,
+        request_id: &str,
+        capability_id: &str,
+        token: String,
+    ) -> Result<()> {
+        let worker_custody = custody::Custody::reopen(&self.config)?;
+        let worker_ledger = Ledger::open(&worker_custody.ledger_path(&self.config))?;
+        self.deliveries.push(delivery::DeliveryWorker::spawn(
+            self.config.clone(),
+            worker_custody,
+            worker_ledger,
+            request_id.to_owned(),
+            capability_id.to_owned(),
+            token,
+        ));
+        Ok(())
+    }
+
     /// The newest job still being processed; discovery only, never the answer to "how is the
     /// job I am tracking?". A job is looked up by its own ID through `job`.
     pub fn active(&mut self) -> Result<Option<crate::protocol::JobSummary>> {
@@ -236,7 +331,89 @@ impl Engine {
             worker.join();
             self.active = None;
         }
+        self.releases.retain_mut(|worker| {
+            if worker.done() {
+                worker.join();
+                false
+            } else {
+                true
+            }
+        });
+        self.deliveries.retain_mut(|worker| {
+            if worker.done() {
+                worker.join();
+                false
+            } else {
+                true
+            }
+        });
     }
+}
+
+/// A jobd restart fences every media read: each open grant is released through the broker before
+/// any new request is served. A broker that is unavailable is reported and the row is left open
+/// rather than pretending the mount ended; the operator can retry the release.
+fn reconcile_device_grants(config: &Config, ledger: &mut Ledger) {
+    let open = match ledger.open_device_grants() {
+        Ok(open) => open,
+        Err(error) => {
+            eprintln!(
+                "portstamp-jobd: media grants could not be read for reconciliation: {error:#}"
+            );
+            return;
+        }
+    };
+    for (job, id) in open {
+        let Some(grant) = ledger.device_grant(&id).ok().flatten() else {
+            continue;
+        };
+        if let Err(error) = close_grant(
+            ledger,
+            &config.mediad_socket,
+            &grant,
+            "released at daemon start",
+        ) {
+            eprintln!(
+                "portstamp-jobd: media grant {id} for job {job} was not reconciled: {error:#}"
+            );
+        }
+    }
+}
+
+/// Ends the job's one open grant, if any, through the broker and records the end. This is used
+/// when a job reaches a terminal state and when a restart fences previous grants.
+fn finish_open_grant(config: &Config, ledger: &mut Ledger, job: i64, reason: &str) -> Result<()> {
+    let Some(grant) = ledger.open_grant(job)? else {
+        return Ok(());
+    };
+    close_grant(ledger, &config.mediad_socket, &grant, reason)
+}
+
+fn close_grant(
+    ledger: &mut Ledger,
+    socket: &std::path::Path,
+    grant: &crate::lib_contract::device_allowlist::DeviceGrant,
+    reason: &str,
+) -> Result<()> {
+    let client = media::Client::new(socket);
+    let (ended_unix, detail) = match client.release(&grant.id)? {
+        Some(ended) => (
+            ended
+                .ended_unix
+                .unwrap_or_else(|| fsutil::unix_now().max(0) as u64),
+            ended.detail,
+        ),
+        None => (
+            fsutil::unix_now().max(0) as u64,
+            format!("{reason}; the broker no longer held the grant"),
+        ),
+    };
+    ledger.end_device_grant(
+        &grant.id,
+        crate::lib_contract::device_allowlist::GrantState::Released,
+        &detail,
+        ended_unix,
+    )
 }
 
 /// Interrupted work is fenced and resumed from the ledger. The ledger row is committed before the

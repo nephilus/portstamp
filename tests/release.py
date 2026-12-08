@@ -1,0 +1,518 @@
+"""Release-authorization records proved against the real daemon.
+
+Each proof runs the real jobd with a pinned release approver key on a temporary root and scans
+real fixtures. Capture records the canonical manifest digest without rehashing the payload; an
+imported decision records the durable intent and a background worker rehashes custody before an
+issuance. Every accepted authorization is an evidence record: it does not change coverage, does
+not deliver content, and a refused verification issues no capability.
+
+Run with `python3 -B tests/release.py` after `cargo build --bins`, with PORTSTAMP_CLAMSCAN,
+PORTSTAMP_LIB_DIR and PORTSTAMP_CLAMD set for the pinned tools. The two-account proof is
+`python3 -B tests/release.py --roles` under root in a user namespace that maps three uids, like
+`tests/approval.py --roles`.
+
+This slice keeps the single-account development mode available exactly as waiver capture does:
+the daemon account may import a signed decision, because the signature by the pinned key is the
+authorization and nothing is delivered. The role proof shows the two-account rule, where only
+the approver account may import.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+PROJECT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT / 'tests'))
+import pipeline
+
+from pipeline import Daemon, poll
+
+POLICY = 'release-policy-1'
+APPROVER = 'release-approver-fixture'
+DESTINATION = 's3://approved-release-fixture'
+REQUEST_FORMAT = 'portstamp-release-request/1'
+DECISION_FORMAT = 'portstamp-release-decision/1'
+DEFINITIONS_MAX_AGE = 3600
+
+
+class Keys:
+    """One Ed25519 key pair per role, generated off the daemon with the fixed system OpenSSL."""
+
+    def __init__(self, root):
+        self.root = root
+        for name in ('approver', 'impostor'):
+            subprocess.run(['openssl', 'genpkey', '-algorithm', 'ED25519',
+                            '-out', str(root / f'{name}.key')], check=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+            subprocess.run(['openssl', 'pkey', '-in', str(root / f'{name}.key'),
+                            '-pubout', '-out', str(root / f'{name}.pem')], check=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        self.signing = root / 'approver.key'
+        self.public = (root / 'approver.pem').read_text(encoding='ascii')
+        self.impostor = root / 'impostor.key'
+
+    def sign(self, body, key=None):
+        """A raw 64-byte detached Ed25519 signature over exactly `body`."""
+        message, signature = self.root / 'message.bin', self.root / 'message.sig'
+        message.write_bytes(body)
+        subprocess.run(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', str(key or self.signing),
+                        '-in', str(message), '-out', str(signature)], check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        return signature.read_bytes()
+
+
+def trust_file(root, keys, destinations=(DESTINATION,)):
+    path = root / 'release-trust.json'
+    path.write_text(json.dumps({
+        'policy_id': POLICY,
+        'approver': APPROVER,
+        'public_key_pem': keys.public,
+        'destinations': list(destinations),
+    }), encoding='utf-8')
+    path.chmod(0o600)
+    return path
+
+
+def capture(daemon, job, *, destination=DESTINATION,
+            justification='Synthetic release authorization proof'):
+    return daemon.call('ReleaseRequest', job=job, input={
+        'destination': destination,
+        'justification': justification,
+    })
+
+
+def capture_or_fail(daemon, job, **options):
+    reply = capture(daemon, job, **options)
+    assert 'Error' not in reply, reply
+    return reply['ReleaseRecord']
+
+
+def decision_body(record, *, request_sha256=None, policy_id=None, issued=None, expires=None,
+                  request_id=None, outcome='approved', destination=None,
+                  justification='Synthetic release approver fixture decision'):
+    now = int(time.time())
+    return json.dumps({
+        'format': DECISION_FORMAT,
+        'request_id': request_id or record['request']['id'],
+        'request_sha256': request_sha256 or record['request_sha256'],
+        'policy_id': policy_id or POLICY,
+        'outcome': outcome,
+        'destination': destination if destination is not None
+        else record['request']['input']['destination'],
+        'justification': justification,
+        'issued_unix': now if issued is None else issued,
+        'expires_unix': now + 3600 if expires is None else expires,
+    }, separators=(',', ':')).encode()
+
+
+def import_decision(daemon, body, signature):
+    return daemon.call('ReleaseImport', decision=body.decode('utf-8'),
+                       signature=signature.hex(), reply_timeout=120)
+
+
+def refused(daemon, body, signature, needle):
+    reply = import_decision(daemon, body, signature)
+    assert 'Error' in reply and needle in reply['Error'], (needle, reply)
+
+
+def status(daemon, job):
+    reply = daemon.call('ReleaseStatus', job=job)
+    assert 'Error' not in reply, reply
+    return reply['ReleaseStatus']
+
+
+def poll_state(daemon, job, wanted, timeout=30):
+    def current():
+        found = status(daemon, job)
+        if found and found['state'] in wanted:
+            return found
+        return None
+
+    return poll(current, timeout=timeout, interval=0.05)
+
+
+def stored(daemon, request_id):
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        return db.execute(
+            'SELECT r.request_bytes, r.request_sha256, d.decision_bytes, d.signature_hex '
+            'FROM release_requests r LEFT JOIN release_decisions d ON d.request_id = r.id '
+            'WHERE r.id = ?', (request_id,)).fetchone()
+
+
+def attempt(daemon, request_id):
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        return db.execute(
+            'SELECT state, detail FROM release_attempts WHERE request_id = ?',
+            (request_id,)).fetchone()
+
+
+def capability(daemon, request_id):
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        return db.execute(
+            'SELECT id, job, manifest_sha256, destination, issued_unix, expires_unix '
+            'FROM release_capabilities WHERE request_id = ?', (request_id,)).fetchone()
+
+
+def prove_disabled(daemon):
+    # Without a provisioned release trust file there is no approver to pin, so capture refuses.
+    daemon.start(definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'release' in reply['Error'], reply
+    print('PASS: without --release-trust the daemon refuses release capture', flush=True)
+
+
+def prove_capture_and_import(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+    scanned = daemon.status(job)
+    assert scanned['processing'] == 'reported', scanned
+
+    reply = capture(daemon, job, destination='s3://not-approved')
+    assert 'Error' in reply and 'estination' in reply['Error'], reply
+    print('PASS: a destination the release policy does not list is refused', flush=True)
+
+    record = capture_or_fail(daemon, job)
+    request = record['request']
+    source = (daemon.intake / 'oversized.bin').read_bytes()
+    assert request['format'] == REQUEST_FORMAT, request
+    assert request['job'] == job and request['policy_id'] == POLICY, request
+    assert request['input'] == {'destination': DESTINATION,
+                                'justification': 'Synthetic release authorization proof'}, request
+    assert len(request['id']) == 64 and len(request['approver_key_sha256']) == 64, request
+    for field in ('manifest_sha256', 'scan_sha256', 'definitions_digest'):
+        assert len(request[field]) == 64, (field, request)
+    assert request['original_count'] == 1 and request['derived_count'] == 0, request
+    assert request['coverage'] == scanned['coverage'], request
+    assert request['disposition'] == scanned['disposition'], request
+    assert request['scan_decision'] == 'fresh', request
+    body_text, digest, decision_bytes, signature_hex = stored(daemon, request['id'])
+    assert (digest, decision_bytes, signature_hex) == (record['request_sha256'], None, None)
+    assert record['request_json'] == body_text, record
+    assert hashlib.sha256(body_text.encode()).hexdigest() == digest, body_text
+    shown = daemon.call('ReleaseShow', id=request['id'])['ReleaseRecord']
+    assert shown == record, shown
+    pending = status(daemon, job)
+    assert pending['request_id'] == request['id'] and pending['state'] == 'pending', pending
+    print('PASS: capture records the exact request bytes, their digest and the manifest digest',
+          flush=True)
+
+    body = decision_body(record)
+    refused(daemon, body, keys.sign(body, keys.impostor), 'signature')
+    refused(daemon, body, keys.sign(body)[:-1], '64 bytes')
+    tampered = body.replace(b'Synthetic release approver', b'Synthetic impostor')
+    assert tampered != body
+    refused(daemon, tampered, keys.sign(body), 'signature')
+    for foreign, needle in (
+        (decision_body(record, request_sha256='0' * 64), 'digest'),
+        (decision_body(record, policy_id='other-policy'), 'policy'),
+        (decision_body(record, request_id='f' * 64), 'unknown'),
+        (decision_body(record, destination='s3://elsewhere'), 'destination'),
+    ):
+        refused(daemon, foreign, keys.sign(foreign), needle)
+    now = int(time.time())
+    for window in ((now - 7200, now - 3600), (now + 3600, now + 7200)):
+        stale = decision_body(record, issued=window[0], expires=window[1])
+        refused(daemon, stale, keys.sign(stale), 'expired')
+    assert status(daemon, job)['state'] == 'pending', status(daemon, job)
+    assert stored(daemon, request['id'])[2] is None
+    print('PASS: wrong key, short signature, tampered body, foreign digest/policy/request/'
+          'destination and expired windows are refused and nothing is recorded', flush=True)
+
+    signature = keys.sign(body)
+    imported = import_decision(daemon, body, signature)['ReleaseRecord']
+    assert imported['request'] == request, imported
+    assert imported['decision']['approver'] == APPROVER, imported
+    assert imported['decision']['decision']['outcome'] == 'approved', imported
+    assert imported['decision']['decision']['destination'] == DESTINATION, imported
+    assert imported['decision']['imported_by_uid'] == os.geteuid(), imported
+    assert imported['status']['state'] in ('verifying', 'issued'), imported
+    issued = poll_state(daemon, job, {'issued'})
+    assert issued['request_id'] == request['id'], issued
+    rows = capability(daemon, request['id'])
+    assert rows is not None, 'no capability was issued'
+    capability_id, capability_job, manifest, destination, _, expires = rows
+    assert len(capability_id) == 64 and capability_job == job, rows
+    assert manifest == request['manifest_sha256'], rows
+    assert destination == DESTINATION, rows
+    assert expires == imported['decision']['decision']['expires_unix'], rows
+    assert attempt(daemon, request['id'])[0] == 'issued', attempt(daemon, request['id'])
+    assert status(daemon, job)['capability_expires_unix'] == expires
+
+    receipt = daemon.export(job)
+    release = receipt.get('release')
+    assert release is not None, receipt
+    assert release['authorization_id'] == request['id'], release
+    assert release['capability_state'] == 'issued', release
+    assert release['approver'] == APPROVER and release['approver_uid'] == os.geteuid(), release
+    assert release['key_sha256'] == request['approver_key_sha256'], release
+    assert release['policy_id'] == POLICY, release
+    assert release['destination'] == DESTINATION, release
+    assert release['manifest_sha256'] == request['manifest_sha256'], release
+    assert release['expires_unix'] == expires, release
+    after = daemon.status(job)
+    assert after['processing'] == 'reported' and after['coverage'] == scanned['coverage'], after
+    print('PASS: a matching signed approval issues one capability, the receipt records it, and '
+          'the job state is unchanged', flush=True)
+
+    refused(daemon, body, signature, 'already')
+    daemon.close()
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    assert status(daemon, job)['state'] == 'issued', status(daemon, job)
+    assert capability(daemon, request['id']) == rows
+    refused(daemon, body, signature, 'already')
+    print('PASS: one capability survives a restart and a replay is refused', flush=True)
+
+
+def prove_custody_drift(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job)
+    original = daemon.root / 'state' / 'jobs' / str(job) / 'original' / '0000'
+    source = bytearray(original.read_bytes())
+    source[0] ^= 0xFF
+    original.write_bytes(bytes(source))
+    body = decision_body(record)
+    imported = import_decision(daemon, body, keys.sign(body))['ReleaseRecord']
+    assert imported['decision']['decision']['outcome'] == 'approved', imported
+    refused_status = poll_state(daemon, job, {'refused'})
+    assert 'digest' in refused_status['detail'] or 'original' in refused_status['detail'], \
+        refused_status
+    assert capability(daemon, record['request']['id']) is None
+    assert attempt(daemon, record['request']['id'])[0] == 'refused'
+    receipt = daemon.export(job)
+    assert receipt['release']['capability_state'] == 'refused', receipt
+    print('PASS: changed custody refuses release verification and issues no capability', flush=True)
+
+
+def prove_derived_drift(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('nested.zip')['job']
+    record = capture_or_fail(daemon, job)
+    assert record['request']['derived_count'] > 0, record
+    frozen = json.loads(
+        (daemon.root / 'state' / 'jobs' / str(job) / 'frozen.json').read_text())
+    victim = frozen[0]['name']
+    (daemon.root / 'state' / 'jobs' / str(job) / 'output' / victim).unlink()
+    body = decision_body(record)
+    import_decision(daemon, body, keys.sign(body))
+    refused_status = poll_state(daemon, job, {'refused'})
+    assert 'frozen' in refused_status['detail'] or 'opening' in refused_status['detail'], \
+        refused_status
+    assert capability(daemon, record['request']['id']) is None
+    print('PASS: a missing frozen derived file refuses release verification', flush=True)
+
+
+def prove_expired(daemon):
+    keys = Keys(daemon.root)
+    daemon.start('--release-trust', str(trust_file(daemon.root, keys)),
+                 definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job)
+    for window in ((-7200, -3600), (3600, 7200)):
+        now = int(time.time())
+        body = decision_body(record, issued=now + window[0], expires=now + window[1])
+        refused(daemon, body, keys.sign(body), 'expired')
+    assert status(daemon, job)['state'] == 'pending', status(daemon, job)
+    assert stored(daemon, record['request']['id'])[2] is None
+    print('PASS: an expired or future-dated release decision is refused and not recorded',
+          flush=True)
+
+
+def prove_manifest_binding(daemon):
+    keys = Keys(daemon.root)
+    daemon.start('--release-trust', str(trust_file(daemon.root, keys)),
+                 definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job)
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        (snapshot,) = db.execute('SELECT snapshot FROM job_scan WHERE job = ?', (job,)).fetchone()
+        changed = json.loads(snapshot)
+        changed['definitions']['digest'] = '0' * 64
+        db.execute('UPDATE job_scan SET snapshot = ? WHERE job = ?',
+                   (json.dumps(changed), job))
+    body = decision_body(record)
+    refused(daemon, body, keys.sign(body), 'changed')
+    assert stored(daemon, record['request']['id'])[2] is None
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        db.execute('UPDATE job_scan SET snapshot = ? WHERE job = ?', (snapshot, job))
+    signature = decision_body(record)
+    imported = import_decision(daemon, signature, keys.sign(signature))['ReleaseRecord']
+    assert imported['decision']['decision']['outcome'] == 'approved', imported
+    poll_state(daemon, job, {'issued'})
+    print('PASS: changed scan evidence fails the manifest binding, and restoring it lets the '
+          'same request issue', flush=True)
+
+
+def prove_empty_digest(daemon):
+    keys = Keys(daemon.root)
+    daemon.start('--release-trust', str(trust_file(daemon.root, keys)),
+                 definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job)
+    source = (daemon.intake / 'oversized.bin').read_bytes()
+    digest = hashlib.sha256(source).hexdigest()
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        db.execute("UPDATE job_files SET sha256 = '' WHERE job = ? AND seq = 0", (job,))
+    body = decision_body(record)
+    refused(daemon, body, keys.sign(body), 'recorded digest')
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        db.execute('UPDATE job_files SET sha256 = ? WHERE job = ? AND seq = 0', (digest, job))
+    imported = import_decision(daemon, body, keys.sign(body))['ReleaseRecord']
+    assert imported['decision']['decision']['outcome'] == 'approved', imported
+    poll_state(daemon, job, {'issued'})
+    print('PASS: an original with no recorded digest refuses release, and restoring the digest '
+          'lets the same request issue', flush=True)
+
+
+def prove_restart_reconciliation(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job)
+    request = record['request']
+    body = decision_body(record)
+    signature = keys.sign(body)
+    daemon.close()
+    # The crash window after the decision and durable `verifying` intent but before the worker
+    # ran: the next startup must resume verification from the ledger alone.
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        db.execute(
+            'INSERT INTO release_decisions (request_id, request_sha256, decision_bytes, '
+            'signature_hex, approver, key_sha256, imported_by_uid, imported_unix) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (request['id'], record['request_sha256'], body.decode(), signature.hex(),
+             APPROVER, request['approver_key_sha256'], os.geteuid(), int(time.time())))
+        db.execute("UPDATE release_attempts SET state = 'verifying', "
+                   "detail = 'decision recorded; release verification starts' "
+                   'WHERE request_id = ?', (request['id'],))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    issued = poll_state(daemon, job, {'issued'})
+    assert issued['request_id'] == request['id'], issued
+    assert capability(daemon, request['id']) is not None
+    print('PASS: a durable verifying intent resumes after a restart and issues once', flush=True)
+
+
+def prove_roles(root):
+    """The real two-account rule: only the approver account may import a release decision."""
+    import approval
+    import waiver
+
+    service, operator, approver = approval.mapped_uids(3)
+    gid = approver
+    binaries = root / 'bin'
+    binaries.mkdir(mode=0o755)
+    for name in ('portstamp-jobd', 'portstamp-tui', 'portstamp-waiver',
+                 'portstamp-worker-extract'):
+        source = pipeline.BINS / name
+        target = binaries / name
+        target.write_bytes(source.read_bytes())
+        target.chmod(0o755)
+    keys = Keys(root)
+    release_trust = trust_file(root, keys)
+    release_trust.chmod(0o644)
+    waiver_trust = waiver.trust_file(root, keys)
+    waiver_trust.chmod(0o644)
+    daemon = approval.RoleDaemon(root, service, gid, operator, binaries)
+    try:
+        daemon.start('--waiver-trust', str(waiver_trust),
+                     '--release-trust', str(release_trust),
+                     '--operator-uid', str(operator),
+                     '--approver-uid', str(approver), timeout=30)
+        path = daemon.socket
+        page = approval.call_as(path, operator, gid, 'Intake', offset=0)['Intake']
+        token = next(row['token'] for row in page['entries'] if row['name'] == 'oversized.bin')
+        job = approval.call_as(path, operator, gid, 'Start', selected=[token])['Accepted']['job']
+
+        def reported():
+            found = approval.call_as(path, operator, gid, 'Status', job=job)['Status']
+            return found if found and found['processing'] in (
+                'reported', 'failed', 'cancelled') else None
+
+        scanned = poll(reported, timeout=180)
+        assert scanned['processing'] == 'reported', scanned
+        captured = approval.call_as(
+            path, operator, gid, 'ReleaseRequest', job=job,
+            input={'destination': DESTINATION,
+                   'justification': 'Synthetic two-account release proof'})['ReleaseRecord']
+        request = captured['request']
+        body = decision_body(captured)
+        signature = keys.sign(body)
+        refused = approval.call_as(path, operator, gid, 'ReleaseImport',
+                                   decision=body.decode(), signature=signature.hex())
+        assert 'only the approver' in refused.get('Error', ''), refused
+        queue = approval.call_as(path, approver, gid, 'ReleaseQueue', offset=0)['ReleaseQueue']
+        assert [entry['id'] for entry in queue['entries']] == [request['id']], queue
+        shown = approval.call_as(path, approver, gid, 'ReleaseShow',
+                                 id=request['id'])['ReleaseRecord']
+        assert shown['request'] == request, shown
+        imported = approval.call_as(path, approver, gid, 'ReleaseImport',
+                                    decision=body.decode(),
+                                    signature=signature.hex())['ReleaseRecord']
+        assert imported['decision']['imported_by_uid'] == approver, imported
+
+        def issued():
+            found = approval.call_as(path, operator, gid, 'ReleaseStatus', job=job)['ReleaseStatus']
+            return found if found and found['state'] == 'issued' else None
+
+        assert poll(issued, timeout=30) is not None
+        print('PASS: only the approver account imports the release decision, and the operator '
+              'observes the issued capability', flush=True)
+    finally:
+        daemon.close()
+
+
+def main():
+    proofs = [
+        prove_disabled,
+        prove_capture_and_import,
+        prove_custody_drift,
+        prove_derived_drift,
+        prove_expired,
+        prove_manifest_binding,
+        prove_empty_digest,
+        prove_restart_reconciliation,
+    ]
+    for proof in proofs:
+        with tempfile.TemporaryDirectory(prefix='pstamp-release-') as temp:
+            daemon = Daemon(Path(temp))
+            try:
+                proof(daemon)
+            except Exception:
+                if daemon.log.exists():
+                    print(daemon.log.read_text(), file=sys.stderr)
+                raise
+            finally:
+                daemon.close()
+    if '--roles' in sys.argv:
+        import approval
+        if not approval.namespace_root():
+            raise SystemExit('--roles needs root in a user namespace; run '
+                             '`unshare --user --map-root-user --map-auto --net python3 -B '
+                             'tests/release.py --roles` or as real root')
+        with tempfile.TemporaryDirectory(prefix='pstamp-release-roles-') as temp:
+            root = Path(temp)
+            root.chmod(0o755)
+            prove_roles(root)
+    else:
+        print('SKIP: the real two-account release proof needs --roles', flush=True)
+
+
+if __name__ == '__main__':
+    main()

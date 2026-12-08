@@ -6,8 +6,8 @@ use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph};
 
 use super::model::{
-    App, Confirm, Row, Screen, coverage_label, coverage_short, display_width, disposition_label,
-    human_bytes, processing_label,
+    App, Confirm, CredentialField, ReleaseField, ReleaseStage, Row, Screen, coverage_label,
+    coverage_short, display_width, disposition_label, human_bytes, processing_label,
 };
 
 const ACCENT: Style = Style::new().add_modifier(Modifier::BOLD);
@@ -31,6 +31,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Screen::Active => draw_active(frame, body, app),
         Screen::History => draw_history(frame, body, app),
         Screen::Results => draw_results(frame, body, app),
+        Screen::Release => draw_release(frame, body, app),
     }
     draw_footer(frame, foot, app);
     if let Some(confirm) = app.confirm {
@@ -48,7 +49,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
             " local intake, staging, extraction and scan evidence",
             area.width,
         )),
-        Line::from(fit(" no release, no upload; report only", area.width)),
+        Line::from(fit(" no upload; authorization records only", area.width)),
     ];
     if let Some(connection) = &app.connection {
         let text = format!(" {connection} (r to retry)");
@@ -64,13 +65,24 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         }
         Screen::Review => " enter start job  esc back",
         Screen::Active if app.active_is_terminal() => {
-            " o objects  e export receipt  h history  r refresh  q quit"
+            " l release  o objects  e export receipt  h history  r refresh  q quit"
         }
         Screen::Active => " r refresh  c cancel  o objects  h history  q quit",
         Screen::History => {
             " up/down move  left/right page  r refresh  enter reattach  i intake  q quit"
         }
-        Screen::Results => " arrows move/page  enter expand  d detail  e export  esc back  q quit",
+        Screen::Results => {
+            " arrows move/page  enter expand  d detail  l release  e export  esc back  q quit"
+        }
+        Screen::Release => match app.release.stage {
+            ReleaseStage::Form => " type masked text  tab/enter next  enter submit  esc back",
+            ReleaseStage::Waiting => " waiting for jobd to record the request  esc status",
+            ReleaseStage::Status => {
+                " d deliver when issued  r refresh  n new request  esc back  q quit"
+            }
+            ReleaseStage::Credential => " username  tab/enter next  enter start delivery  esc back",
+            ReleaseStage::DeliveryWaiting => " starting the delivery  esc status",
+        },
     };
     let mut lines = vec![Line::from(fit(keys, area.width))];
     let notice = app
@@ -295,7 +307,7 @@ fn draw_active(frame: &mut Frame, area: Rect, app: &App) {
     if app.active_is_terminal() {
         lines.push(Line::from(""));
         lines.push(Line::styled(
-            " o opens the object tree; e exports the receipt",
+            " l requests release authorization  o opens the object tree  e exports the receipt",
             ACCENT,
         ));
         lines.push(Line::styled(" a report is not a release", ACCENT));
@@ -437,6 +449,230 @@ fn draw_results(frame: &mut Frame, area: Rect, app: &App) {
             ..title
         },
     );
+}
+
+/// The operator release-authorization screen. Every typed field renders masked. The status view
+/// reports the authorization and its separate delivery record; only a delivered record means the
+/// registry confirmed the manifest digest.
+fn draw_release(frame: &mut Frame, area: Rect, app: &App) {
+    let release = &app.release;
+    let mut lines = vec![
+        Line::styled(
+            fit(
+                &format!(" release authorization / job {}", release.job),
+                area.width,
+            ),
+            ACCENT,
+        ),
+        Line::from(fit(
+            " masked entry; a request binds the recorded scan and manifests and authorizes nothing",
+            area.width,
+        )),
+        Line::from(""),
+    ];
+    match release.stage {
+        ReleaseStage::Form => {
+            let destination = mask(&release.destination);
+            let justification = mask(&release.justification);
+            let destination_mark = if release.field == ReleaseField::Destination {
+                ">"
+            } else {
+                " "
+            };
+            let justification_mark = if release.field == ReleaseField::Justification {
+                ">"
+            } else {
+                " "
+            };
+            lines.push(Line::styled(
+                fit(
+                    &format!(
+                        " {destination_mark} destination  [{destination}] ({} bytes)",
+                        release.destination.len()
+                    ),
+                    area.width,
+                ),
+                if release.field == ReleaseField::Destination {
+                    ALERT
+                } else {
+                    Style::new()
+                },
+            ));
+            lines.push(Line::styled(
+                fit(
+                    &format!(
+                        " {justification_mark} justification [{justification}] ({} bytes)",
+                        release.justification.len()
+                    ),
+                    area.width,
+                ),
+                if release.field == ReleaseField::Justification {
+                    ALERT
+                } else {
+                    Style::new()
+                },
+            ));
+            lines.push(Line::from(""));
+            lines.push(Line::from(fit(
+                " enter continues from destination to justification, then records the request",
+                area.width,
+            )));
+        }
+        ReleaseStage::Waiting => {
+            lines.push(Line::styled(" recording the release request...", ACCENT));
+        }
+        ReleaseStage::Credential => {
+            lines.push(Line::from(fit(
+                " the username and password or access token are held in memory only",
+                area.width,
+            )));
+            lines.push(Line::from(fit(
+                " neither is stored, logged or passed as an argument",
+                area.width,
+            )));
+            lines.push(Line::styled(
+                fit(
+                    &format!(" > username        [{}]", terminal_text(&release.username)),
+                    area.width,
+                ),
+                if release.credential_field == CredentialField::Username {
+                    ALERT
+                } else {
+                    Style::new()
+                },
+            ));
+            lines.push(Line::styled(
+                fit(
+                    &format!(
+                        "   password/token  [{}] ({} bytes)",
+                        mask(&release.secret),
+                        release.secret.len()
+                    ),
+                    area.width,
+                ),
+                if release.credential_field == CredentialField::Secret {
+                    ALERT
+                } else {
+                    Style::new()
+                },
+            ));
+            lines.push(Line::from(""));
+            lines.push(Line::from(fit(
+                " enter or tab moves between the fields; enter on the secret starts the handoff",
+                area.width,
+            )));
+            lines.push(Line::from(fit(
+                " esc cancels and wipes both typed values",
+                area.width,
+            )));
+        }
+        ReleaseStage::DeliveryWaiting => {
+            lines.push(Line::styled(" starting the delivery handoff...", ACCENT));
+        }
+        ReleaseStage::Status => match &release.status {
+            Some(status) => {
+                lines.push(Line::styled(
+                    fit(
+                        &format!(" state            {}", status.state.as_str().to_uppercase()),
+                        area.width,
+                    ),
+                    ACCENT,
+                ));
+                lines.push(Line::from(fit(
+                    &format!(" authorization id {}", terminal_text(&status.request_id)),
+                    area.width,
+                )));
+                lines.push(Line::from(fit(
+                    &format!(" destination      {}", terminal_text(&status.destination)),
+                    area.width,
+                )));
+                lines.push(Line::from(fit(
+                    &format!(
+                        " manifest digest  {}",
+                        terminal_text(&status.manifest_sha256)
+                    ),
+                    area.width,
+                )));
+                if let Some(expires) = status.expires_unix {
+                    lines.push(Line::from(fit(
+                        &format!(" decision expiry  unix {expires}"),
+                        area.width,
+                    )));
+                }
+                if let Some(expires) = status.capability_expires_unix {
+                    lines.push(Line::from(fit(
+                        &format!(" capability expiry unix {expires}"),
+                        area.width,
+                    )));
+                }
+                if let Some(delivery) = &status.delivery {
+                    lines.push(Line::from(fit(
+                        &format!(
+                            " delivery         {}",
+                            delivery.state.as_str().to_uppercase()
+                        ),
+                        area.width,
+                    )));
+                    if let Some(digest) = &delivery.oci_manifest_digest {
+                        lines.push(Line::from(fit(
+                            &format!(" pushed digest    {}", terminal_text(digest)),
+                            area.width,
+                        )));
+                    }
+                    if !delivery.detail.is_empty() {
+                        lines.push(Line::from(fit(
+                            &format!(" delivery detail  {}", terminal_text(&delivery.detail)),
+                            area.width,
+                        )));
+                    }
+                }
+                if !status.detail.is_empty() {
+                    lines.push(Line::from(fit(
+                        &format!(" detail           {}", terminal_text(&status.detail)),
+                        area.width,
+                    )));
+                }
+                lines.push(Line::from(""));
+                if status.delivery.as_ref().is_some_and(|delivery| {
+                    delivery.state == portstamp::release::DeliveryState::Delivered
+                }) {
+                    lines.push(Line::styled(
+                        " the registry confirmed the manifest digest; delivery is recorded",
+                        ACCENT,
+                    ));
+                } else if status.state == portstamp::release::ReleaseState::Issued {
+                    lines.push(Line::styled(
+                        " an issued capability authorizes delivery; press d to enter the registry credential",
+                        ACCENT,
+                    ));
+                } else {
+                    lines.push(Line::styled(
+                        " an authorization alone transfers nothing",
+                        ACCENT,
+                    ));
+                }
+            }
+            None => lines.push(Line::from(
+                " no release authorization recorded for this job; n starts a request",
+            )),
+        },
+    }
+    if let Some(notice) = &release.notice {
+        lines.push(Line::from(""));
+        lines.push(Line::styled(
+            fit(&format!(" {}", terminal_text(notice)), area.width),
+            ALERT,
+        ));
+    }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_line(line, area.width))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn mask(text: &str) -> String {
+    "*".repeat(text.chars().count().min(60))
 }
 
 fn draw_detail(frame: &mut Frame, area: Rect, row: Row<'_>, job: i64) {

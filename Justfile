@@ -13,7 +13,10 @@ test-integration:
     cargo build --locked --bins
     python3 -B tests/pipeline.py
     python3 -B tests/waiver.py
+    python3 -B tests/release.py
+    python3 -B tests/oci.py
     python3 -B tests/approval.py
+    python3 -B tests/usb.py
 
 package version:
     cargo fetch --locked

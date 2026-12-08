@@ -58,6 +58,63 @@ pub enum Request {
     WaiverQueue {
         offset: u32,
     },
+    /// Captures a release authorization request for the whole reported job. The operator names
+    /// the destination and why; the request binds the canonical manifest digest. It delivers
+    /// nothing.
+    ReleaseRequest {
+        job: i64,
+        input: crate::release::ReleaseInput,
+    },
+    /// Imports a detached Ed25519-signed release decision. The signed format is separate from a
+    /// waiver decision, so a waiver signature can never authorize a release.
+    ReleaseImport {
+        decision: String,
+        signature: String,
+    },
+    ReleaseShow {
+        id: String,
+    },
+    /// Pending release requests visible to the authenticated approver.
+    ReleaseQueue {
+        offset: u32,
+    },
+    /// The newest release authorization for one job, for status polling after a capture or an
+    /// import. Verification rehashes custody in a background worker, so this never waits on it.
+    ReleaseStatus {
+        job: i64,
+    },
+    /// Starts one delivery for an issued capability. The token field carries the registry
+    /// username and its password or access token packed as `username:secret`; it is held in
+    /// memory only and handed to the uploader over its restricted socket, never written to a
+    /// file, an argument, an environment value or a log. The request returns before any payload
+    /// is pushed; the operator polls `ReleaseStatus` for the delivery record.
+    ReleaseDeliver {
+        job: i64,
+        request_id: String,
+        token: String,
+    },
+    /// The uploader presents the capability back to jobd before reading or pushing a blob. jobd
+    /// answers only while the capability is issued, the delivery is in progress, and it has not
+    /// expired. The terminal result travels on the live uploader handoff, not through here.
+    DeliveryVerify {
+        capability: String,
+    },
+    /// The operator asks the media broker to mount the one attached, allowlisted device for this
+    /// job. The broker selects the device; this request carries no path. The grant is recorded in
+    /// the additive `device_grants` table and surfaced in the receipt's intake section.
+    DeviceMount {
+        job: i64,
+    },
+    /// Ends one transient device grant. Releasing an already ended grant returns its record.
+    DeviceRelease {
+        grant: String,
+    },
+    /// The grant rows of one job, newest first, for the operator's view and for confirming the
+    /// receipt's intake evidence.
+    DeviceGrants {
+        job: i64,
+        offset: u32,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -96,6 +153,30 @@ pub enum Reply {
     },
     WaiverQueue {
         entries: Vec<crate::waiver::WaiverQueueEntry>,
+        more: bool,
+    },
+    /// Boxed: a captured release request carries its recorded status and digests.
+    ReleaseRecord(Box<crate::release::ReleaseRecord>),
+    ReleaseQueue {
+        entries: Vec<crate::release::ReleaseQueueEntry>,
+        more: bool,
+    },
+    /// `None` when the job has no release authorization request.
+    ReleaseStatus(Option<crate::release::ReleaseStatus>),
+    /// The delivery intent is recorded and the handoff to the uploader has started.
+    DeliveryStarted {
+        job: i64,
+        request_id: String,
+    },
+    /// The capability is still current. The uploader re-checks the bound manifest digest.
+    DeliveryVerified {
+        expires_unix: u64,
+        manifest_sha256: String,
+    },
+    /// Boxed: a grant carries the full device evidence of the mount.
+    DeviceGrant(Box<crate::device_allowlist::DeviceGrant>),
+    DeviceGrants {
+        grants: Vec<crate::device_allowlist::DeviceGrant>,
         more: bool,
     },
     Error(String),
@@ -268,9 +349,12 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Reply> {
     // Receipt export rehashes the frozen tree before returning its path; waiver capture and
     // import likewise rehash escrowed originals before answering.
     let read_timeout = match request {
-        Request::Export { .. } | Request::WaiverRequest { .. } | Request::WaiverImport { .. } => {
-            Duration::from_secs(120)
-        }
+        Request::Export { .. }
+        | Request::WaiverRequest { .. }
+        | Request::WaiverImport { .. }
+        | Request::ReleaseImport { .. } => Duration::from_secs(120),
+        // A grant authorizes the device, waits for its block node and mounts a filesystem.
+        Request::DeviceMount { .. } | Request::DeviceRelease { .. } => Duration::from_secs(30),
         _ => Duration::from_secs(2),
     };
     stream.set_read_timeout(Some(read_timeout))?;

@@ -3,6 +3,7 @@ use serde::Serialize;
 
 use crate::custody;
 use crate::fsutil;
+use crate::lib_contract::device_allowlist::DeviceGrant;
 use crate::lib_contract::{Extraction, ObjectKind};
 use crate::protocol::{Coverage, Disposition, HoldReason, JobSummary, ObjectRow, Processing};
 use crate::scan::ScanEvidence;
@@ -29,10 +30,22 @@ struct Receipt<'a> {
     claim: &'static str,
     decision: Decision<'a>,
     scanner: Option<Scanner<'a>>,
+    /// Present only when a release authorization request exists for the job. Recording one does
+    /// not deliver content; the state says whether a capability was refused, denied or issued.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release: Option<Release<'a>>,
     originals: Vec<Original<'a>>,
     objects: Vec<Object<'a>>,
     derived: Derived,
     extraction: Vec<Source<'a>>,
+    /// The media grants recorded for this job. An empty list is evidence that the job was staged
+    /// from the local intake directory without a transient device mount.
+    intake: Intake<'a>,
+}
+
+#[derive(Serialize)]
+struct Intake<'a> {
+    device_grants: &'a [DeviceGrant],
 }
 
 #[derive(Serialize)]
@@ -51,6 +64,38 @@ struct Application {
 struct Decision<'a> {
     outcome: &'a str,
     reasons: &'a [String],
+}
+
+/// The release-authorization evidence a receipt can carry. A pending, refused or denied request
+/// is recorded as such; an issued capability's expiry is the signed authorization window's end.
+#[derive(Serialize)]
+struct Release<'a> {
+    authorization_id: &'a str,
+    capability_state: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approver: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approver_uid: Option<u32>,
+    key_sha256: &'a str,
+    policy_id: &'a str,
+    policy_sha256: &'a str,
+    destination: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issued_unix: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_unix: Option<u64>,
+    manifest_sha256: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capability_expires_unix: Option<u64>,
+    /// The delivery attempt, when the uploader has been handed the capability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_state: Option<&'a str>,
+    /// The registry-confirmed OCI manifest digest, once the registry answered and the uploader
+    /// verified it. Absent for a release that was only authorized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pushed_oci_digest: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivered_unix: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -132,11 +177,26 @@ pub struct ExportSnapshot {
     objects: Vec<ObjectRecord>,
     sources: Vec<(usize, Extraction)>,
     record: ScanRecord,
+    release: Option<portstamp::release::ReleaseRecord>,
+    grants: Vec<DeviceGrant>,
     request: String,
     peer_uid: u32,
 }
 
 impl ExportSnapshot {
+    /// Captures the same evidence with one exact release record, instead of the newest request
+    /// for the job. Delivery uses this so the pushed receipt names the authorization that was
+    /// actually handed to the uploader.
+    pub(crate) fn capture_release(
+        ledger: &crate::ledger::Ledger,
+        job: i64,
+        release: portstamp::release::ReleaseRecord,
+    ) -> Result<Self> {
+        let mut snapshot = Self::capture(ledger, job)?;
+        snapshot.release = Some(release);
+        Ok(snapshot)
+    }
+
     pub fn capture(ledger: &crate::ledger::Ledger, job: i64) -> Result<Self> {
         // The ledger publishes the terminal state and scan decision together. A terminal job
         // is never resumed, so these rows and the frozen revision belong to the same attempt.
@@ -152,6 +212,8 @@ impl ExportSnapshot {
             record: ledger
                 .scan_record(job)?
                 .context("job has no recorded scan decision")?,
+            release: ledger.latest_release(job)?,
+            grants: ledger.device_grants(job)?,
             request: ledger.request_id(job)?,
             peer_uid: ledger.peer_uid(job)?,
         })
@@ -159,12 +221,27 @@ impl ExportSnapshot {
 }
 
 pub fn export(custody: &custody::Custody, snapshot: &ExportSnapshot) -> Result<String> {
+    let out = render(custody, snapshot)?;
+    let job = snapshot.summary.job;
+    let name = format!("job-{job}-{}.json", fsutil::random_hex(4));
+    custody.write_receipt(&name, &out)?;
+    if custody.read_receipt(&name)?.as_deref() != Some(out.as_slice()) {
+        bail!("receipt did not verify after write");
+    }
+    Ok(name)
+}
+
+/// Renders the receipt bytes without writing them. Delivery uses the same bytes as the OCI
+/// config blob, so the pushed receipt and an exported receipt describe the same evidence.
+pub(crate) fn render(custody: &custody::Custody, snapshot: &ExportSnapshot) -> Result<Vec<u8>> {
     let ExportSnapshot {
         summary,
         files,
         objects,
         sources,
         record,
+        release,
+        grants,
         request,
         peer_uid,
     } = snapshot;
@@ -181,9 +258,56 @@ pub fn export(custody: &custody::Custody, snapshot: &ExportSnapshot) -> Result<S
             detail: Some(format!("{e:#}")),
         },
     };
+    let release = release.as_ref().map(|record| Release {
+        authorization_id: &record.request.id,
+        capability_state: record.status.state.as_str(),
+        approver: record
+            .decision
+            .as_ref()
+            .map(|decision| decision.approver.as_str()),
+        approver_uid: record
+            .decision
+            .as_ref()
+            .map(|decision| decision.imported_by_uid),
+        key_sha256: record
+            .decision
+            .as_ref()
+            .map_or(record.request.approver_key_sha256.as_str(), |decision| {
+                decision.key_sha256.as_str()
+            }),
+        policy_id: &record.request.policy_id,
+        policy_sha256: &record.request.policy_sha256,
+        destination: &record.request.input.destination,
+        issued_unix: record
+            .decision
+            .as_ref()
+            .map(|decision| decision.decision.issued_unix),
+        expires_unix: record
+            .decision
+            .as_ref()
+            .map(|decision| decision.decision.expires_unix),
+        manifest_sha256: &record.request.manifest_sha256,
+        capability_expires_unix: record.status.capability_expires_unix,
+        delivery_state: record
+            .status
+            .delivery
+            .as_ref()
+            .map(|delivery| delivery.state.as_str()),
+        pushed_oci_digest: record
+            .status
+            .delivery
+            .as_ref()
+            .and_then(|delivery| delivery.oci_manifest_digest.as_deref()),
+        delivered_unix: record
+            .status
+            .delivery
+            .as_ref()
+            .filter(|delivery| delivery.state == portstamp::release::DeliveryState::Delivered)
+            .map(|delivery| delivery.updated_unix),
+    });
     let receipt = Receipt {
         format: FORMAT,
-        environment: "local development, report only; no production isolation, authenticated definitions updates, or release authority",
+        environment: "local development; no production isolation or authenticated definitions updates; delivery evidence is separate",
         job,
         request,
         actor: Actor {
@@ -202,12 +326,13 @@ pub fn export(custody: &custody::Custody, snapshot: &ExportSnapshot) -> Result<S
         disposition: summary.disposition,
         detail: &summary.detail,
         derived_status: derived.status,
-        claim: "no detections is not a clean claim; release requires authentic authorization, which this report does not provide",
+        claim: "no detections is not a clean claim; release requires authentic authorization; delivery evidence is recorded only after the destination confirms it",
         decision: Decision {
             outcome: &record.decision,
             reasons: &record.reasons,
         },
         scanner: Some(scanner(record)),
+        release,
         originals: files
             .iter()
             .map(|file: &JobFile| Original {
@@ -235,15 +360,13 @@ pub fn export(custody: &custody::Custody, snapshot: &ExportSnapshot) -> Result<S
                 issues: &extraction.issues,
             })
             .collect(),
+        intake: Intake {
+            device_grants: grants.as_slice(),
+        },
     };
     let mut out = serde_json::to_vec_pretty(&receipt)?;
     out.push(b'\n');
-    let name = format!("job-{job}-{}.json", fsutil::random_hex(4));
-    custody.write_receipt(&name, &out)?;
-    if custody.read_receipt(&name)?.as_deref() != Some(out.as_slice()) {
-        bail!("receipt did not verify after write");
-    }
-    Ok(name)
+    Ok(out)
 }
 
 fn scanner(record: &ScanRecord) -> Scanner<'_> {

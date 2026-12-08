@@ -16,6 +16,8 @@ pub enum ReplyKind {
     Cancel,
     Export,
     Waiver,
+    Release,
+    Device,
 }
 
 pub struct Answer {
@@ -100,5 +102,15 @@ fn classify(request: &Request) -> ReplyKind {
         | Request::WaiverShow { .. }
         | Request::WaiverList { .. }
         | Request::WaiverQueue { .. } => ReplyKind::Waiver,
+        Request::ReleaseRequest { .. }
+        | Request::ReleaseImport { .. }
+        | Request::ReleaseShow { .. }
+        | Request::ReleaseQueue { .. }
+        | Request::ReleaseStatus { .. }
+        | Request::ReleaseDeliver { .. }
+        | Request::DeliveryVerify { .. } => ReplyKind::Release,
+        Request::DeviceMount { .. }
+        | Request::DeviceRelease { .. }
+        | Request::DeviceGrants { .. } => ReplyKind::Device,
     }
 }
