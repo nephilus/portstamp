@@ -25,6 +25,9 @@ import jobd_client
 BINS = Path(os.environ.get('CARGO_TARGET_DIR', PROJECT / 'target')).resolve() / 'debug'
 CLAMSCAN = Path(os.environ.get('PORTSTAMP_CLAMSCAN', '/usr/bin/clamscan')).resolve()
 LIB_DIR = os.environ.get('PORTSTAMP_LIB_DIR')
+# A pathname long enough that tarfile must emit a PAX extended header rather than
+# splitting it into a ustar prefix+name pair.
+PAX_LONG_NAME = 'pax/' + 'segment-' * 15 + 'leaf.txt'
 # Daemon proofs require the pinned clamd from the same package as clamscan.
 CLAMD = Path(os.environ['PORTSTAMP_CLAMD']).resolve() if os.environ.get('PORTSTAMP_CLAMD') else None
 # The fixed cumulative CPU budget every private clamd process runs its whole life under: a
@@ -195,6 +198,16 @@ def negative_fixtures(intake):
             archive.addfile(entry)
     (intake / 'escaped-link').symlink_to('notes.txt')
     os.mkfifo(intake / 'local-fifo')
+    # A pathname over 100 characters forces a real PAX extended header (@PaxHeader,
+    # typeflag 'x'); libarchive reports "POSIX pax interchange format". This is the
+    # same record tar emits for members over the 8 GiB octal-size limit, exercised
+    # here without a huge fixture. Written before the daemon starts because intake
+    # is scanned once at startup. The raw-bytes assertions prove the archive really
+    # carries the PAX record, so the extractor proof below cannot pass on a plain
+    # ustar that split the name into prefix+name.
+    pax_bytes = tar_bytes(PAX_LONG_NAME, b'PAX leaf.\n')
+    assert b'@PaxHeader' in pax_bytes and b'path=' in pax_bytes, pax_bytes[:256]
+    (intake / 'pax-long-path.tar').write_bytes(pax_bytes)
 
 
 def assert_held(status):
@@ -266,6 +279,12 @@ def prove_pipeline(daemon):
         assert row['offset'] == offset and row.get('length', row.get('bytes')) == length, chunk_rows
         assert hashlib.sha256(source[offset:offset + length]).hexdigest() in row.values(), row
     print('PASS: oversized leaves stay partial; range overlap, digest and last short range', flush=True)
+
+    pax_status = daemon.scan('pax-long-path.tar')
+    assert pax_status['coverage'] == 'complete_configured_inspection', pax_status
+    pax_rows = daemon.rows(pax_status['job'])
+    assert any(PAX_LONG_NAME in part for row in pax_rows for part in row['ancestry']), pax_rows
+    print('PASS: PAX interchange archives with long pathnames extract and scan', flush=True)
 
     for name in ('traversal.zip', 'absolute.zip', 'duplicate.zip', 'ancestor.zip', 'truncated.zip',
                  'corrupt.gz', 'expansion.gz', 'deep.tar', 'unsupported.7z', 'encrypted.zip',
@@ -655,12 +674,18 @@ def scanner_children(daemon, parent):
     # namespace is a descendant of that process. Everything is read from /proc, never inferred
     # from a sleep, a log line or a timing guess.
     table = process_table()
-    children = {
-        pid
-        for pid, ppid in table.items()
-        if ppid == daemon.proc.pid and pid != daemon.proc.pid
-        and (parent + '/').encode() in Path(f'/proc/{pid}/cmdline').read_bytes()
-    }
+    children = set()
+    for pid, ppid in table.items():
+        if ppid != daemon.proc.pid or pid == daemon.proc.pid:
+            continue
+        # A scanner child may exit between the process listing and this read; that
+        # proves it is gone, not that the enumeration is wrong.
+        try:
+            cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if (parent + '/').encode() in cmdline:
+            children.add(pid)
     descendants = set(children)
     grown = True
     while grown:

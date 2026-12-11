@@ -853,7 +853,13 @@ fn supported_filter(name: &str) -> bool {
 
 /// Only formats registered in `open` can win a bid; this is the allowlist those bids must pass.
 fn supported_format(name: &str) -> bool {
-    name.starts_with("ZIP") || name.starts_with("POSIX ustar") || name.starts_with("GNU tar")
+    name.starts_with("ZIP")
+        || name.starts_with("POSIX ustar")
+        || name.starts_with("GNU tar")
+        // PAX interchange (tar typeflag 'x'/'g' records) is the standard way tar carries
+        // members over the 8 GiB octal-size limit or long pathnames. GNU tar emits it for
+        // `--format=pax` and Python tarfile defaults to it since 3.8.
+        || name.starts_with("POSIX pax interchange")
 }
 
 fn sanitize(text: &str, max: usize) -> String {
