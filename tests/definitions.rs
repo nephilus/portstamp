@@ -26,6 +26,13 @@ impl Fixture {
         let store = root.path().join("store");
         fs::create_dir(&bundle).unwrap();
         fs::create_dir(&store).unwrap();
+        // The store rejects group- or world-writable paths; a plain create_dir inherits the
+        // session umask, so pin the mode instead of depending on it.
+        fs::set_permissions(
+            &store,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
         openssl(
             root.path(),
             &["genpkey", "-algorithm", "Ed25519", "-out", "private.pem"],

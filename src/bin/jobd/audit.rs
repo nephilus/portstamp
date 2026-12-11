@@ -6,7 +6,7 @@
 //! `clear` requires a pinned ST signature bound to the open hold and to a fresh audit record
 //! reported by the live probe.
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use portstamp::audit::{
-    AuditState, AuditStatus, HEALTH_MAX_AGE_SECS, HEALTH_MAX_BYTES, Health, ImportedAuditClearance,
-    MAX_CLEARANCE_BYTES, valid_boot_id,
+    valid_boot_id, AuditState, AuditStatus, Health, ImportedAuditClearance, HEALTH_MAX_AGE_SECS,
+    HEALTH_MAX_BYTES, MAX_CLEARANCE_BYTES,
 };
 use sha2::{Digest, Sha256};
 
@@ -580,6 +580,13 @@ mod tests {
     fn write(path: &StdPath, health: &Health) {
         std::fs::write(path, serde_json::to_vec(health).expect("health json"))
             .expect("writing health");
+        // The gate rejects group- or world-writable health files; a plain write inherits the
+        // session umask (0666 & ~umask), so pin the mode instead of depending on it.
+        std::fs::set_permissions(
+            path,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .expect("setting health mode");
     }
 
     fn open_ledger(root: &StdPath) -> Ledger {
