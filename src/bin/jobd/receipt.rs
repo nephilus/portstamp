@@ -475,13 +475,20 @@ pub(crate) fn hold_reasons(record: &ObjectRecord, max_file_bytes: u64) -> Vec<Ho
         ScanMode::SkippedOversizedContainer => reasons.push(HoldReason::SkippedOversizedContainer),
         ScanMode::WholeFile | ScanMode::NotInspected => {}
     }
-    // A daemon OK includes no per-object detail. A limit, an error, or an empty object is
-    // recorded on its own terms; none is an OK for nonempty content.
+    // A daemon answer held without per-object proof used to hold on limited evidence
+    // unconditionally. The daemon now records its own metadata document; an answer
+    // whose document proved what was inspected is complete evidence, and a chunked
+    // object whose every range is proven holds for the chunking alone. A limit, an
+    // error, or an answer whose proof is still missing keeps this hold.
     if ok
         && matches!(
             evidence.backend.as_deref(),
             Some(crate::clamd::BACKEND | crate::clamd::BACKEND_CHUNKED)
         )
+        && evidence
+            .gaps
+            .iter()
+            .any(|gap| gap.contains(crate::clamd::OK_DETAIL_GAP))
     {
         reasons.push(HoldReason::LimitedEngineEvidence);
     }

@@ -624,6 +624,11 @@ mod tests {
         let mut run = scan(EvidenceOutcome::Clean);
         run.file_type = None;
         record.evidence.objects.push(run);
+        // The unproven answer records the gap; a proven one records none.
+        record
+            .evidence
+            .gaps
+            .push(crate::clamd::OK_DETAIL_GAP.to_string());
         assert_eq!(
             crate::receipt::hold_reasons(&record, 16),
             vec![HoldReason::LimitedEngineEvidence]

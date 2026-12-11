@@ -64,7 +64,9 @@ pub(crate) const BACKEND_CHUNKED: &str = "clamd_chunked";
 pub(crate) const OK_DETAIL_GAP: &str =
     "clamd answered OK without the per-object detail clamscan reports; coverage is partial";
 const DEBUG_PREFIX: &str = "LibClamAV debug: ";
-const MAX_STARTUP_BYTES: usize = 64 * 1024 * 1024;
+/// The debug stream is scan evidence for the whole job; this is a runaway guard
+/// far above any legitimate job's output, not a target.
+const MAX_DEBUG_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_REPLY: usize = 1024 * 1024;
 const MAX_DEFINITION_FILES: usize = 4096;
 /// How long the daemon may take to load the definitions and answer PING. This is a wall-clock
@@ -77,6 +79,11 @@ const STARTUP: Duration = Duration::from_secs(120);
 /// a wedged or looping daemon cannot consume CPU without limit.
 pub(crate) const DAEMON_CPU_BUDGET_SECS: u64 = 3600;
 const POLL: Duration = Duration::from_millis(20);
+/// How long a reply waits for the daemon to flush its metadata document before
+/// the answer is recorded without per-object proof. This covers only reader-thread
+/// lag; the exclusive re-scan is the safety net for an interleaved miss, so a long
+/// wait here would tax every miss in a large job.
+const METADATA_WAIT: Duration = Duration::from_millis(200);
 /// The command line is NUL-terminated; a reply is NUL-terminated too.
 const TERMINATOR: u8 = 0;
 /// clamd's thread pool is the job's inspection count, within the daemon's own bounds.
@@ -94,6 +101,10 @@ struct Startup {
 pub(crate) struct Session {
     /// The daemon process, kept so it can be checked for exit and reaped on drop.
     child: Mutex<Option<Child>>,
+    /// Shared while scans run concurrently; taken exclusively only by a metadata
+    /// miss re-scan, which waits for in-flight scans then re-scans alone so the
+    /// daemon's metadata document for that object arrives uninterleaved.
+    scan_gate: std::sync::RwLock<()>,
     socket: PathBuf,
     config: PathBuf,
     startup: Startup,
@@ -204,18 +215,47 @@ impl Session {
                 let mut reader = stderr;
                 let _ = ready_tx.send(());
                 let mut buf = [0u8; 8192];
-                let mut kept = Vec::new();
+                // A partial multi-byte UTF-8 sequence can end a read; it is carried
+                // into the next so the published string never sees a torn character.
+                let mut partial = Vec::new();
+                let mut published = 0usize;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if kept.len() < MAX_STARTUP_BYTES {
-                                kept.extend_from_slice(&buf[..n]);
-                                // Published as it grows: the daemon keeps the pipe open for its
-                                // whole life, so only a growing report is observable.
-                                *reader_debug.lock().expect("debug lock") =
-                                    String::from_utf8_lossy(&kept).into_owned();
+                            // The debug stream is scan evidence for the whole job,
+                            // not only startup chatter: metadata documents are read
+                            // back after each reply. The bound is a runaway guard far
+                            // above any legitimate job's output, not a target.
+                            if published >= MAX_DEBUG_BYTES {
+                                continue;
                             }
+                            partial.extend_from_slice(&buf[..n]);
+                            let whole = match std::str::from_utf8(&partial) {
+                                Ok(text) => text,
+                                Err(error) if error.error_len().is_none() => {
+                                    // Incomplete trailing sequence: wait for the rest.
+                                    let valid = error.valid_up_to();
+                                    let text =
+                                        String::from_utf8_lossy(&partial[..valid]).into_owned();
+                                    let carried = partial.split_off(valid);
+                                    published += append(reader_debug.as_ref(), &text);
+                                    partial = carried;
+                                    continue;
+                                }
+                                Err(_) => {
+                                    // Invalid UTF-8: replace, exactly as the lossy
+                                    // decode did, and keep the byte count.
+                                    published += append(
+                                        reader_debug.as_ref(),
+                                        &String::from_utf8_lossy(&partial),
+                                    );
+                                    partial.clear();
+                                    continue;
+                                }
+                            };
+                            published += append(reader_debug.as_ref(), whole);
+                            partial.clear();
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
@@ -228,10 +268,11 @@ impl Session {
         let _ = ready_rx.recv();
         let mut session = Self {
             child: Mutex::new(Some(child)),
-            socket,
+            scan_gate: std::sync::RwLock::new(()),
             config: config_path,
             startup: Startup::default(),
             debug,
+            socket,
         };
         let deadline = Instant::now() + STARTUP;
         loop {
@@ -294,6 +335,36 @@ impl Session {
     /// the pipe.
     fn debug_so_far(&self) -> String {
         self.debug.lock().expect("debug lock").clone()
+    }
+
+    /// Where this scan's debug window starts: the debug output written before the
+    /// command was sent. The daemon writes the metadata document while answering, so
+    /// the document is in the bytes appended after this point. Each scan matches its
+    /// own document by hash: a window can carry another concurrent scan's document
+    /// harmlessly, and no shared cursor can advance past a document a concurrent scan
+    /// has not yet read for its own reply.
+    fn window_start(&self) -> usize {
+        self.debug.lock().expect("debug lock").len()
+    }
+
+    /// Reads the metadata document the daemon wrote for the scan that just answered,
+    /// matched to the object by its recorded SHA-256. `None` means no complete
+    /// document matched; the caller then keeps the no-detail coverage rule.
+    fn object_metadata(&self, before: usize, sha256: &str) -> Result<Option<scan::DaemonObject>> {
+        let deadline = Instant::now() + METADATA_WAIT;
+        loop {
+            {
+                let debug = self.debug.lock().expect("debug lock");
+                let delta = debug.get(before..).unwrap_or("");
+                if let Some(found) = scan::read_daemon_metadata(delta, sha256)?.0 {
+                    return Ok(Some(found));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(POLL);
+        }
     }
 
     fn ping(&self) -> Result<bool> {
@@ -439,9 +510,29 @@ impl Session {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(input)
             .with_context(|| format!("opening {}", input.display()))?;
+        let before = self.window_start();
+        // Shared: concurrent scans hold the gate together; only a metadata-miss
+        // re-scan takes it exclusively.
+        let _shared = self.scan_gate.read().expect("scan gate lock");
         let reply = self.scan_fd(&file, config.timeout, cancel)?;
+        drop(_shared);
+        let mut object = self.object_metadata(before, &run.object.sha256)?;
+        if object.is_none() && reply.is_some() && !run.detection {
+            // No document matched: concurrent scans interleave their documents on
+            // one debug stream, and the interleaving cannot always be reassembled.
+            // Re-scan this one object under the exclusive gate, with no other
+            // FILDES in flight, so its document arrives alone. A miss that stays a
+            // miss records partial coverage, never an error.
+            let _exclusive = self.scan_gate.write().expect("scan gate lock");
+            let before = self.window_start();
+            let reply = self.scan_fd(&file, config.timeout, cancel)?;
+            object = self.object_metadata(before, &run.object.sha256)?;
+            return Ok(Verdict {
+                run: verdict(reply, run, length, kind, object),
+            });
+        }
         Ok(Verdict {
-            run: verdict(reply, run, length, kind),
+            run: verdict(reply, run, length, kind, object),
         })
     }
 
@@ -492,9 +583,15 @@ impl Session {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(input)
             .with_context(|| format!("opening {}", input.display()))?;
+        let before = self.window_start();
+        // Ranges are scanned serially through the chunk daemon, so the shared gate
+        // is uncontended; it keeps the same shape as the whole-file path.
+        let _shared = self.scan_gate.read().expect("scan gate lock");
         let reply = self.scan_fd(&file, config.timeout, cancel)?;
+        drop(_shared);
+        let object = self.object_metadata(before, &run.object.sha256)?;
         Ok(Verdict {
-            run: verdict(reply, run, length, ObjectKind::Leaf),
+            run: verdict(reply, run, length, ObjectKind::Leaf, object),
         })
     }
 
@@ -521,10 +618,29 @@ impl Session {
     }
 }
 
-/// Turns one clamd reply into a run. A detection or an explicit limit alert is preserved; every
-/// other answer is incomplete coverage, because clamd does not report the per-object detail
-/// `clamscan` does.
-fn verdict(reply: Option<String>, mut run: ScanRun, length: u64, kind: ObjectKind) -> ScanRun {
+/// Appends decoded text to the shared debug string and returns how many bytes
+/// were appended. Publishing incrementally, instead of re-decoding the whole
+/// buffer on every read, keeps the reader linear in the stream's size.
+fn append(shared: &Mutex<String>, text: &str) -> usize {
+    let mut guard = shared.lock().expect("debug lock");
+    let bytes = text.len();
+    guard.push_str(text);
+    bytes
+}
+
+/// Turns one clamd reply into a run. A detection or an explicit limit alert is preserved.
+/// A clean answer is complete coverage only when the daemon's own metadata document for
+/// this scan proves what it inspected: the hash it recorded must match the object's and
+/// nothing unenumerated may remain inside. Without that proof — no document, a hash
+/// mismatch, parse errors or contained content the extraction worker should have named —
+/// the answer stays incomplete coverage, exactly as `clamscan` evidence would.
+fn verdict(
+    reply: Option<String>,
+    mut run: ScanRun,
+    length: u64,
+    kind: ObjectKind,
+    object: Option<scan::DaemonObject>,
+) -> ScanRun {
     let Some(reply) = reply else {
         return run.failed("clamd did not answer the scan");
     };
@@ -582,6 +698,24 @@ fn verdict(reply: Option<String>, mut run: ScanRun, length: u64, kind: ObjectKin
         }
         run.gaps.push(run.detail.clone());
         return run;
+    }
+    if verdict == "OK"
+        && let Some(object) = object
+    {
+        if object.sha256.as_deref() == Some(run.object.sha256.as_str())
+            && object.parse_errors.is_empty()
+            && object.contained == 0
+            && object.alerts.is_empty()
+        {
+            // The daemon's own document proves it hashed these bytes and found nothing
+            // inside it did not enumerate: the same proof clamscan's metadata gives.
+            run.object.file_type = object.file_type;
+            run.detail = "daemon metadata proved the inspected bytes and the engine's own account of what was inside".to_string();
+            if kind == ObjectKind::Container {
+                run.detail = "container bytes inspected without archive processing; members are enumerated by the extraction worker".to_string();
+            }
+            return run;
+        }
     }
     let gap = if verdict == "OK" {
         OK_DETAIL_GAP.to_owned()
@@ -826,6 +960,9 @@ fn configuration(workers: u32, limits: &Limits) -> String {
     put("PidFile /session/clamd.pid".to_string());
     put("Foreground yes".to_string());
     put("Debug yes".to_string());
+    // The daemon records the same per-object JSON document clamscan emits on its debug
+    // stream; the session reads it back after each reply to prove what was inspected.
+    put("GenerateMetadataJson yes".to_string());
     put("LogClean no".to_string());
     put("User clamav".to_string());
     put("LocalSocketMode 0600".to_string());
@@ -1318,7 +1455,7 @@ Limits: Files limit set to 1024.
             detail: String::new(),
             gaps: Vec::new(),
         };
-        verdict(Some(reply.to_string()), run, length, ObjectKind::Leaf)
+        verdict(Some(reply.to_string()), run, length, ObjectKind::Leaf, None)
     }
 
     #[test]
@@ -1339,12 +1476,97 @@ Limits: Files limit set to 1024.
         let error = verdict_run("fd[3]: ERROR", 4096);
         assert_eq!(error.object.outcome, Outcome::Error);
 
-        let silent = verdict(None, verdict_run("fd[3]: OK", 4096), 4096, ObjectKind::Leaf);
+        let silent = verdict(
+            None,
+            verdict_run("fd[3]: OK", 4096),
+            4096,
+            ObjectKind::Leaf,
+            None,
+        );
         assert_eq!(silent.object.outcome, Outcome::Error);
         assert!(
             silent.detail.contains("did not answer"),
             "{}",
             silent.detail
         );
+    }
+
+    /// A fresh unjudged run with the given hash, so a test can pass it through `verdict`
+    /// exactly once.
+    fn object_run(sha256: &str) -> ScanRun {
+        ScanRun {
+            object: ScannedObject {
+                offset: 0,
+                length: 8192,
+                sha256: sha256.to_string(),
+                file_type: None,
+                contained: 0,
+                outcome: Outcome::Clean,
+                findings: Vec::new(),
+                method: Some(METHOD_CHUNKED.to_string()),
+            },
+            detection: false,
+            coverage: Coverage::CompleteConfiguredInspection,
+            detail: String::new(),
+            gaps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_matching_metadata_document_proves_complete_coverage() {
+        let run = verdict(
+            Some("fd[3]: OK".to_string()),
+            object_run("abc123"),
+            8192,
+            ObjectKind::Leaf,
+            Some(scan::DaemonObject {
+                sha256: Some("abc123".to_string()),
+                file_type: Some("CL_TYPE_TEXT_ASCII".to_string()),
+                parse_errors: Vec::new(),
+                contained: 0,
+                alerts: Vec::new(),
+            }),
+        );
+        assert_eq!(run.coverage, Coverage::CompleteConfiguredInspection);
+        assert!(run.gaps.is_empty());
+        assert_eq!(run.object.file_type.as_deref(), Some("CL_TYPE_TEXT_ASCII"));
+    }
+
+    #[test]
+    fn a_mismatched_metadata_document_keeps_the_gap() {
+        let run = verdict(
+            Some("fd[3]: OK".to_string()),
+            object_run("abc123"),
+            8192,
+            ObjectKind::Leaf,
+            Some(scan::DaemonObject {
+                sha256: Some("deadbeef".to_string()),
+                file_type: None,
+                parse_errors: Vec::new(),
+                contained: 0,
+                alerts: Vec::new(),
+            }),
+        );
+        assert_eq!(run.coverage, Coverage::Partial);
+        assert!(!run.gaps.is_empty());
+    }
+
+    #[test]
+    fn unenumerated_contained_content_keeps_the_gap() {
+        let run = verdict(
+            Some("fd[3]: OK".to_string()),
+            object_run("abc123"),
+            8192,
+            ObjectKind::Leaf,
+            Some(scan::DaemonObject {
+                sha256: Some("abc123".to_string()),
+                file_type: None,
+                parse_errors: Vec::new(),
+                contained: 2,
+                alerts: Vec::new(),
+            }),
+        );
+        assert_eq!(run.coverage, Coverage::Partial);
+        assert!(!run.gaps.is_empty());
     }
 }

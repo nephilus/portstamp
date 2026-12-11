@@ -630,7 +630,11 @@ fn run_scan(
     };
     if let Some(meta) = &json {
         run.object.file_type.clone_from(&meta.file_type);
-        run.object.contained = meta.contained.len() as u32;
+        // A normalized copy is a derivative of the parent the engine scans in
+        // place of the original bytes: normalization can rewrite line endings, so
+        // its size may differ. The flag alone identifies it; it is not content the
+        // extraction worker should have enumerated.
+        run.object.contained = meta.contained.iter().filter(|c| !c.normalized).count() as u32;
     }
     let verdicts = String::from_utf8_lossy(&out.stdout);
     let summary = Summary::parse(&verdicts);
@@ -860,6 +864,8 @@ struct Metadata {
     magic: String,
     #[serde(rename = "FileType")]
     file_type: Option<String>,
+    #[serde(rename = "sha2-256", default)]
+    sha256: Option<String>,
     #[serde(rename = "Alerts", default)]
     alerts: Vec<Alert>,
     #[serde(rename = "ParseErrors", default)]
@@ -872,6 +878,12 @@ struct Metadata {
 struct Contained {
     #[serde(rename = "Alerts", default)]
     alerts: Vec<Alert>,
+    #[serde(rename = "FileSize", default)]
+    size: Option<u64>,
+    /// ClamAV normalizes text files and scans the normalized copy; such a record
+    /// covers the same bytes as its parent, not separate content.
+    #[serde(rename = "Normalized", default)]
+    normalized: bool,
 }
 
 #[derive(Deserialize)]
@@ -914,6 +926,117 @@ fn read_metadata(debug: &str) -> Result<Option<Metadata>> {
         bail!("incomplete clamscan metadata document");
     }
     Ok(found)
+}
+
+/// The per-object evidence a `clamd` session extracts from the daemon's own metadata
+/// document: the bytes it hashed, the type it recognised, and how much unenumerated
+/// content it found inside. A normalized copy of the root is the same bytes scanned
+/// again, so it is not counted as content the caller should have enumerated.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DaemonObject {
+    pub(crate) sha256: Option<String>,
+    pub(crate) file_type: Option<String>,
+    pub(crate) parse_errors: Vec<String>,
+    /// Contained objects other than the root's own normalized copy.
+    pub(crate) contained: u32,
+    /// Alerts and contained-object alerts the daemon reported.
+    pub(crate) alerts: Vec<String>,
+}
+
+/// Parses the metadata documents in a daemon debug stream delta and returns the one
+/// whose recorded SHA-256 matches `sha256`, plus how many bytes of the delta were
+/// consumed: everything through the end of the last complete document. A trailing
+/// incomplete document is not an error — the stream is read while the daemon is
+/// still writing, so its remainder arrives in a later window. With more than one
+/// concurrent scan the daemon interleaves documents on one stream, so a window can
+/// carry several; the hash attributes each document to the object the reply answers
+/// for. `None` means no complete document in the window matched.
+pub(crate) fn read_daemon_metadata(
+    delta: &str,
+    sha256: &str,
+) -> Result<(Option<DaemonObject>, usize)> {
+    let mut document = None::<String>;
+    let mut documents = Vec::new();
+    // Byte offset of the end of the last complete document, including its final newline.
+    let mut consumed = 0usize;
+    let mut offset = 0usize;
+    for line in delta.split_inclusive('\n') {
+        offset += line.len();
+        let Some(body) = line.strip_suffix('\n') else {
+            // A last line without a newline is still being written.
+            break;
+        };
+        let Some(body) = body.strip_prefix(DEBUG_PREFIX) else {
+            continue;
+        };
+        if let Some(json) = &mut document {
+            // A new document starting while one is open is the second concurrent
+            // scan's document interleaved inside this one: the daemon's documents
+            // are sequential per thread, but two threads alternate on one stream.
+            // Close what accumulated here — record it if it parses as a complete
+            // document, drop it otherwise — and start the new one.
+            if body == "{" {
+                let assembled = document.take().unwrap_or_default();
+                if let Ok(metadata) = serde_json::from_str::<Metadata>(&assembled) {
+                    if metadata.magic == JSON_MAGIC {
+                        documents.push(metadata);
+                    }
+                }
+                document = Some("{\n".to_owned());
+                continue;
+            }
+            // With concurrent scans the daemon interleaves its other debug lines
+            // (cache, thread-manager, raw-scan chatter) inside the metadata
+            // document. Every structural JSON line starts with a quote, a brace,
+            // a bracket or leading whitespace before one of those; any other
+            // line is chatter and is dropped from the assembled document.
+            let structural = body.starts_with('"')
+                || body.starts_with('}')
+                || body.starts_with(']')
+                || body.trim_start().starts_with(['"', '}', ']']);
+            if !structural {
+                continue;
+            }
+            json.push_str(body.trim_start_matches(' '));
+            json.push('\n');
+            // Only the document's own closing line is unindented; an inner
+            // object's `}` carries leading spaces and must not close it.
+            if body == "}" {
+                let assembled = document.take().unwrap_or_default();
+                document = None;
+                if let Ok(metadata) = serde_json::from_str::<Metadata>(&assembled) {
+                    if metadata.magic == JSON_MAGIC {
+                        documents.push(metadata);
+                        consumed = offset;
+                    }
+                }
+            }
+        } else if body == "{" {
+            document = Some("{\n".to_owned());
+        }
+    }
+    let found = documents.into_iter().find_map(|metadata| {
+        (metadata.sha256.as_deref() == Some(sha256)).then(|| DaemonObject {
+            sha256: metadata.sha256,
+            file_type: metadata.file_type,
+            parse_errors: metadata.parse_errors,
+            // Normalized copies are derivatives of the root the engine scanned
+            // in place of the original bytes, not content to enumerate.
+            contained: metadata.contained.iter().filter(|c| !c.normalized).count() as u32,
+            alerts: metadata
+                .alerts
+                .iter()
+                .map(|a| a.name.clone())
+                .chain(
+                    metadata
+                        .contained
+                        .iter()
+                        .flat_map(|c| c.alerts.iter().map(|a| a.name.clone()).collect::<Vec<_>>()),
+                )
+                .collect(),
+        })
+    });
+    Ok((found, consumed))
 }
 
 pub(crate) struct Settings {
@@ -1506,7 +1629,7 @@ fn drain(mut reader: impl Read + Send + 'static, limit: usize) -> io::Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::vdb_build_time;
+    use super::{Metadata, read_daemon_metadata, vdb_build_time};
 
     fn header(build: &str) -> Vec<u8> {
         let mut v = format!("ClamAV-VDB:63:100:0:md5:dsig:{build}:f-level:builder\n").into_bytes();
@@ -1543,5 +1666,28 @@ mod tests {
     fn garbage_zone_is_rejected() {
         assert_eq!(vdb_build_time(&header("16 Dec 2025 06-26-00 EST")), None);
         assert_eq!(vdb_build_time(&header("16 Dec 2025 06-26-00")), None);
+    }
+
+    #[test]
+    fn daemon_metadata_parses_a_clean_document_amid_chatter() {
+        let delta = "LibClamAV debug: chatter before\n\
+                     LibClamAV debug: {\n\
+                     LibClamAV debug:   \"Magic\":\"CLAMJSONv0\",\n\
+                     LibClamAV debug:   \"FileName\":\"47\",\n\
+                     LibClamAV debug:   \"FilePath\":\"/tmp/x/47\",\n\
+                     LibClamAV debug:   \"FileSize\":8704,\n\
+                     LibClamAV debug:   \"ObjectID\":0,\n\
+                     LibClamAV debug:   \"FileType\":\"CL_TYPE_TEXT_ASCII\",\n\
+                     LibClamAV debug:   \"sha2-256\":\"06c0f77227524a78d60fcd447ab66fb51d55c96816257c79a8b5dfa9083e54bc\",\n\
+                     LibClamAV debug:   \"RootFileType\":\"CL_TYPE_TEXT_ASCII\"\n\
+                     LibClamAV debug: }\n";
+        let (found, _consumed) = read_daemon_metadata(
+            delta,
+            "06c0f77227524a78d60fcd447ab66fb51d55c96816257c79a8b5dfa9083e54bc",
+        )
+        .expect("parse");
+        let found = found.expect("document must match");
+        assert_eq!(found.file_type.as_deref(), Some("CL_TYPE_TEXT_ASCII"));
+        assert_eq!(found.contained, 0);
     }
 }

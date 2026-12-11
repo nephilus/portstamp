@@ -770,11 +770,14 @@ def prove_clamd(daemon):
     daemon.start('--scan-workers', '1', clamd=CLAMD, scan_limit=limit,
                  expanded_limit=262144, timeout=10)
 
-    # A benign leaf is inspected by the daemon and its answer is captured as evidence. The daemon
-    # names no per-object detail, so that evidence is partial: the job is held, never complete.
+    # A benign leaf is inspected by the daemon. The daemon's own metadata document
+    # (GenerateMetadataJson) proves what it scanned: the recorded hash must match the
+    # object's and nothing unenumerated may remain inside, so a clean answer is complete
+    # configured inspection, the same evidence clamscan's metadata gives.
     benign = (daemon.intake / 'notes.txt').read_bytes()
     status = daemon.await_terminal(daemon.submit('notes.txt'), timeout=60)
-    assert_held(status)
+    assert status['coverage'] == 'complete_configured_inspection', status
+    assert status['disposition'] == 'awaiting_authorization', status
     receipt = daemon.export(status['job'])
     assert receipt['scanner']['backend'] == 'clamd', receipt['scanner']
     assert receipt['scanner']['effective']['backend'] == 'clamd', receipt['scanner']
@@ -786,7 +789,7 @@ def prove_clamd(daemon):
     assert effective['chunk_scan_address_space_bytes'] == scan_address_space(2 * limit, 1), effective
     [obj] = receipt['objects']
     assert obj['scan_mode'] == 'whole_file' and not obj['detection'], obj
-    assert obj['coverage'] == 'partial', obj
+    assert obj['coverage'] == 'complete_configured_inspection', obj
     evidence = obj['evidence']
     assert evidence['backend'] == 'clamd', obj
     [scan] = evidence['objects']
@@ -794,9 +797,9 @@ def prove_clamd(daemon):
         0, len(benign), hashlib.sha256(benign).hexdigest()
     ), obj
     assert scan['outcome'] == 'clean', obj
-    assert 'without the per-object detail clamscan reports' in evidence['gaps'][0], obj
-    assert obj['hold_reasons'] == ['limited_engine_evidence'], obj
-    print('PASS: clamd inspects a benign file, records explicit partial evidence and holds it', flush=True)
+    assert not evidence['gaps'], obj
+    assert obj.get('hold_reasons', []) == [], obj
+    print('PASS: clamd inspects a benign file and its metadata proves complete coverage', flush=True)
 
     detected = daemon.await_terminal(daemon.submit('clamd-detected.txt'), timeout=60)
     assert_held(detected)
@@ -883,8 +886,10 @@ def prove_clamd_scan_workers(daemon):
 
     status = daemon.await_terminal(daemon.submit(name), timeout=120)
     assert status['processing'] == 'reported', status
-    assert_held(status)
-    assert status['coverage'] == 'partial', status
+    # Every member's clean scan through the daemon is proven by its metadata document,
+    # so the job reaches complete configured inspection and waits on authorization.
+    assert status['disposition'] == 'awaiting_authorization', status
+    assert status['coverage'] == 'complete_configured_inspection', status
     receipt = daemon.export(status['job'])
     assert receipt['scanner']['backend'] == 'clamd', receipt['scanner']
     # Two concurrent inspections share the one daemon, so its address space holds two budgets.
@@ -910,7 +915,7 @@ def prove_clamd_scan_workers(daemon):
         assert obj['bytes'] == len(data), obj
         sha256 = hashlib.sha256(data).hexdigest()
         assert obj['sha256'] == sha256, obj
-        assert not obj['detection'] and obj['coverage'] == 'partial', obj
+        assert not obj['detection'] and obj['coverage'] == 'complete_configured_inspection', obj
         assert obj['evidence']['backend'] == 'clamd', obj
         [scan] = obj['evidence']['objects']
         assert (scan['offset'], scan['length'], scan['sha256']) == (
@@ -918,7 +923,7 @@ def prove_clamd_scan_workers(daemon):
         ), obj
         assert scan['outcome'] == 'clean', obj
     assert seen == set(expected), sorted(set(expected) - seen)
-    print('PASS: two clamd scan workers inspect every archive member with exact evidence and hold it',
+    print('PASS: two clamd scan workers inspect every archive member with exact proven evidence',
           flush=True)
 
 
@@ -973,7 +978,10 @@ def prove_clamd_chunks(daemon):
     for obj in objects:
         content = leaves[obj['ancestry'][0]]
         assert obj['scan_mode'] == 'chunked' and obj['coverage'] == 'partial', obj
-        assert set(obj['hold_reasons']) == {'intentional_chunking', 'limited_engine_evidence'}, obj
+        # Every range is proven by its metadata document, so the object holds for
+        # the chunking alone; the engine-evidence hold fires only for an unproven
+        # range's answer, which this job has none of.
+        assert obj['hold_reasons'] == ['intentional_chunking'], obj
         assert not obj['detection'], obj
         assert obj['bytes'] == len(content), obj
         assert obj['sha256'] == hashlib.sha256(content).hexdigest(), obj
@@ -997,12 +1005,13 @@ def prove_clamd_chunks(daemon):
             assert (row['offset'], row['length'], row['sha256']) == (
                 offset, len(part), hashlib.sha256(part).hexdigest()
             ), obj
-            # A clean range under clamd still carries no per-object detail, so it is recorded
-            # as incomplete coverage rather than as a clean inspection.
+            # A clean range through the chunk daemon is proven by its metadata
+            # document like a whole-file scan; the object stays partial because
+            # chunking cannot replace whole-file inspection, not because the
+            # range's own evidence is missing.
             assert row['outcome'] == 'clean', obj
-            assert any(
-                gap.startswith(f'chunk {offset}+{len(part)}:') and 'without the per-object detail' in gap
-                for gap in evidence['gaps']
+            assert not any(
+                'without the per-object detail' in gap for gap in evidence['gaps']
             ), obj
         assert f'{len(rows)} ranges submitted for a {len(content)}-byte object' in evidence['detail'], obj
 
