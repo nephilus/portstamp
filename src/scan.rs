@@ -1146,7 +1146,9 @@ fn digest_definitions(root: &Path) -> Result<DefinitionSet> {
 }
 
 /// The CVD header carries its build time as `ClamAV-VDB:<version>:<sigcount>:<functionality>:<md5>:<dsig>:<buildtime>:...`,
-/// where `buildtime` is `dd Mon yyyy hh-mm-ss UTC`.
+/// where `buildtime` is `dd Mon yyyy hh-mm-ss UTC`. Build times are UTC; the zone
+/// token may be the literal `UTC` or a zero offset (`+0000`/`-0000`). A non-zero
+/// offset would need conversion and is rejected rather than misread.
 fn vdb_build_time(header: &[u8]) -> Option<u64> {
     let text =
         std::str::from_utf8(&header[..header.iter().position(|&b| b == 0).unwrap_or(header.len())])
@@ -1177,8 +1179,9 @@ fn vdb_build_time(header: &[u8]) -> Option<u64> {
     let hour: u64 = clock.next()?.parse().ok()?;
     let minute: u64 = clock.next()?.parse().ok()?;
     let second: u64 = clock.next()?.parse().ok()?;
-    if parts.next()? != "UTC" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59
-    {
+    let zone = parts.next()?;
+    let utc_zone = zone == "UTC" || zone == "+0000" || zone == "-0000";
+    if !utc_zone || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let (year, month) = if month <= 2 {
@@ -1499,4 +1502,46 @@ fn drain(mut reader: impl Read + Send + 'static, limit: usize) -> io::Result<Vec
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vdb_build_time;
+
+    fn header(build: &str) -> Vec<u8> {
+        let mut v = format!("ClamAV-VDB:63:100:0:md5:dsig:{build}:f-level:builder\n").into_bytes();
+        v.resize(512, b' ');
+        v
+    }
+
+    #[test]
+    fn utc_token_parses() {
+        assert_eq!(
+            vdb_build_time(&header("16 Dec 2025 06-26-00 UTC")),
+            Some(176_586_636_0)
+        );
+    }
+
+    #[test]
+    fn zero_offset_tokens_parse() {
+        assert_eq!(
+            vdb_build_time(&header("16 Dec 2025 06-26-00 +0000")),
+            Some(176_586_636_0)
+        );
+        assert_eq!(
+            vdb_build_time(&header("16 Dec 2025 06-26-00 -0000")),
+            Some(176_586_636_0)
+        );
+    }
+
+    #[test]
+    fn nonzero_offset_is_rejected() {
+        assert_eq!(vdb_build_time(&header("16 Dec 2025 06-26-00 -0400")), None);
+    }
+
+    #[test]
+    fn garbage_zone_is_rejected() {
+        assert_eq!(vdb_build_time(&header("16 Dec 2025 06-26-00 EST")), None);
+        assert_eq!(vdb_build_time(&header("16 Dec 2025 06-26-00")), None);
+    }
 }

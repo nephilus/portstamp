@@ -45,6 +45,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Maximum length a Unix socket path may have (`sizeof(sun_path)`), including no NUL.
+fn sun_path_max() -> usize {
+    std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path)
+}
+
 use crate::lib_contract::ObjectKind;
 use crate::protocol::Coverage;
 use crate::scan::{
@@ -159,6 +164,16 @@ impl Session {
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let socket = dir.join("clamd.sock");
         let config_path = dir.join("clamd.conf");
+        // The kernel caps a Unix socket path at `sun_path` length. The jobd socket is
+        // validated at startup, but this one sits two levels below the state root, so a
+        // long state path would only fail when the daemon is asked to bind. Fail early
+        // with the offending path instead.
+        if socket.as_os_str().len() >= sun_path_max() {
+            bail!(
+                "clamd socket path {} is too long for a Unix socket; move the state root closer to /",
+                socket.display()
+            );
+        }
         copy_definitions(&config.definitions, &dir.join("db"))?;
         let limits = Limits::for_session(config, chunked);
         let text = configuration(workers, &limits);
