@@ -1468,12 +1468,21 @@ def prove_worker_containment(daemon):
     assert names, obj
     denied = [n for n in names if n.startswith('CONTAINMENT ')]
     assert denied, names
-    for line in denied[0].split('; '):
-        if line.startswith('CONTAINMENT '):
-            continue
-        assert 'denied' in line or ': REACHED' not in line, f"worker escape: {line}"
-        assert 'REACHED' not in line, f"worker escape: {line}"
-    print(f"PASS: hostile scanner denied on {denied[0].count('=denied')} boundary probes", flush=True)
+    # Strip the prefix once; every probe must be present, by name, and denied.
+    probes = denied[0][len('CONTAINMENT '):].split('; ')
+    expected = [
+        '/etc/passwd readable',
+        '/input writable',
+        '/db writable',
+        'tcp networking',
+        'environment beyond tool variables',
+    ]
+    assert len(probes) == len(expected), f"probe count {len(probes)} != {len(expected)}: {probes}"
+    for probe, line in zip(expected, probes, strict=True):
+        name = line.split('=REACHED', 1)[0].split('=denied', 1)[0]
+        assert name == probe, f"unexpected probe {name!r}, expected {probe!r}"
+        assert '=denied' in line and 'REACHED' not in line, f"worker escape: {line}"
+    print(f'PASS: hostile scanner denied on all {len(expected)} boundary probes', flush=True)
 
 
 def main():
