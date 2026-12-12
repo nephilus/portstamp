@@ -358,11 +358,11 @@ def measure(args, root, files, row):
 
 
 def run(args):
-    if args.receipts is not None:
-        args.receipts.mkdir(parents=True, exist_ok=True)
-    args.intake = folder(args.intake)
     workspace = folder(args.workspace)
     args.bins = folder(args.bins)
+    if args.receipts is None:
+        args.receipts = workspace / 'receipts'
+    args.receipts.mkdir(parents=True, exist_ok=True)
     args.jobd = (args.bins / 'portstamp-jobd').resolve(strict=True)
     args.extractor = (args.bins / 'portstamp-worker-extract').resolve(strict=True)
     if args.scan_backend == 'clamd' and args.clamd is None:
@@ -493,7 +493,7 @@ def parser():
                        help='split the corpus into separate jobs; not equivalent to one large batch')
     bench.add_argument('--max-job-secs', type=positive, default=900)
     bench.add_argument('--receipts', type=Path,
-                       help='copy every exported job receipt here before the per-batch temp state is removed')
+                       help='copy every exported job receipt here before the per-batch temp state is removed (default: WORKSPACE/receipts)')
     bench.add_argument('--scan-workers', type=int, choices=range(1, 5))
     bench.add_argument('--chunk-overlap', type=int)
     for option in ('scan-limit', 'chunk-size', 'expanded-limit', 'file-limit', 'depth-limit',
