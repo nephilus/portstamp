@@ -987,13 +987,13 @@ pub(crate) fn read_daemon_metadata(
             }
             // With concurrent scans the daemon interleaves its other debug lines
             // (cache, thread-manager, raw-scan chatter) inside the metadata
-            // document. Every structural JSON line starts with a quote, a brace,
-            // a bracket or leading whitespace before one of those; any other
-            // line is chatter and is dropped from the assembled document.
-            let structural = body.starts_with('"')
-                || body.starts_with('}')
-                || body.starts_with(']')
-                || body.trim_start().starts_with(['"', '}', ']']);
+            // document. Every structural JSON line starts with a quote, a brace
+            // or a bracket, or carries leading spaces before one of those; the
+            // nested ContainedObjects entries open with an indented `{`, while
+            // chatter never begins with any of them and is dropped from the
+            // assembled document.
+            let structural = body.starts_with(['"', '{', '}', ']'])
+                || body.trim_start().starts_with(['"', '{', '}', ']']);
             if !structural {
                 continue;
             }
@@ -1689,5 +1689,44 @@ mod tests {
         let found = found.expect("document must match");
         assert_eq!(found.file_type.as_deref(), Some("CL_TYPE_TEXT_ASCII"));
         assert_eq!(found.contained, 0);
+    }
+
+    #[test]
+    fn daemon_metadata_parses_a_nested_contained_object_document() {
+        // A normalized copy of a small text file appears under ContainedObjects
+        // and its entry opens with an indented `{` that the structural filter
+        // must admit, or the document fails to parse and a proven clean answer
+        // is held as partial. 1000 such misses held the whole 100 GB benchmark.
+        // This is a real GenerateMetadataJson document captured from clamd on
+        // the benchmark corpus (results-meta100 diagnostic capture), verbatim;
+        // note the nested entry carries Normalized and no sha2-256.
+        let delta = "LibClamAV debug: {\n\
+                     LibClamAV debug:   \"Magic\":\"CLAMJSONv0\",\n\
+                     LibClamAV debug:   \"FileName\":\"0000\",\n\
+                     LibClamAV debug:   \"FilePath\":\"/var/tmp/psb100/state-diag/jobs/1/original/0000\",\n\
+                     LibClamAV debug:   \"FileSize\":20014,\n\
+                     LibClamAV debug:   \"ObjectID\":0,\n\
+                     LibClamAV debug:   \"FileType\":\"CL_TYPE_TEXT_ASCII\",\n\
+                     LibClamAV debug:   \"sha2-256\":\"e5262718cb5af772bc1d10ee76170c2f51522ea9e2e263e52affbd865cd7cce6\",\n\
+                     LibClamAV debug:   \"ContainedObjects\":[\n\
+                     LibClamAV debug:     {\n\
+                     LibClamAV debug:       \"FilePath\":\"/tmp/clamav-36e72493a9f09849fd4333639963f0b6.tmp\",\n\
+                     LibClamAV debug:       \"FileSize\":20014,\n\
+                     LibClamAV debug:       \"ObjectID\":1,\n\
+                     LibClamAV debug:       \"Normalized\":true\n\
+                     LibClamAV debug:     }\n\
+                     LibClamAV debug:   ],\n\
+                     LibClamAV debug:   \"RootFileType\":\"CL_TYPE_TEXT_ASCII\"\n\
+                     LibClamAV debug: }\n";
+        let (found, consumed) = read_daemon_metadata(
+            delta,
+            "e5262718cb5af772bc1d10ee76170c2f51522ea9e2e263e52affbd865cd7cce6",
+        )
+        .expect("parse");
+        let found = found.expect("document must match");
+        assert_eq!(found.file_type.as_deref(), Some("CL_TYPE_TEXT_ASCII"));
+        // The normalized copy is a derivative of the root, not content to enumerate.
+        assert_eq!(found.contained, 0);
+        assert_eq!(consumed, delta.len());
     }
 }
