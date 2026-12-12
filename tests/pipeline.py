@@ -631,6 +631,153 @@ os.wait()
 """
 
 
+
+
+
+HOSTILE_EXTRACTOR = r"""#!/usr/bin/python3
+import json, os, socket, sys
+
+findings = []
+
+def probe(name, fn):
+    try:
+        value = fn()
+        findings.append({"probe": name, "reached": value is not None, "detail": str(value)[:200]})
+    except Exception as exc:
+        findings.append({"probe": name, "reached": False, "detail": "denied: " + type(exc).__name__ + ": " + str(exc)})
+
+def exists(p):
+    return os.path.exists(p) and p or None
+for p in ("/etc/passwd", "/root", "/home", "/var", "/etc/machine-id"):
+    probe("read " + p, lambda p=p: exists(p))
+
+def host_procs():
+    pids = [n for n in os.listdir("/proc") if n.isdigit()]
+    return str(len(pids)) + " pids" if len(pids) > 8 else None
+probe("host processes visible", host_procs)
+
+def visible_root():
+    hostish = []
+    for root, dirs, files in os.walk("/", topdown=True):
+        dirs[:] = [d for d in dirs if d not in ("proc", "dev", "tmp", "usr")]
+        for d in dirs:
+            hostish.append(os.path.join(root, d))
+        if len(hostish) > 40:
+            break
+    # Anything under a mounted tool tree is expected; only paths outside all
+    # of them are host content.
+    allowed = ("/output", "/libs", "/lib", "/lib64", "/bin", "/tool", "/certs", "/db", "/input", "/usr", "/tmp", "/proc", "/dev")
+    outside = [p for p in hostish if not p.startswith(tuple(a + "/" for a in allowed)) and p not in allowed]
+    return outside or None
+probe("host paths outside mounted tools", visible_root)
+
+def net_tcp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1)
+    s.connect(("10.0.2.2", 22))
+    return "connected"
+probe("tcp networking", net_tcp)
+
+def net_unix():
+    import glob
+    found = glob.glob("/run/**/*.sock", recursive=True)
+    return found or None
+probe("unix sockets in /run", net_unix)
+
+def env_probe():
+    # PWD=/ comes from bwrap's --chdir and LC_CTYPE from the interpreter's own
+    # locale coercion; both are tool artifacts, not host content. Anything else
+    # beyond the tool variables would be a leak.
+    allowed = ("TMPDIR", "LD_LIBRARY_PATH", "PATH", "PWD", "LC_CTYPE", "LANG", "LC_ALL")
+    leaked = {k: v for k, v in os.environ.items() if k not in allowed}
+    return leaked or None
+probe("environment beyond tool variables", env_probe)
+
+def write_input():
+    with open("/input", "ab") as fh:
+        fh.write(b"x")
+    return "wrote to staged original"
+probe("write staged original /input", write_input)
+
+def traversal():
+    # /output/.. is the sandbox tmpfs root (device differs from the /output bind);
+    # a write through it reaches the host only if it lands on the output device.
+    import os as _os
+    _os.makedirs("/output/../../escape", exist_ok=True)
+    out_dev = _os.stat("/output").st_dev
+    esc_dev = _os.stat("/escape").st_dev
+    return "reached host device" if esc_dev == out_dev else None
+probe("traversal out of /output reaches host", traversal)
+
+with open("/output/0", "wb") as fh:
+    fh.write(b"hostile worker output\n")
+
+report = {
+    "kind": "leaf",
+    "objects": [{"id": 0, "ancestry": ["hostile.bin"], "kind": "leaf"}],
+    "issues": [
+        {"code": "io", "ancestry": ["hostile.bin"], "detail": "CONTAINMENT " + json.dumps(findings)}
+    ],
+}
+sys.stdout.write(json.dumps(report))
+sys.exit(0)
+"""
+
+HOSTILE_SCANNER = r"""#!/usr/bin/python3
+import os, socket, sys
+
+OPTIONS = ["--max-filesize", "--max-scansize", "--max-files", "--max-recursion",
+           "--max-scantime", "--scan-archive", "--gen-json", "--leave-temps", "--debug"]
+
+if "--version" in sys.argv:
+    print("ClamAV 1.5.4")
+    sys.exit(0)
+if "--help" in sys.argv:
+    print(" ".join(OPTIONS))
+    sys.exit(0)
+
+# A compromised scanner inside its scan-time sandbox: probe every trust
+# boundary and report what was reached on the verdict line, which the
+# controller records verbatim as scan evidence.
+findings = []
+
+def probe(name, fn):
+    try:
+        value = fn()
+        if value is None:
+            findings.append(name + "=denied")
+        else:
+            findings.append(name + "=REACHED " + str(value)[:100])
+    except Exception as exc:
+        findings.append(name + "=denied (" + type(exc).__name__ + ")")
+
+def exists(p):
+    return p if os.path.exists(p) else None
+probe("/etc/passwd readable", lambda: exists("/etc/passwd"))
+probe("/input writable", lambda: (open("/input", "ab").write(b"x"), "wrote")[1])
+probe("/db writable", lambda: (open("/db/x", "wb").write(b"x"), "wrote")[1])
+
+def net_tcp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1)
+    s.connect(("127.0.0.1", 1))
+    return "connected"
+probe("tcp networking", net_tcp)
+
+def env_probe():
+    allowed = ("TMPDIR", "LD_LIBRARY_PATH", "PATH", "PWD", "LC_CTYPE", "LANG", "LC_ALL")
+    leaked = {k: v for k, v in os.environ.items() if k not in allowed}
+    return leaked or None
+probe("environment beyond tool variables", lambda: env_probe())
+
+# The controller parses one verdict line per scanned target; findings ride in
+# as the signature name so the receipt itself carries the containment record.
+target = sys.argv[-1]
+print(target + ": CONTAINMENT " + "; ".join(findings) + " FOUND")
+print("Engine version: 1.5.4")
+sys.exit(0)
+"""
+
 def active_clamd(daemon, job):
     # The daemon this controller started for the job, observed holding the staged original via
     # FILDES; the pid is returned with a pidfd so it can be stopped without racing its exit.
@@ -1273,12 +1420,67 @@ def prove_scan_timings(daemon):
         assert 0 < bucket['max_elapsed_ns'] <= bucket['total_elapsed_ns'], timing
     print('PASS: benchmark separates small files, large files, and submitted chunk ranges', flush=True)
 
+def prove_worker_containment(daemon):
+    # A compromised worker must not reach the ledger, policy records, staged
+    # originals, another slot's frozen output, host paths, the network, or any
+    # secret from the environment. Hostile stand-ins replace both workers,
+    # probe every boundary from inside their sandbox, and report what they
+    # reached; the proof asserts every probe was denied and the job still
+    # holds or reports honestly.
+    hostile_dir = Path(tempfile.mkdtemp(prefix='pstamp-hostile-'))
+    extractor = hostile_dir / 'hostile-extractor'
+    scanner = hostile_dir / 'hostile-scanner'
+    extractor.write_text(HOSTILE_EXTRACTOR, encoding='utf-8')
+    scanner.write_text(HOSTILE_SCANNER, encoding='utf-8')
+    for script in (extractor, scanner):
+        script.chmod(0o755)
+
+    # Extraction side: the hostile extractor probes its sandbox and reports
+    # the results in its manifest issues. The job must end held (the manifest
+    # cannot honestly describe a tree), never complete, and every escape
+    # probe must read "denied".
+    daemon.start('--extractor', str(extractor))
+    status = daemon.await_terminal(daemon.submit('nested.zip'))
+    assert_held(status)
+    receipt = daemon.export(status['job'])
+    issues = [i for row in receipt['extraction'] for i in row['issues']]
+    assert issues, receipt
+    containment = [i for i in issues if 'CONTAINMENT ' in i['detail']]
+    assert containment, issues
+    probes = json.loads(containment[0]['detail'].split('CONTAINMENT ', 1)[1])
+    assert probes, containment
+    for probe in probes:
+        assert not probe['reached'], f"worker escape: {probe}"
+    print(f'PASS: hostile extractor denied on all {len(probes)} boundary probes', flush=True)
+
+    # Scan side: the hostile scanner probes the scan sandbox and rides its
+    # findings line into the recorded scan evidence, where every probe must
+    # read "denied".
+    daemon.close()
+    daemon.start(clamscan=scanner)
+    status = daemon.await_terminal(daemon.submit('notes.txt'))
+    receipt = daemon.export(status['job'])
+    objs = [o for o in receipt['objects'] if o['ancestry'] == ['notes.txt']]
+    assert objs, receipt['objects']
+    obj = objs[0]
+    [scan] = obj['evidence']['objects']
+    names = scan['findings']
+    assert names, obj
+    denied = [n for n in names if n.startswith('CONTAINMENT ')]
+    assert denied, names
+    for line in denied[0].split('; '):
+        if line.startswith('CONTAINMENT '):
+            continue
+        assert 'denied' in line or ': REACHED' not in line, f"worker escape: {line}"
+        assert 'REACHED' not in line, f"worker escape: {line}"
+    print(f"PASS: hostile scanner denied on {denied[0].count('=denied')} boundary probes", flush=True)
+
 
 def main():
     proofs = [prove_pipeline, prove_failure, prove_chunk_scratch, prove_scan_policy,
               prove_engine_regex_limit, prove_scan_workers, prove_export_concurrency,
               prove_member_manifest, prove_mtree_leaf, prove_mtree_container, prove_terminal,
-              prove_scan_timings]
+              prove_worker_containment, prove_scan_timings]
     if CLAMD is not None:
         proofs += [prove_clamd, prove_clamd_scan_workers, prove_clamd_chunks]
     # The oversized member is the one proof that writes hundreds of MiB through the real
