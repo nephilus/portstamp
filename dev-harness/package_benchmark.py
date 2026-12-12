@@ -33,9 +33,14 @@ Then, on the disconnected machine:
     ./benchmark.pyz run --intake /srv/bench/intake --workspace /srv/bench/spool \\
         --bins /opt/portstamp/bin --definitions /srv/bench/definitions \\
         --expanded-limit 11000000000 --file-limit 4096 --depth-limit 6 \\
-        --worker-timeout-secs 1800 --max-job-secs 86400 --repeat 1 \\
+        --worker-timeout-secs 1800 --max-job-secs 86400 --definitions-max-age-secs 31536000 --repeat 1 \\
         > /srv/bench/run.jsonl
 
+
+`--definitions-max-age-secs` is not optional: jobd defaults to 60 s, and a definitions
+set carried to the disconnected machine is older than that by construction, so every
+job would hold with an `expired` decision. Pass the agreed freshness window for the
+run's evidence policy (the example uses one year, matching the aorus1 100 GB runs).
 The quotas above admit the sql-csv corpus: 10,000,000,000 bytes of unpacked payload plus the
 archive framing the extractor also charges, 1000 wide members plus the nested leaves, depth 6,
 and a worker deadline long enough for a 1.6 GB chunked leaf on the target disk. jobd admission
