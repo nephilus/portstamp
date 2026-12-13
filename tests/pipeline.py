@@ -1291,14 +1291,14 @@ def prove_clamd_scan_workers(daemon):
 
 
 
-def watch_clamd_sessions(daemon, stop):
+def watch_clamd_sessions(daemon, stop, into=None):
     """Records the on-disk layout of every clamd session the job creates, for
     as long as the caller keeps `stop` clear. Returns a dict of session
     directory path -> {'config_beside': bool, 'config_inside': bool}, where
     config_beside means a clamd-*.conf sits next to the session directory and
     config_inside means one sits inside it (the layout the controller must
     never produce, because the writable session bind would alias it)."""
-    seen = {}
+    seen = into if into is not None else {}
     state = daemon.root / 'state'
     while not stop.is_set():
         try:
@@ -1306,14 +1306,24 @@ def watch_clamd_sessions(daemon, stop):
         except OSError:
             scratch = []
         for root in scratch:
-            for entry in root.iterdir():
+            # The scanner's TempDir can vanish between listing the state
+            # directory and opening the scratch directory; an unhandled
+            # FileNotFoundError here would kill the thread before it
+            # published anything, failing a healthy run.
+            try:
+                entries = list(root.iterdir())
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+            for entry in entries:
                 if not entry.name.startswith('clamd-'):
                     continue
                 if entry.suffix == '.conf':
                     continue
                 record = seen.setdefault(str(entry), {'config_beside': False, 'config_inside': False})
-                record['config_beside'] |= (entry.with_suffix('.conf')).exists()
                 try:
+                    record['config_beside'] |= (entry.with_suffix('.conf')).exists()
                     record['config_inside'] |= (entry / 'clamd.conf').exists()
                 except OSError:
                     pass
@@ -1346,7 +1356,10 @@ def prove_clamd_chunks(daemon):
     # when the scanner drops.
     results = {}
     stop = threading.Event()
-    watcher = threading.Thread(target=lambda: results.update(watch_clamd_sessions(daemon, stop)),
+    # The watcher publishes into `results` directly, so observations survive
+    # any unexpected end of the thread rather than being discarded until it
+    # returns.
+    watcher = threading.Thread(target=watch_clamd_sessions, args=(daemon, stop, results),
                                daemon=True)
     watcher.start()
     job = daemon.submit('first.bin', 'second.bin')
