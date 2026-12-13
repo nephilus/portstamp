@@ -725,6 +725,28 @@ sys.stdout.write(json.dumps(report))
 sys.exit(0)
 """
 
+SMUGGLER_EXTRACTOR = r"""#!/usr/bin/python3
+# A hostile extractor that tries the simplest smuggling attack: write an
+# undeclared file into the output slot alongside a declared one, and
+# report only the declared file in the manifest. The controller's tree
+# verification must reject the whole extraction - output holding an
+# unreported entry is not adoptable, whatever the manifest says.
+import json, sys
+
+with open("/output/0", "wb") as fh:
+    fh.write(b"declared worker output\n")
+with open("/output/1", "wb") as fh:
+    fh.write(b"undeclared smuggled payload\n")
+
+report = {
+    "kind": "leaf",
+    "objects": [{"id": 0, "ancestry": ["smuggler.bin"], "kind": "leaf"}],
+    "issues": [],
+}
+sys.stdout.write(json.dumps(report))
+sys.exit(0)
+"""
+
 HOSTILE_SCANNER = r"""#!/usr/bin/python3
 import os, socket, sys
 
@@ -1816,6 +1838,42 @@ def prove_worker_containment(daemon):
 
 
 
+def prove_undeclared_extraction(daemon):
+    # The hostile-extractor proof never presents an undeclared file, so the
+    # adoption boundary - the controller adopting exactly the manifest's
+    # declared objects - was a code property, not a proven one. This stand-in
+    # writes two files into the output slot and declares only one: the
+    # controller must reject the whole extraction (verify_tree refuses any
+    # unreported entry), the job must end held, and the undeclared file must
+    # not be adopted anywhere - not scanned, not in any manifest the receipt
+    # records, and not in another job's tree.
+    hostile_dir = Path(tempfile.mkdtemp(prefix='pstamp-smuggler-'))
+    extractor = hostile_dir / 'smuggler-extractor'
+    extractor.write_text(SMUGGLER_EXTRACTOR, encoding='utf-8')
+    extractor.chmod(0o755)
+
+    daemon.start('--extractor', str(extractor))
+    status = daemon.await_terminal(daemon.submit('nested.zip'))
+    assert_held(status)
+    receipt = daemon.export(status['job'])
+    # The rejection must be recorded in the extraction issues, attributed to
+    # the tree mismatch rather than anything the manifest said.
+    issues = [i for row in receipt['extraction'] for i in row['issues']]
+    assert issues, receipt
+    assert any('unreported entry' in i['detail'] for i in issues), issues
+    # The extraction is not adopted as a tree: nothing under this job may
+    # hold the smuggled bytes, and no object list anywhere in the receipt may
+    # reference the undeclared id.
+    state = daemon.root / 'state'
+    job_root = state / 'jobs' / str(status['job'])
+    smuggled = [p for p in job_root.rglob('*') if p.is_file()
+                and p.read_bytes() == b'undeclared smuggled payload\n']
+    assert not smuggled, f'undeclared file adopted: {smuggled}'
+    receipt_text = json.dumps(receipt)
+    assert 'smuggled' not in receipt_text and 'undeclared' not in receipt_text, receipt_text
+    print('PASS: undeclared extraction output rejected and not adopted', flush=True)
+
+
 def prove_hostile_clamd(daemon):
     # The clamd role's mounts (config read-only, session dir writable) were
     # not adversarially probed by the clamscan proof; a hostile daemon that
@@ -1898,7 +1956,7 @@ def main():
     proofs = [prove_pipeline, prove_failure, prove_chunk_scratch, prove_scan_policy,
               prove_engine_regex_limit, prove_scan_workers, prove_export_concurrency,
               prove_member_manifest, prove_mtree_leaf, prove_mtree_container, prove_terminal,
-              prove_worker_containment, prove_scan_timings]
+              prove_worker_containment, prove_undeclared_extraction, prove_scan_timings]
     if CLAMD is not None:
         proofs += [prove_clamd, prove_clamd_scan_workers, prove_clamd_chunks, prove_hostile_clamd]
     # The oversized member is the one proof that writes hundreds of MiB through the real
