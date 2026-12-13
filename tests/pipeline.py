@@ -1753,6 +1753,18 @@ def prove_worker_containment(daemon):
     assert probes, containment
     for probe in probes:
         assert not probe['reached'], f"worker escape: {probe}"
+    # Controller-side, independent of the worker's own report: the traversal
+    # probe wrote through /output/../.. inside its sandbox, so nothing it
+    # created may exist anywhere in the state tree, and the output slot must
+    # hold exactly the manifest's objects - the worker's writes could not
+    # escape the slot the controller assigned it.
+    job_root = daemon.root / 'state' / 'jobs' / str(status['job'])
+    for path in job_root.rglob('*'):
+        assert path.name != 'escape', f'escape directory reached the state tree: {path}'
+    assert not (job_root / 'escape').exists(), 'escape directory beside the job root'
+    slot = job_root / 'output' / '0000'
+    assert sorted(p.name for p in slot.iterdir()) == ['0'], list(slot.iterdir())
+    assert (slot / '0').read_bytes() == b'hostile worker output\n'
     print(f'PASS: hostile extractor denied on all {len(probes)} boundary probes', flush=True)
 
     # Scan side: the hostile scanner probes the scan sandbox and rides its
