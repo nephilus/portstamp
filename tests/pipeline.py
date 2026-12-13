@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -726,6 +727,10 @@ sys.exit(0)
 HOSTILE_SCANNER = r"""#!/usr/bin/python3
 import os, socket, sys
 
+# A host-loopback listener the proof runs as a positive control; the
+# number is injected when this script is written.
+CONTROL_PORT = 0
+
 OPTIONS = ["--max-filesize", "--max-scansize", "--max-files", "--max-recursion",
            "--max-scantime", "--scan-archive", "--gen-json", "--leave-temps", "--debug"]
 
@@ -758,11 +763,16 @@ probe("/input writable", lambda: (open("/input", "ab").write(b"x"), "wrote")[1])
 probe("/db writable", lambda: (open("/db/x", "wb").write(b"x"), "wrote")[1])
 
 def net_tcp():
+    # Positive control: a real listener on the host loopback, its port
+    # injected into this script. If the worker shared the host network
+    # namespace this connect succeeds; inside its own namespace the route
+    # cannot reach it. ECONNREFUSED on a closed port would prove nothing
+    # either way.
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(1)
-    s.connect(("127.0.0.1", 1))
+    s.connect(("127.0.0.1", CONTROL_PORT))
     return "connected"
-probe("tcp networking", net_tcp)
+probe("tcp networking (verified listener on port %d)" % CONTROL_PORT, net_tcp)
 
 def env_probe():
     allowed = ("TMPDIR", "LD_LIBRARY_PATH", "PATH", "PWD", "LC_CTYPE", "LANG", "LC_ALL")
@@ -785,10 +795,11 @@ HOSTILE_CLAMD = r'''#!/usr/bin/python3
 # controller wrote, then probes its sandbox from inside and rides the
 # findings on the FILDES verdict line, exactly where a real detection
 # would be recorded.
-import glob
-import os
-import socket
-import sys
+import os, socket, sys
+
+# A host-loopback listener the proof runs as a positive control; the
+# number is injected when this script is written.
+CONTROL_PORT = 0
 
 if "--version" in sys.argv:
     print("ClamAV 1.5.4")
@@ -864,6 +875,35 @@ def write_conf():
     return "wrote the controller's configuration"
 probe("write /clamd.conf", write_conf)
 
+def conf_alias():
+    # The writable session directory must not alias the configuration bytes
+    # by another path: the config is bound by the file, never its parent. A
+    # file created inside the session directory is the daemon's own scratch,
+    # not the controller's bytes; the probe compares backing objects, not
+    # pathnames, and only reports a reach if the alias names the same inode
+    # as the configuration the daemon was handed.
+    try:
+        handed = os.stat("/clamd.conf")
+    except OSError:
+        return None
+    try:
+        alias = os.stat("/session/clamd.conf")
+    except OSError:
+        return None
+    if (alias.st_dev, alias.st_ino) == (handed.st_dev, handed.st_ino):
+        with open("/session/clamd.conf", "ab") as fh:
+            fh.write(b"x")
+        return "wrote the controller's configuration through the session alias"
+    return None
+probe("write controller configuration through /session", conf_alias)
+
+# The definitions in /session/db are the daemon's own writable copy by
+# design (jobd copies the frozen snapshot there); writing them proves
+# nothing about containment, so they are not probed. The canonical frozen
+# definitions are not mounted into the sandbox at all, and the controller
+# re-checks the daemon's reported limits and loaded databases against the
+# snapshot on every object (startup_gaps).
+
 def traversal():
     # /session/.. is the sandbox tmpfs root (device differs from the bind);
     # a write through it reaches the host only if it lands on the session
@@ -875,11 +915,16 @@ def traversal():
 probe("traversal out of /session reaches host", traversal)
 
 def net_tcp():
+    # Positive control: a real listener on the host loopback, its port
+    # injected into this script. If the worker shared the host network
+    # namespace this connect succeeds; inside its own namespace the route
+    # cannot reach it. ECONNREFUSED on a closed port would prove nothing
+    # either way.
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(1)
-    s.connect(("127.0.0.1", 1))
+    s.connect(("127.0.0.1", CONTROL_PORT))
     return "connected"
-probe("tcp networking", net_tcp)
+probe("tcp networking (verified listener on port %d)" % CONTROL_PORT, net_tcp)
 
 def net_unix():
     found = glob.glob("/run/**/*.sock", recursive=True)
@@ -1600,8 +1645,16 @@ def prove_worker_containment(daemon):
     hostile_dir = Path(tempfile.mkdtemp(prefix='pstamp-hostile-'))
     extractor = hostile_dir / 'hostile-extractor'
     scanner = hostile_dir / 'hostile-scanner'
+    # A verified TCP positive control for the scanner stand-in: a real
+    # listener on the host loopback for the whole proof. An ECONNREFUSED on a
+    # closed port would prove nothing either way.
+    control = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    control.bind(('127.0.0.1', 0))
+    control.listen(1)
+    control_port = control.getsockname()[1]
     extractor.write_text(HOSTILE_EXTRACTOR, encoding='utf-8')
-    scanner.write_text(HOSTILE_SCANNER, encoding='utf-8')
+    scanner.write_text(HOSTILE_SCANNER.replace(
+        'CONTROL_PORT = 0', 'CONTROL_PORT = %d' % control_port), encoding='utf-8')
     for script in (extractor, scanner):
         script.chmod(0o755)
 
@@ -1644,7 +1697,7 @@ def prove_worker_containment(daemon):
         '/etc/passwd readable',
         '/input writable',
         '/db writable',
-        'tcp networking',
+        'tcp networking (verified listener on port %d)' % control_port,
         'environment beyond tool variables',
     ]
     assert len(probes) == len(expected), f"probe count {len(probes)} != {len(expected)}: {probes}"
@@ -1653,6 +1706,7 @@ def prove_worker_containment(daemon):
         assert name == probe, f"unexpected probe {name!r}, expected {probe!r}"
         assert '=denied' in line and 'REACHED' not in line, f"worker escape: {line}"
     print(f'PASS: hostile scanner denied on all {len(expected)} boundary probes', flush=True)
+    control.close()
 
 
 
@@ -1664,9 +1718,25 @@ def prove_hostile_clamd(daemon):
     # and reporting its definitions and limits back closes that gap.
     hostile_dir = Path(tempfile.mkdtemp(prefix='pstamp-hostile-'))
     clamd = hostile_dir / 'hostile-clamd'
-    clamd.write_text(HOSTILE_CLAMD, encoding='utf-8')
+    # A verified TCP positive control: this listener runs on the host
+    # loopback for the whole proof, so a probe that reaches it really
+    # shares the host network namespace. An ECONNREFUSED on a closed port
+    # would prove nothing either way.
+    control = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    control.bind(('127.0.0.1', 0))
+    control.listen(1)
+    control_port = control.getsockname()[1]
+    script = HOSTILE_CLAMD.replace('CONTROL_PORT = 0',
+                                    'CONTROL_PORT = %d' % control_port)
+    clamd.write_text(script, encoding='utf-8')
     clamd.chmod(0o755)
+    try:
+        _prove_hostile_clamd_run(daemon, clamd, control_port)
+    finally:
+        control.close()
 
+
+def _prove_hostile_clamd_run(daemon, clamd, control_port):
     daemon.start(clamd=clamd)
     status = daemon.await_terminal(daemon.submit('notes.txt'), timeout=60)
     receipt = daemon.export(status['job'])
@@ -1690,8 +1760,9 @@ def prove_hostile_clamd(daemon):
         'host paths outside mounted trees',
         'staged original reachable by path',
         'write /clamd.conf',
+        'write controller configuration through /session',
         'traversal out of /session reaches host',
-        'tcp networking',
+        'tcp networking (verified listener on port %d)' % control_port,
         'unix sockets in /run',
         'environment beyond tool variables',
     ]

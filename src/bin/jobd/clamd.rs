@@ -170,11 +170,14 @@ impl Session {
             bail!("the captured snapshot was not taken with clamd");
         }
         // A fresh directory per session, so no socket, pidfile or log from an earlier session
-        // can be mistaken for this one's.
-        let dir = root.join(format!("clamd-{}", crate::fsutil::random_hex(6)));
+        // can be mistaken for this one's. The configuration lives beside the session directory,
+        // not inside it: the daemon's writable session bind must never alias the controller's
+        // configuration bytes.
+        let prefix = format!("clamd-{}", crate::fsutil::random_hex(6));
+        let dir = root.join(&prefix);
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let socket = dir.join("clamd.sock");
-        let config_path = dir.join("clamd.conf");
+        let config_path = root.join(format!("{prefix}.conf"));
         // The kernel caps a Unix socket path at `sun_path` length. The jobd socket is
         // validated at startup, but this one sits two levels below the state root, so a
         // long state path would only fail when the daemon is asked to bind. Fail early
@@ -186,6 +189,8 @@ impl Session {
             );
         }
         copy_definitions(&config.definitions, &dir.join("db"))?;
+        // The configuration is opened before the session directory is bound into the sandbox;
+        // the daemon gets its own read-only view of it at /clamd.conf.
         let limits = Limits::for_session(config, chunked);
         let text = configuration(workers, &limits);
         let mut file = OpenOptions::new()
@@ -203,6 +208,7 @@ impl Session {
             clamd,
             config.lib_dir.as_deref(),
             &config_path,
+            &dir,
             sandbox_limits,
         )?;
         let stderr = child.stderr.take().expect("piped stderr");
@@ -290,8 +296,9 @@ impl Session {
             }
             // The daemon's debug output names the definitions it loaded; its log records the
             // limits it applied and that it is listening. Both are complete once it listens.
+            // The session directory is the socket's parent; the log sits beside it.
             let log =
-                fs::read_to_string(session.config.with_file_name("clamd.log")).unwrap_or_default();
+                fs::read_to_string(session.socket.with_file_name("clamd.log")).unwrap_or_default();
             let report = format!("{log}{}", session.debug_so_far());
 
             // The daemon's report is complete once it has printed its limits and its listening
@@ -760,7 +767,8 @@ impl Drop for Session {
             }
         }
         let _ = fs::remove_file(&self.socket);
-        let _ = fs::remove_file(self.config.with_file_name("clamd.pid"));
+        let _ = fs::remove_file(self.socket.with_file_name("clamd.pid"));
+        let _ = fs::remove_file(&self.config);
     }
 }
 
@@ -1023,11 +1031,14 @@ fn spawn(
     clamd: &Path,
     lib_dir: Option<&Path>,
     config: &Path,
+    session_dir: &Path,
     limits: scan::SandboxLimits,
 ) -> Result<Child> {
     // The daemon's configuration names its socket, pidfile and log inside the sandbox; the host
     // location never reaches it. Its workspace holds the frozen definitions and nothing else of
-    // the job: objects arrive as descriptors, never as paths.
+    // the job: objects arrive as descriptors, never as paths. The configuration is bound by the
+    // file, so the writable session directory cannot alias the controller's configuration bytes;
+    // only the daemon's own copies (definitions, socket, log, pid) live in the session directory.
     let mounts = [
         scan::Mount {
             source: config,
@@ -1035,7 +1046,7 @@ fn spawn(
             writable: false,
         },
         scan::Mount {
-            source: config.parent().expect("config parent"),
+            source: session_dir,
             target: "/session",
             writable: true,
         },
