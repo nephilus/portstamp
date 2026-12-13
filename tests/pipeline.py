@@ -1868,7 +1868,12 @@ def _prove_hostile_clamd_run(daemon, clamd, control_port):
     # Controller-side, independent of the daemon's own report: the /session
     # traversal probe wrote through /session/.. inside its sandbox, so
     # nothing it created may exist anywhere under the controller's state
-    # root - the same boundary the extractor proof checks from outside.
+    # root. One blind spot, by design of when this runs: the clamd session's
+    # parent is the scanner's TempDir, which is torn down before the job
+    # reaches its reported status, so a marker written there would be gone
+    # by the time this scans - for the session parent itself, the
+    # worker-reported device check is the evidence. This scan proves no
+    # marker survived anywhere else in the state tree.
     state = daemon.root / 'state'
     escapes = [p for p in state.rglob('escape')]
     assert not escapes, f'escape directory reached the state tree: {escapes}'
