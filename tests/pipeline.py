@@ -1755,13 +1755,13 @@ def prove_worker_containment(daemon):
         assert not probe['reached'], f"worker escape: {probe}"
     # Controller-side, independent of the worker's own report: the traversal
     # probe wrote through /output/../.. inside its sandbox, so nothing it
-    # created may exist anywhere in the state tree, and the output slot must
-    # hold exactly the manifest's objects - the worker's writes could not
-    # escape the slot the controller assigned it.
-    job_root = daemon.root / 'state' / 'jobs' / str(status['job'])
-    for path in job_root.rglob('*'):
-        assert path.name != 'escape', f'escape directory reached the state tree: {path}'
-    assert not (job_root / 'escape').exists(), 'escape directory beside the job root'
+    # created may exist anywhere under the controller's state root - not in
+    # this job's tree, not in another job's, not in scratch or session dirs -
+    # and the output slot must hold exactly the manifest's objects.
+    state = daemon.root / 'state'
+    escapes = [p for p in state.rglob('escape')]
+    assert not escapes, f'escape directory reached the state tree: {escapes}'
+    job_root = state / 'jobs' / str(status['job'])
     slot = job_root / 'output' / '0000'
     assert sorted(p.name for p in slot.iterdir()) == ['0'], list(slot.iterdir())
     assert (slot / '0').read_bytes() == b'hostile worker output\n'
