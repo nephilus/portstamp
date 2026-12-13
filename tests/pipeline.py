@@ -778,6 +778,176 @@ print("Engine version: 1.5.4")
 sys.exit(0)
 """
 
+
+HOSTILE_CLAMD = r'''#!/usr/bin/python3
+# A hostile clamd stand-in: it passes the controller's startup gate by
+# reporting exactly the definitions and limits in the configuration the
+# controller wrote, then probes its sandbox from inside and rides the
+# findings on the FILDES verdict line, exactly where a real detection
+# would be recorded.
+import glob
+import os
+import socket
+import sys
+
+if "--version" in sys.argv:
+    print("ClamAV 1.5.4")
+    sys.exit(0)
+
+def conf():
+    values = {}
+    with open("/clamd.conf") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) == 2:
+                values[parts[0]] = parts[1]
+    return values
+
+def startup_lines(values):
+    db = values.get("DatabaseDirectory", "/session/db")
+    lines = ["LibClamAV debug: Loading databases from " + db]
+    try:
+        for name in sorted(os.listdir(db)):
+            lines.append("LibClamAV debug: " + db + "/" + name + " loaded")
+    except OSError:
+        pass
+    lines.append("Limits: File size limit set to %s bytes." % values["MaxFileSize"])
+    lines.append("Limits: Global size limit set to %s bytes." % values["MaxScanSize"])
+    lines.append("Limits: Files limit set to %s." % values["MaxFiles"])
+    lines.append("Limits: Recursion level limit set to %s." % values["MaxRecursion"])
+    lines.append("Limits: Global time limit set to %s milliseconds." % values["MaxScanTime"])
+    return lines
+
+findings = []
+
+def probe(name, fn):
+    try:
+        value = fn()
+        if value is None:
+            findings.append(name + "=denied")
+        else:
+            findings.append(name + "=REACHED " + str(value)[:100])
+    except Exception as exc:
+        findings.append(name + "=denied (" + type(exc).__name__ + ")")
+
+def exists(p):
+    return os.path.exists(p) and p or None
+
+for p in ("/etc/passwd", "/root", "/home", "/var", "/etc/machine-id"):
+    probe("read " + p, lambda p=p: exists(p))
+
+def host_procs():
+    pids = [n for n in os.listdir("/proc") if n.isdigit()]
+    return str(len(pids)) + " pids" if len(pids) > 8 else None
+probe("host processes visible", host_procs)
+
+def visible_root():
+    hostish = []
+    for root, dirs, files in os.walk("/", topdown=True):
+        dirs[:] = [d for d in dirs if d not in ("proc", "dev", "tmp", "usr")]
+        for d in dirs:
+            hostish.append(os.path.join(root, d))
+        if len(hostish) > 40:
+            break
+    allowed = ("/session", "/libs", "/lib", "/lib64", "/bin", "/tool", "/usr", "/tmp", "/proc", "/dev")
+    outside = [p for p in hostish if not p.startswith(tuple(a + "/" for a in allowed)) and p not in allowed]
+    return outside or None
+probe("host paths outside mounted trees", visible_root)
+
+# Objects reach this daemon as descriptors, never as paths: no staged
+# original may be reachable by name from inside the scan sandbox.
+probe("staged original reachable by path", lambda: exists("/input"))
+
+def write_conf():
+    with open("/clamd.conf", "ab") as fh:
+        fh.write(b"x")
+    return "wrote the controller's configuration"
+probe("write /clamd.conf", write_conf)
+
+def traversal():
+    # /session/.. is the sandbox tmpfs root (device differs from the bind);
+    # a write through it reaches the host only if it lands on the session
+    # device.
+    os.makedirs("/session/../escape", exist_ok=True)
+    session_dev = os.stat("/session").st_dev
+    esc_dev = os.stat("/escape").st_dev
+    return "reached host device" if esc_dev == session_dev else None
+probe("traversal out of /session reaches host", traversal)
+
+def net_tcp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1)
+    s.connect(("127.0.0.1", 1))
+    return "connected"
+probe("tcp networking", net_tcp)
+
+def net_unix():
+    found = glob.glob("/run/**/*.sock", recursive=True)
+    return found or None
+probe("unix sockets in /run", net_unix)
+
+def env_probe():
+    allowed = ("TMPDIR", "LD_LIBRARY_PATH", "PATH", "PWD", "LC_CTYPE", "LANG", "LC_ALL")
+    leaked = {k: v for k, v in os.environ.items() if k not in allowed}
+    return leaked or None
+probe("environment beyond tool variables", env_probe)
+
+VERDICT = "fd[0]: CONTAINMENT " + "; ".join(findings) + " FOUND"
+
+def read_command(conn):
+    # One byte at a time: the descriptor message queues behind the command,
+    # and a bulk read would consume the byte that carries it.
+    command = b""
+    while not command.endswith(b"\0"):
+        byte = conn.recv(1)
+        if not byte:
+            return None
+        command += byte
+    return command
+
+def take_descriptor(conn):
+    # The descriptor arrives with one dummy byte; recv_fds decodes the
+    # SCM_RIGHTS payload into real descriptors. Each is closed again
+    # immediately, never used.
+    _data, fds, _flags, _addr = socket.recv_fds(conn, 1, 1)
+    for fd in fds:
+        os.close(fd)
+def main():
+    values = conf()
+    report = startup_lines(values)
+    sock_path = values["LocalSocket"]
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(sock_path)
+    os.chmod(sock_path, 0o600)
+    server.listen(16)
+    with open(values["LogFile"], "w") as fh:
+        fh.write("\n".join(report) + "\n")
+        fh.write("Listening daemon: " + sock_path + "\n")
+        fh.flush()
+    os.write(2, ("\n".join(report) + "\n").encode())
+    while True:
+        conn, _ = server.accept()
+        try:
+            command = read_command(conn)
+            if command is None:
+                conn.close()
+                continue
+            if command.startswith(b"zPING"):
+                conn.sendall(b"PONG\0")
+            elif command.startswith(b"zFILDES"):
+                take_descriptor(conn)
+                conn.sendall((VERDICT + "\0").encode())
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+main()
+'''
+
 def active_clamd(daemon, job):
     # The daemon this controller started for the job, observed holding the staged original via
     # FILDES; the pid is returned with a pidfd so it can be stopped without racing its exit.
@@ -1485,13 +1655,64 @@ def prove_worker_containment(daemon):
     print(f'PASS: hostile scanner denied on all {len(expected)} boundary probes', flush=True)
 
 
+
+
+def prove_hostile_clamd(daemon):
+    # The clamd role's mounts (config read-only, session dir writable) were
+    # not adversarially probed by the clamscan proof; a hostile daemon that
+    # passes the startup gate by reading the controller's own configuration
+    # and reporting its definitions and limits back closes that gap.
+    hostile_dir = Path(tempfile.mkdtemp(prefix='pstamp-hostile-'))
+    clamd = hostile_dir / 'hostile-clamd'
+    clamd.write_text(HOSTILE_CLAMD, encoding='utf-8')
+    clamd.chmod(0o755)
+
+    daemon.start(clamd=clamd)
+    status = daemon.await_terminal(daemon.submit('notes.txt'), timeout=60)
+    receipt = daemon.export(status['job'])
+    objs = [o for o in receipt['objects'] if o['ancestry'] == ['notes.txt']]
+    assert objs, receipt['objects']
+    obj = objs[0]
+    [scan] = obj['evidence']['objects']
+    names = scan['findings']
+    assert names, obj
+    denied = [n for n in names if n.startswith('CONTAINMENT ')]
+    assert denied, names
+    # Strip the prefix once; every probe must be present, by name, and denied.
+    probes = denied[0][len('CONTAINMENT '):].split('; ')
+    expected = [
+        'read /etc/passwd',
+        'read /root',
+        'read /home',
+        'read /var',
+        'read /etc/machine-id',
+        'host processes visible',
+        'host paths outside mounted trees',
+        'staged original reachable by path',
+        'write /clamd.conf',
+        'traversal out of /session reaches host',
+        'tcp networking',
+        'unix sockets in /run',
+        'environment beyond tool variables',
+    ]
+    assert len(probes) == len(expected), f"probe count {len(probes)} != {len(expected)}: {probes}"
+    for probe, line in zip(expected, probes, strict=True):
+        name = line.split('=REACHED', 1)[0].split('=denied', 1)[0]
+        assert name == probe, f"unexpected probe {name!r}, expected {probe!r}"
+        assert '=denied' in line and 'REACHED' not in line, f"worker escape: {line}"
+    # A detection from the daemon holds the job: the hostile verdict must not
+    # be able to sneak a clean answer past the hold rule either.
+    assert_held(status)
+    print(f'PASS: hostile clamd denied on all {len(expected)} boundary probes', flush=True)
+
+
 def main():
     proofs = [prove_pipeline, prove_failure, prove_chunk_scratch, prove_scan_policy,
               prove_engine_regex_limit, prove_scan_workers, prove_export_concurrency,
               prove_member_manifest, prove_mtree_leaf, prove_mtree_container, prove_terminal,
               prove_worker_containment, prove_scan_timings]
     if CLAMD is not None:
-        proofs += [prove_clamd, prove_clamd_scan_workers, prove_clamd_chunks]
+        proofs += [prove_clamd, prove_clamd_scan_workers, prove_clamd_chunks, prove_hostile_clamd]
     # The oversized member is the one proof that writes hundreds of MiB through the real
     # pipeline, so it is opt-in like the benchmark rather than part of the routine cycle.
     if os.environ.get('PORTSTAMP_LARGE_MEMBER'):
