@@ -1865,6 +1865,13 @@ def _prove_hostile_clamd_run(daemon, clamd, control_port):
     # A detection from the daemon holds the job: the hostile verdict must not
     # be able to sneak a clean answer past the hold rule either.
     assert_held(status)
+    # Controller-side, independent of the daemon's own report: the /session
+    # traversal probe wrote through /session/.. inside its sandbox, so
+    # nothing it created may exist anywhere under the controller's state
+    # root - the same boundary the extractor proof checks from outside.
+    state = daemon.root / 'state'
+    escapes = [p for p in state.rglob('escape')]
+    assert not escapes, f'escape directory reached the state tree: {escapes}'
     print(f'PASS: hostile clamd denied on all {len(expected)} boundary probes', flush=True)
 
 
