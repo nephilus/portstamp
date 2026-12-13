@@ -1861,16 +1861,24 @@ def prove_undeclared_extraction(daemon):
     issues = [i for row in receipt['extraction'] for i in row['issues']]
     assert issues, receipt
     assert any('unreported entry' in i['detail'] for i in issues), issues
-    # The extraction is not adopted as a tree: nothing under this job may
-    # hold the smuggled bytes, and no object list anywhere in the receipt may
-    # reference the undeclared id.
+    # The rejection must be whole-extraction, not just the undeclared file:
+    # structurally, the rejected extraction reports zero objects, the
+    # receipt holds no derived members (every object is the staged original
+    # with single-element ancestry), and the output slot is empty - so
+    # neither the declared nor the undeclared file was adopted anywhere.
+    source = receipt['extraction'][0]
+    assert source['kind'] == 'container' and source['objects'] == 0, source
+    derived = [row for row in receipt['objects'] if len(row['ancestry']) != 1]
+    assert not derived, f'derived members in a rejected extraction: {derived}'
     state = daemon.root / 'state'
     job_root = state / 'jobs' / str(status['job'])
-    smuggled = [p for p in job_root.rglob('*') if p.is_file()
-                and p.read_bytes() == b'undeclared smuggled payload\n']
-    assert not smuggled, f'undeclared file adopted: {smuggled}'
-    receipt_text = json.dumps(receipt)
-    assert 'smuggled' not in receipt_text and 'undeclared' not in receipt_text, receipt_text
+    slot = job_root / 'output' / '0000'
+    assert not slot.exists() or not any(slot.iterdir()), list(slot.iterdir())
+    # Corroborate the structural checks on disk: neither the smuggled nor
+    # the declared bytes may remain anywhere under the state root.
+    payloads = (b'undeclared smuggled payload\n', b'declared worker output\n')
+    adopted = [p for p in state.rglob('*') if p.is_file() and p.read_bytes() in payloads]
+    assert not adopted, f'extraction output adopted: {adopted}'
     print('PASS: undeclared extraction output rejected and not adopted', flush=True)
 
 
