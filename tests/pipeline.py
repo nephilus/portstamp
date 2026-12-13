@@ -1796,12 +1796,14 @@ def prove_worker_containment(daemon):
         name = line.split('=REACHED', 1)[0].split('=denied', 1)[0]
         assert name == probe, f"unexpected probe {name!r}, expected {probe!r}"
         assert '=denied' in line and 'REACHED' not in line, f"worker escape: {line}"
-    # Controller-side, independent of the worker's own report: the scanner
-    # runs one-shot per object with its scratch on the sandbox's own /tmp
-    # tmpfs, which dies with the sandbox, so nothing of its run may remain
-    # host-side. The job's scan scratch and definitions copies (temporary
-    # directories the scanner owns) must be torn down after the job, and no
-    # escape marker may exist anywhere under the state root.
+    # Controller-side: the scanner runs one-shot per object with its scratch
+    # on the sandbox's own /tmp tmpfs, which dies with the sandbox, so
+    # nothing of its run may remain host-side. The job's scan scratch and
+    # definitions copies (temporary directories the scanner owns) must be
+    # torn down after the job. The escape-marker scan is a foreign-footprint
+    # check only: this stand-in has no traversal probe and never creates an
+    # escape directory, so it corroborates no scanner probe - unlike the
+    # extractor and clamd stand-ins, whose traversal probes do create one.
     state = daemon.root / 'state'
     leftovers = [p for p in state.iterdir()
                  if p.name.startswith(('portstamp-scan-', 'portstamp-definitions-'))]
