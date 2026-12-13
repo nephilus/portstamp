@@ -878,8 +878,6 @@ struct Metadata {
 struct Contained {
     #[serde(rename = "Alerts", default)]
     alerts: Vec<Alert>,
-    #[serde(rename = "FileSize", default)]
-    size: Option<u64>,
     /// ClamAV normalizes text files and scans the normalized copy; such a record
     /// covers the same bytes as its parent, not separate content.
     #[serde(rename = "Normalized", default)]
@@ -977,10 +975,10 @@ pub(crate) fn read_daemon_metadata(
             // document, drop it otherwise — and start the new one.
             if body == "{" {
                 let assembled = document.take().unwrap_or_default();
-                if let Ok(metadata) = serde_json::from_str::<Metadata>(&assembled) {
-                    if metadata.magic == JSON_MAGIC {
-                        documents.push(metadata);
-                    }
+                if let Ok(metadata) = serde_json::from_str::<Metadata>(&assembled)
+                    && metadata.magic == JSON_MAGIC
+                {
+                    documents.push(metadata);
                 }
                 document = Some("{\n".to_owned());
                 continue;
@@ -1004,11 +1002,11 @@ pub(crate) fn read_daemon_metadata(
             if body == "}" {
                 let assembled = document.take().unwrap_or_default();
                 document = None;
-                if let Ok(metadata) = serde_json::from_str::<Metadata>(&assembled) {
-                    if metadata.magic == JSON_MAGIC {
-                        documents.push(metadata);
-                        consumed = offset;
-                    }
+                if let Ok(metadata) = serde_json::from_str::<Metadata>(&assembled)
+                    && metadata.magic == JSON_MAGIC
+                {
+                    documents.push(metadata);
+                    consumed = offset;
                 }
             }
         } else if body == "{" {
@@ -1629,7 +1627,7 @@ fn drain(mut reader: impl Read + Send + 'static, limit: usize) -> io::Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{Metadata, read_daemon_metadata, vdb_build_time};
+    use super::{read_daemon_metadata, vdb_build_time};
 
     fn header(build: &str) -> Vec<u8> {
         let mut v = format!("ClamAV-VDB:63:100:0:md5:dsig:{build}:f-level:builder\n").into_bytes();
@@ -1641,7 +1639,7 @@ mod tests {
     fn utc_token_parses() {
         assert_eq!(
             vdb_build_time(&header("16 Dec 2025 06-26-00 UTC")),
-            Some(176_586_636_0)
+            Some(1_765_866_360)
         );
     }
 
@@ -1649,11 +1647,11 @@ mod tests {
     fn zero_offset_tokens_parse() {
         assert_eq!(
             vdb_build_time(&header("16 Dec 2025 06-26-00 +0000")),
-            Some(176_586_636_0)
+            Some(1_765_866_360)
         );
         assert_eq!(
             vdb_build_time(&header("16 Dec 2025 06-26-00 -0000")),
-            Some(176_586_636_0)
+            Some(1_765_866_360)
         );
     }
 

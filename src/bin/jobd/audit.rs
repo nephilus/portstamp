@@ -6,7 +6,7 @@
 //! `clear` requires a pinned ST signature bound to the open hold and to a fresh audit record
 //! reported by the live probe.
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use portstamp::audit::{
-    valid_boot_id, AuditState, AuditStatus, Health, ImportedAuditClearance, HEALTH_MAX_AGE_SECS,
-    HEALTH_MAX_BYTES, MAX_CLEARANCE_BYTES,
+    AuditState, AuditStatus, HEALTH_MAX_AGE_SECS, HEALTH_MAX_BYTES, Health, ImportedAuditClearance,
+    MAX_CLEARANCE_BYTES, valid_boot_id,
 };
 use sha2::{Digest, Sha256};
 

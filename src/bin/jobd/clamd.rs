@@ -708,21 +708,19 @@ fn verdict(
     }
     if verdict == "OK"
         && let Some(object) = object
+        && object.sha256.as_deref() == Some(run.object.sha256.as_str())
+        && object.parse_errors.is_empty()
+        && object.contained == 0
+        && object.alerts.is_empty()
     {
-        if object.sha256.as_deref() == Some(run.object.sha256.as_str())
-            && object.parse_errors.is_empty()
-            && object.contained == 0
-            && object.alerts.is_empty()
-        {
-            // The daemon's own document proves it hashed these bytes and found nothing
-            // inside it did not enumerate: the same proof clamscan's metadata gives.
-            run.object.file_type = object.file_type;
-            run.detail = "daemon metadata proved the inspected bytes and the engine's own account of what was inside".to_string();
-            if kind == ObjectKind::Container {
-                run.detail = "container bytes inspected without archive processing; members are enumerated by the extraction worker".to_string();
-            }
-            return run;
+        // The daemon's own document proves it hashed these bytes and found nothing
+        // inside it did not enumerate: the same proof clamscan's metadata gives.
+        run.object.file_type = object.file_type;
+        run.detail = "daemon metadata proved the inspected bytes and the engine's own account of what was inside".to_string();
+        if kind == ObjectKind::Container {
+            run.detail = "container bytes inspected without archive processing; members are enumerated by the extraction worker".to_string();
         }
+        return run;
     }
     let gap = if verdict == "OK" {
         OK_DETAIL_GAP.to_owned()
