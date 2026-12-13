@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import warnings
 import zipfile
@@ -1289,6 +1290,37 @@ def prove_clamd_scan_workers(daemon):
           flush=True)
 
 
+
+def watch_clamd_sessions(daemon, stop):
+    """Records the on-disk layout of every clamd session the job creates, for
+    as long as the caller keeps `stop` clear. Returns a dict of session
+    directory path -> {'config_beside': bool, 'config_inside': bool}, where
+    config_beside means a clamd-*.conf sits next to the session directory and
+    config_inside means one sits inside it (the layout the controller must
+    never produce, because the writable session bind would alias it)."""
+    seen = {}
+    state = daemon.root / 'state'
+    while not stop.is_set():
+        try:
+            scratch = [p for p in state.iterdir() if p.name.startswith('portstamp-scan-')]
+        except OSError:
+            scratch = []
+        for root in scratch:
+            for entry in root.iterdir():
+                if not entry.name.startswith('clamd-'):
+                    continue
+                if entry.suffix == '.conf':
+                    continue
+                record = seen.setdefault(str(entry), {'config_beside': False, 'config_inside': False})
+                record['config_beside'] |= (entry.with_suffix('.conf')).exists()
+                try:
+                    record['config_inside'] |= (entry / 'clamd.conf').exists()
+                except OSError:
+                    pass
+        time.sleep(0.02)
+    return seen
+
+
 def prove_clamd_chunks(daemon):
     # Two oversized benign leaves, each cut into several ranges, on the opt-in clamd backend.
     # The whole-file cutoff is reduced so the leaves exceed it without a large fixture, and the
@@ -1309,12 +1341,30 @@ def prove_clamd_chunks(daemon):
     daemon.start('--chunk-size', str(chunk_size), '--scan-workers', '2', '--benchmark-timings', clamd=CLAMD,
                  scan_limit=cutoff, expanded_limit=262144, timeout=20)
 
+    # Watch the scan scratch while the job runs: the session layout is only
+    # observable while the daemons are alive, because the scratch is deleted
+    # when the scanner drops.
+    results = {}
+    stop = threading.Event()
+    watcher = threading.Thread(target=lambda: results.update(watch_clamd_sessions(daemon, stop)),
+                               daemon=True)
+    watcher.start()
     job = daemon.submit('first.bin', 'second.bin')
 
     status = daemon.await_terminal(job, timeout=120)
+    stop.set()
+    watcher.join(timeout=5)
     assert status['processing'] == 'reported', status
     assert_held(status)
     assert status['coverage'] == 'partial', status
+
+    # The configuration must live beside the session directory, never inside
+    # it: the daemon's writable /session bind would alias the controller's
+    # configuration bytes if the config sat in the session directory.
+    assert results, 'no clamd session was observed while the job ran'
+    for session, layout in results.items():
+        assert layout['config_beside'], f'no config beside session {session}: {layout}'
+        assert not layout['config_inside'], f'config aliased inside session {session}: {layout}'
 
     phases = [
         json.loads(line.removeprefix('portstamp-benchmark '))['phase']
