@@ -1138,7 +1138,23 @@ def prove_clamd(daemon):
     # object's and nothing unenumerated may remain inside, so a clean answer is complete
     # configured inspection, the same evidence clamscan's metadata gives.
     benign = (daemon.intake / 'notes.txt').read_bytes()
+    # Watch the whole-file daemon's session layout while the job runs: the
+    # configuration must live beside the session directory, never inside it
+    # (the writable /session bind would alias the controller's configuration
+    # bytes otherwise). The scratch is deleted when the scanner drops, so the
+    # layout is only observable during the scan phase.
+    results = {}
+    stop = threading.Event()
+    watcher = threading.Thread(target=watch_clamd_sessions, args=(daemon, stop, results),
+                               daemon=True)
+    watcher.start()
     status = daemon.await_terminal(daemon.submit('notes.txt'), timeout=60)
+    stop.set()
+    watcher.join(timeout=5)
+    assert results, 'no clamd session was observed while the job ran'
+    for session, layout in results.items():
+        assert layout['config_beside'], f'no config beside session {session}: {layout}'
+        assert not layout['config_inside'], f'config aliased inside session {session}: {layout}'
     assert status['coverage'] == 'complete_configured_inspection', status
     assert status['disposition'] == 'awaiting_authorization', status
     receipt = daemon.export(status['job'])
