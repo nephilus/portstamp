@@ -42,8 +42,16 @@ authorization and re-entering the credential. Already stored blobs are reused by
 registry has discarded an upload session, only that unfinished blob starts again.
 
 The manifest still allows at most 4096 originals. Chunking bounds request size; it does not
-raise the registry's maximum blob size. Registry limits and 4–40 TB delivery times need
-qualification on the pilot target.
+raise the registry's maximum blob size.
+
+**Bulk OCI delivery is unqualified.** The resumable upload sessions prove bounded HTTP
+requests, not that the pilot registry or its proxies accept a 300 GB blob. Bulk delivery
+(4–40 TB batches, single originals of hundreds of GB) is NFS-first; OCI to the production
+Nexus is a candidate transport for smaller artifacts. Promoting OCI for bulk requires a
+representative end-to-end upload to the pilot target at real size, an interrupted upload
+resumed from the checkpoint, and a consumer readback verifying the stored digest — each
+recorded before any bulk release uses it.
+
 `oci://` destinations require TLS; `oci+http://` is accepted only for a loopback test registry.
 
 A local mock registry exercise lives in `tests/oci.py`; the real-Nexus proof is gated behind
