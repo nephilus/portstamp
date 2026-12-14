@@ -1,27 +1,57 @@
 #!/usr/bin/env python3
 """One proof of the S3 multipart transport against a real S3-compatible endpoint.
 
-Runs the real portstamp-uploader against a local SeaweedFS S3 gateway
-(tunneled to 127.0.0.1:19000), with the same MockJobd capability verifier the
-routine proofs use, then verifies:
+Runs the real portstamp-uploader against a local S3-compatible gateway
+(SeaweedFS is a known-good choice), with the same MockJobd capability verifier
+the routine proofs use, then verifies:
   - every original arrived as ONE GET-able object at its final content-addressed key,
   - the manifest object exists, was written last, and names exactly those keys,
   - the object bytes match the whole-file SHA-256s the handoff bound,
   - no part objects are individually GET-able,
   - the terminal evidence equals the manifest's sha256.
+
+The endpoint, bucket and credentials are NOT built in: set PORTSTAMP_S3_REAL_CONFIG
+(default ~/.config/portstamp/s3-real.json, mode 0600) to
+{"endpoint": "http://host:port", "bucket": "name", "access_key": "...", "secret_key": "..."}.
+Create the identity on the gateway before running (weed shell: s3.configure -user ...),
+never commit the file, and revoke the identity after the run.
 """
-import hashlib, json, os, socket, sys, tempfile, threading, time, urllib.request, base64, hmac, datetime
+import base64, datetime, hashlib, hmac, json, os, socket, sys, tempfile, threading, time
+import urllib.parse, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from s3 import MockJobd, Uploader, handoff, sha256, CHUNK_BYTES, PREFIX, JOB, REGION
-REAL_TOKEN = 'portstamptest:portstamp-test-secret'
 
-ENDPOINT = 'http://127.0.0.1:19000'
-BUCKET = 'portstamp-bulk-test'
+# The endpoint, bucket and credentials come from a 0600 JSON config file and never from
+# source, a command line or a log: PORTSTAMP_S3_REAL_CONFIG (default
+# ~/.config/portstamp/s3-real.json) holds {"endpoint": ..., "bucket": ..., "access_key": ...,
+# "secret_key": ...}. The operator creates the identity and the file; this proof refuses to
+# run without it rather than falling back to any built-in credential.
+CONFIG_PATH = Path(os.environ.get(
+    'PORTSTAMP_S3_REAL_CONFIG',
+    Path.home() / '.config/portstamp/s3-real.json'))
+
+def load_config():
+    if not CONFIG_PATH.exists():
+        raise SystemExit(f'no real-endpoint config at {CONFIG_PATH}; '
+                         'create it per the module docstring (mode 0600)')
+    mode = CONFIG_PATH.stat().st_mode & 0o777
+    if mode != 0o600:
+        raise SystemExit(f'{CONFIG_PATH} must be mode 0600 (found {oct(mode)})')
+    config = json.loads(CONFIG_PATH.read_text())
+    for field in ('endpoint', 'bucket', 'access_key', 'secret_key'):
+        if not config.get(field):
+            raise SystemExit(f'{CONFIG_PATH} is missing {field}')
+    return config
+
+CONFIG = load_config()
+ENDPOINT = CONFIG['endpoint']
+BUCKET = CONFIG['bucket']
 DESTINATION = f's3://{BUCKET}/{PREFIX}'
-HOST = '127.0.0.1:19000'
-AK, SK = 'portstamptest', 'portstamp-test-secret'
+HOST = urllib.parse.urlparse(ENDPOINT).netloc
+AK, SK = CONFIG['access_key'], CONFIG['secret_key']
+REAL_TOKEN = f'{AK}:{SK}'
 
 
 class RealS3:
