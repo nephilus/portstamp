@@ -342,15 +342,18 @@ def prove_limited_evidence(daemon):
                  definitions_age=DEFINITIONS_MAX_AGE, clamd=pipeline.CLAMD, timeout=20)
     code, record, error = request(daemon, job)
     assert code == 0, error
+    # The pinned clamd proves every chunk through its own metadata document, so the only
+    # residual hold is the intentional chunking itself; limited_engine_evidence appears only
+    # when a range answered OK without that proof.
     assert record['request']['originals'][0]['hold_reasons'] == [
-        'intentional_chunking', 'limited_engine_evidence'], record
+        'intentional_chunking'], record
     body = decision_body(record)
     code, imported, error = import_decision(daemon, daemon.root, body, keys.sign(body))
     assert code == 0, error
     assert imported['decision']['decision']['outcome'] == 'approved', imported
     held_partial(daemon, job)
-    print('PASS: limited daemon evidence is refused by a strict policy and accepted by one that '
-          'allows it, still held and partial', flush=True)
+    print('PASS: daemon chunk evidence is refused by a strict policy and accepted by one that '
+          'allows it; proven ranges hold for chunking alone, still held and partial', flush=True)
 
 
 def main():

@@ -309,18 +309,27 @@ fn eligible_ranges(
     allow_limited: bool,
 ) -> bool {
     let evidence = &object.evidence;
-    let limited = match evidence.backend.as_deref() {
-        Some(scan::BACKEND_CLAMSCAN_CHUNKED) => false,
-        Some(crate::clamd::BACKEND_CHUNKED) if allow_limited => true,
+    let expected = match evidence.backend.as_deref() {
+        Some(scan::BACKEND_CLAMSCAN_CHUNKED) => &[HoldReason::IntentionalChunking][..],
+        Some(crate::clamd::BACKEND_CHUNKED) if allow_limited => {
+            // A range proven by the daemon's own metadata document is complete evidence;
+            // only a range that carries the OK_DETAIL_GAP gap is limited. `hold_reasons`
+            // already made that distinction, so the expected reasons depend on whether
+            // any range still carries the gap, not on the backend alone.
+            if evidence
+                .gaps
+                .iter()
+                .any(|gap| gap.contains(crate::clamd::OK_DETAIL_GAP))
+            {
+                &[
+                    HoldReason::IntentionalChunking,
+                    HoldReason::LimitedEngineEvidence,
+                ][..]
+            } else {
+                &[HoldReason::IntentionalChunking][..]
+            }
+        }
         _ => return false,
-    };
-    let reasons = if limited {
-        &[
-            HoldReason::IntentionalChunking,
-            HoldReason::LimitedEngineEvidence,
-        ][..]
-    } else {
-        &[HoldReason::IntentionalChunking][..]
     };
     let Some(width) = record.effective.chunk_bytes else {
         return false;
@@ -333,7 +342,7 @@ fn eligible_ranges(
     if !caveats.iter().map(String::as_str).eq(scan::CHUNK_CAVEATS) {
         return false;
     }
-    if hold_reasons != reasons
+    if hold_reasons != expected
         || object.coverage != Coverage::Partial
         || !evidence.objects.is_empty()
         || evidence.backend != record.effective.chunk_backend
@@ -352,10 +361,14 @@ fn eligible_ranges(
         {
             return false;
         }
-        if limited {
-            let Some((gap, rest)) = gaps.split_first() else {
-                return false;
-            };
+        // A range the daemon's own metadata document proved contributes no gap; a range
+        // that answered OK without per-object detail contributes exactly one gap carrying
+        // OK_DETAIL_GAP. Both orders are accepted; any other gap is a policy-ineligible
+        // residual and refuses the request.
+        while let Some((gap, rest)) = gaps.split_first() {
+            if !gap.starts_with(&format!("chunk {offset}+{length}: ")) {
+                break;
+            }
             if *gap != format!("chunk {offset}+{length}: {}", crate::clamd::OK_DETAIL_GAP) {
                 return false;
             }
