@@ -369,13 +369,13 @@ fn eligible_ranges(
         // job is foreign evidence — and only under the clamd backend with the policy's
         // opt-in. The gap for an unproven range may sit at any later position, so the
         // scan skips over proven ranges' absence of gaps instead of demanding order.
-        if let Some((gap, _)) = gaps.split_first() {
-            if *gap == format!("chunk {offset}+{length}: {}", crate::clamd::OK_DETAIL_GAP) {
-                if !limited_backend {
-                    return false;
-                }
-                gaps = &gaps[1..];
+        if let Some((gap, _)) = gaps.split_first()
+            && *gap == format!("chunk {offset}+{length}: {}", crate::clamd::OK_DETAIL_GAP)
+        {
+            if !limited_backend {
+                return false;
             }
+            gaps = &gaps[1..];
         }
         if offset + length == object.bytes {
             return index + 1 == evidence.chunks.len() && gaps.is_empty();

@@ -4,12 +4,16 @@ use clap::Parser;
 mod checkpoint;
 #[path = "uploader/deliver.rs"]
 mod deliver;
+#[path = "uploader/destination.rs"]
+mod destination;
 #[path = "uploader/jobd_client.rs"]
 mod jobd_client;
 #[path = "uploader/options.rs"]
 mod options;
 #[path = "uploader/registry.rs"]
 mod registry;
+#[path = "uploader/s3.rs"]
+mod s3;
 #[path = "uploader/server.rs"]
 mod server;
 

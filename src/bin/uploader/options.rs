@@ -10,7 +10,7 @@ pub const MAX_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
 #[command(
     name = "portstamp-uploader",
     version,
-    about = "Portstamp release uploader: OCI push evidence for an authorized capability"
+    about = "Portstamp release uploader: destination push evidence for an authorized capability"
 )]
 pub struct Options {
     /// The uploader's restricted socket. jobd hands one delivery here.
@@ -41,6 +41,14 @@ pub struct Options {
     /// other origin is refused before credentials are sent.
     #[arg(long = "token-issuer", value_name = "ORIGIN")]
     pub token_issuers: Vec<String>,
+    /// The S3 endpoint for `s3://bucket/prefix` destinations. A bare https origin, or http only
+    /// for a loopback test endpoint. The destination itself carries no host: the approved
+    /// endpoint and region are uploader configuration.
+    #[arg(long, value_name = "URL")]
+    pub s3_endpoint: Option<String>,
+    /// The S3 region used in every SigV4 credential scope.
+    #[arg(long, value_name = "REGION", default_value = "us-east-1")]
+    pub s3_region: String,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +60,8 @@ pub struct Config {
     pub state_dir: PathBuf,
     pub chunk_bytes: u64,
     pub token_issuers: Vec<String>,
+    pub s3_endpoint: Option<String>,
+    pub s3_region: String,
 }
 
 impl Options {
@@ -83,6 +93,15 @@ impl Options {
             token_issuers
                 .push(crate::registry::issuer_origin(issuer).context("invalid --token-issuer")?);
         }
+        let s3_endpoint = match self.s3_endpoint {
+            Some(value) => Some(
+                crate::s3::endpoint_origin(&value)
+                    .context("invalid --s3-endpoint")?
+                    .0,
+            ),
+            None => None,
+        };
+        crate::s3::validate_region(&self.s3_region).context("invalid --s3-region")?;
         // SAFETY: geteuid has no preconditions and cannot fail.
         let jobd_uid = self.jobd_uid.unwrap_or_else(|| unsafe { libc::geteuid() });
         Ok(Config {
@@ -93,6 +112,8 @@ impl Options {
             state_dir,
             chunk_bytes: self.chunk_bytes,
             token_issuers,
+            s3_endpoint,
+            s3_region: self.s3_region,
         })
     }
 }

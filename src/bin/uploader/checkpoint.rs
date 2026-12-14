@@ -7,11 +7,12 @@
 //! written with a 0600 temporary file, fsynced, renamed over the target and followed by a
 //! directory fsync.
 //!
-//! The checkpoint holds the registry's upload-session location and confirmed/submitted offsets,
-//! plus the exact bounded OCI manifest bytes and digest it was about to commit. It never holds
-//! the registry credential, the capability bearer, payload bytes or a receipt. An upload-session
-//! location is itself sensitive, which is why the state directory lives on the encrypted volume
-//! and is readable only by this account.
+//! The checkpoint holds one transport's resumable progress: an OCI upload-session location and
+//! its confirmed/submitted offsets, or an S3 part intent and the part numbers already verified.
+//! It also holds the exact bounded manifest bytes and digest it was about to commit. It never
+//! holds the destination credential, the capability bearer, payload bytes or a receipt. A
+//! resumable location is itself sensitive, which is why the state directory lives on the
+//! encrypted volume and is readable only by this account.
 
 use anyhow::{Context, Result, ensure};
 use portstamp::release::is_lower_hex;
@@ -27,19 +28,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::registry::Destination;
+use crate::destination::destination_base;
 
 const MAX_LOCATION_BYTES: usize = 8 * 1024;
 /// JSON escaping can double a location's length, so the file bound leaves room for the other
 /// fields while still capping what a corrupted checkpoint can make this process allocate.
 const MAX_PROGRESS_BYTES: usize = MAX_LOCATION_BYTES * 2 + 256;
 const MAX_META_BYTES: usize = 256;
-/// Match the registry client's accepted manifest size: the pinned bytes are the exact object it
-/// would have committed, never a receipt or payload blob.
-const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+/// The pinned bytes are the exact commit object a transport would write, never a receipt or
+/// payload blob. The OCI registry client keeps its own smaller manifest limit; an S3 commit
+/// document names every transport part and can legitimately be larger than an OCI manifest.
+const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const MANIFEST_DIGEST_BYTES: usize = 7 + 64;
 const MAX_MANIFEST_INTENT_BYTES: usize = MANIFEST_DIGEST_BYTES + 1 + MAX_MANIFEST_BYTES;
 const MAX_DIGEST_BYTES: usize = 71;
+/// An S3 part-intent record is small: one destination prefix, the transport part size and the
+/// ascending numbers already verified. Even the maximum part count stays far below this.
+const MAX_S3_PROGRESS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_S3_DONE: usize = 65_536;
 /// A capability cannot authorize a request after it expires, so its checkpoint is dead once the
 /// expiry plus this grace period has passed. The grace covers a lost confirmation and a retry.
 const RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
@@ -59,6 +65,16 @@ pub struct UploadProgress {
     pub location: String,
     pub confirmed: u64,
     pub submitted: u64,
+}
+
+/// One S3 object's recoverable position: the destination-scoped part prefix and the transport
+/// part size it was planned with, plus the part numbers whose stored bytes were verified. A
+/// resume rechecks those parts against the endpoint; the list is an optimization, not proof.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3Progress {
+    pub key: String,
+    pub part_bytes: u64,
+    pub done: Vec<u32>,
 }
 
 /// The exact OCI manifest bytes whose blobs an earlier attempt verified, plus their digest.
@@ -88,11 +104,10 @@ impl Checkpoint {
             state_dir.is_absolute(),
             "the uploader state directory must be absolute"
         );
-        // The header was validated as an OCI destination by the server, and the parsed base is
-        // the prefix every resumable upload location must stay under.
-        let base = Destination::parse(&header.destination)
-            .context("the checkpoint requires a bound OCI destination")?
-            .base;
+        // The base is the prefix every resumable upload location must stay under. It is derived
+        // from the destination scheme, so the checkpoint itself does not assume a transport.
+        let base = destination_base(&header.destination)
+            .context("the checkpoint requires a bound destination")?;
         // SAFETY: geteuid has no preconditions and cannot fail.
         let euid = unsafe { libc::geteuid() };
         let root = open_root(state_dir, euid)?;
@@ -159,6 +174,27 @@ impl Checkpoint {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error).context("removing blob progress"),
         }
+    }
+
+    /// Returns the recoverable S3 part intent for one object digest, if a valid record exists.
+    pub fn s3(&self, digest: &str) -> Option<S3Progress> {
+        let name = s3_name(digest).ok()?;
+        let bytes = read_file_at(self.dir.as_raw_fd(), &name, MAX_S3_PROGRESS_BYTES).ok()??;
+        let progress: S3Progress = serde_json::from_slice(&bytes).ok()?;
+        self.validate_s3(&progress).ok()?;
+        Some(progress)
+    }
+
+    /// Durably records one S3 object's part intent and verified part numbers.
+    pub fn save_s3(&mut self, digest: &str, progress: &S3Progress) -> Result<()> {
+        let name = s3_name(digest)?;
+        self.validate_s3(progress)?;
+        let bytes = serde_json::to_vec(progress).context("encoding S3 part progress")?;
+        ensure!(
+            bytes.len() <= MAX_S3_PROGRESS_BYTES,
+            "S3 part progress exceeds the checkpoint limit"
+        );
+        self.write_atomic(&name, &bytes)
     }
 
     /// The exact OCI manifest a previous attempt was about to commit or did commit. Retaining the
@@ -240,7 +276,7 @@ impl Checkpoint {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if name == RETAINED_MANIFEST || is_blob_name(name) {
+            if name == RETAINED_MANIFEST || is_blob_name(name) || is_s3_name(name) {
                 match std::fs::remove_file(entry.path()) {
                     Ok(()) => removed = true,
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -277,6 +313,42 @@ impl Checkpoint {
             progress.confirmed <= progress.submitted,
             "the checkpoint confirms more bytes than were submitted"
         );
+        Ok(())
+    }
+
+    fn validate_s3(&self, progress: &S3Progress) -> Result<()> {
+        ensure!(
+            !progress.key.is_empty()
+                && progress.key.len() <= MAX_LOCATION_BYTES
+                && !progress.key.chars().any(char::is_control)
+                && progress.key == progress.key.trim(),
+            "the checkpoint S3 part prefix is not bounded"
+        );
+        ensure!(
+            progress.key.starts_with(&self.base)
+                && progress
+                    .key
+                    .as_bytes()
+                    .get(self.base.len())
+                    .is_some_and(|byte| *byte == b'/'),
+            "the checkpoint S3 part prefix is outside the bound destination"
+        );
+        ensure!(
+            progress.part_bytes > 0 && progress.part_bytes <= crate::options::MAX_CHUNK_BYTES,
+            "the checkpoint S3 part size is not bounded"
+        );
+        ensure!(
+            progress.done.len() <= MAX_S3_DONE,
+            "the checkpoint S3 part progress names too many parts"
+        );
+        let mut previous = 0u32;
+        for number in &progress.done {
+            ensure!(
+                *number > previous,
+                "the checkpoint S3 part progress is not strictly increasing"
+            );
+            previous = *number;
+        }
         Ok(())
     }
 
@@ -577,6 +649,25 @@ fn is_blob_name(name: &str) -> bool {
         && is_lower_hex(&name["blob-".len()..name.len() - ".json".len()], 64)
 }
 
+fn s3_name(digest: &str) -> Result<String> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .context("an S3 object digest is not a sha256 digest")?;
+    ensure!(
+        is_lower_hex(hex, 64),
+        "an S3 object digest is not a sha256 digest"
+    );
+    Ok(format!("s3-{hex}.json"))
+}
+
+fn is_s3_name(name: &str) -> bool {
+    name.is_ascii()
+        && name.len() == "s3-".len() + 64 + ".json".len()
+        && name.starts_with("s3-")
+        && name.ends_with(".json")
+        && is_lower_hex(&name["s3-".len()..name.len() - ".json".len()], 64)
+}
+
 fn is_binding_name(name: &str) -> bool {
     is_lower_hex(name, 64)
 }
@@ -776,6 +867,52 @@ mod tests {
         assert!(checkpoint.save_blob(&digest, &outside).is_err());
         checkpoint.clear_blob(&digest).expect("clear");
         assert!(checkpoint.blob(&digest).is_none());
+    }
+
+    #[test]
+    fn s3_part_progress_stays_inside_the_bound_destination() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = temp.path().join("state");
+        let mut header = header();
+        header.destination = "s3://releases/quarantine".into();
+        let mut checkpoint = Checkpoint::open(&state, &header).expect("open");
+        let digest = format!("sha256:{}", "2".repeat(64));
+        let progress = S3Progress {
+            key: "s3://releases/quarantine/.pending/job-1/objects/aa".into(),
+            part_bytes: 1024,
+            done: vec![1, 2, 9],
+        };
+        checkpoint.save_s3(&digest, &progress).expect("save");
+        let read = checkpoint.s3(&digest).expect("progress");
+        assert_eq!(read.key, progress.key);
+        assert_eq!(read.part_bytes, progress.part_bytes);
+        assert_eq!(read.done, progress.done);
+        for outside in [
+            S3Progress {
+                key: "s3://releases/other/.pending/job-1/objects/aa".into(),
+                part_bytes: 1024,
+                done: vec![],
+            },
+            S3Progress {
+                key: "s3://releases/quarantine-elsewhere/job-1".into(),
+                part_bytes: 1024,
+                done: vec![],
+            },
+            S3Progress {
+                key: "s3://releases/quarantine/.pending/job-1/objects/aa".into(),
+                part_bytes: crate::options::MAX_CHUNK_BYTES + 1,
+                done: vec![],
+            },
+            S3Progress {
+                key: "s3://releases/quarantine/.pending/job-1/objects/aa".into(),
+                part_bytes: 1024,
+                done: vec![2, 1],
+            },
+        ] {
+            assert!(checkpoint.save_s3(&digest, &outside).is_err());
+        }
+        checkpoint.delivered().expect("delivered");
+        assert!(checkpoint.s3(&digest).is_none());
     }
 
     #[test]

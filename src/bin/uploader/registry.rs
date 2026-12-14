@@ -22,17 +22,17 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use portstamp::uploader::{MAX_REPOSITORY_BYTES, OCI_HTTP_SCHEME, OCI_SCHEME};
 
 use crate::checkpoint::{Checkpoint, UploadProgress};
+use crate::destination::{DeliveryBinding, Guard, Transport};
 use crate::options::MAX_CHUNK_BYTES;
 
 pub const MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const RECEIPT_MEDIA_TYPE: &str = "application/vnd.portstamp.receipt.v1+json";
 pub const ORIGINAL_MEDIA_TYPE: &str = "application/vnd.portstamp.original.v1";
-const HASH_BUFFER: usize = 1024 * 1024;
 const MAX_LOCATION_BYTES: usize = 8 * 1024;
 const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
 const MAX_CHALLENGE_BYTES: usize = 8 * 1024;
@@ -197,7 +197,7 @@ pub struct Registry<'a> {
     basic: String,
     auth: Auth,
     trusted_issuers: Vec<String>,
-    guard: &'a dyn Fn() -> Result<()>,
+    guard: Guard<'a>,
 }
 
 impl<'a> Registry<'a> {
@@ -212,7 +212,7 @@ impl<'a> Registry<'a> {
         credential: &str,
         trusted_issuers: &[String],
         timeout: Duration,
-        guard: &'a dyn Fn() -> Result<()>,
+        guard: Guard<'a>,
     ) -> Result<Self> {
         let (username, secret) = credential
             .split_once(':')
@@ -1095,6 +1095,171 @@ impl<'a> Registry<'a> {
     }
 }
 
+/// The OCI distribution transport for one authorized release. Every original is a layer, the
+/// receipt is the config blob, and the per-job tag names the manifest. The confirmed manifest
+/// digest is the terminal evidence jobd records.
+pub struct OciTransport<'a> {
+    registry: Registry<'a>,
+    tag: String,
+    guard: Guard<'a>,
+    evidence: Option<String>,
+}
+
+impl<'a> OciTransport<'a> {
+    pub fn connect(
+        destination: &str,
+        job: i64,
+        credential: &str,
+        timeout: Duration,
+        trusted_issuers: &[String],
+        guard: Guard<'a>,
+    ) -> Result<Self> {
+        ensure!(job > 0, "delivery header names no job");
+        let destination = Destination::parse(destination)?;
+        let registry =
+            Registry::connect(&destination, credential, trusted_issuers, timeout, guard)?;
+        Ok(Self {
+            registry,
+            tag: format!("job-{job}"),
+            guard,
+            evidence: None,
+        })
+    }
+}
+
+impl Transport for OciTransport<'_> {
+    fn resume(&mut self, checkpoint: &mut Checkpoint) -> Result<bool> {
+        // An earlier attempt may have saved the exact manifest bytes durably before its PUT.
+        // That pinned artifact is the one it verified blobs for, so a retry must confirm it
+        // first. If the receipt was rendered again with a new timestamp, its manifest differs:
+        // never compare the two and never replace the pinned intent. A 404 only proves the tag is
+        // absent at that instant; the earlier PUT could still settle, so resend the identical
+        // bytes.
+        let Some(intent) = checkpoint
+            .manifest_intent()
+            .context("reading the pinned OCI manifest intent")?
+        else {
+            return Ok(false);
+        };
+        if self
+            .registry
+            .confirm_manifest(&intent.digest)
+            .context("confirming the pinned OCI manifest")?
+        {
+            self.evidence = Some(intent.digest);
+            return Ok(true);
+        }
+        (self.guard)().context("rechecking the capability before resending the pinned manifest")?;
+        let committed = self
+            .registry
+            .put_manifest(&self.tag, &intent.bytes)
+            .context("resending the pinned OCI manifest")?;
+        ensure!(
+            committed == intent.digest,
+            "the registry committed a different pinned OCI manifest digest"
+        );
+        ensure!(
+            self.registry
+                .confirm_manifest(&intent.digest)
+                .context("confirming the resent pinned manifest")?,
+            "the registry does not hold the resent pinned manifest bytes"
+        );
+        self.evidence = Some(intent.digest);
+        Ok(true)
+    }
+
+    fn upload_original(
+        &mut self,
+        file: File,
+        digest: &str,
+        size: u64,
+        chunk_bytes: u64,
+        checkpoint: &mut Checkpoint,
+    ) -> Result<()> {
+        self.registry
+            .upload_file(file, digest, size, chunk_bytes, checkpoint)
+    }
+
+    fn upload_receipt(
+        &mut self,
+        file: File,
+        digest: &str,
+        size: u64,
+        chunk_bytes: u64,
+        checkpoint: &mut Checkpoint,
+    ) -> Result<()> {
+        self.registry
+            .upload_file(file, digest, size, chunk_bytes, checkpoint)
+    }
+
+    fn commit(&mut self, binding: &DeliveryBinding<'_>, checkpoint: &mut Checkpoint) -> Result<()> {
+        let header = binding.header;
+        let receipt_digest = format!("sha256:{}", header.receipt_sha256);
+        let layers: Vec<Layer> = binding.originals.iter().map(oci_layer).collect();
+        let mut annotations = BTreeMap::new();
+        annotations.insert("org.portstamp.job".into(), header.job.to_string());
+        annotations.insert("org.portstamp.request".into(), header.job_request.clone());
+        annotations.insert("org.portstamp.release".into(), header.request_id.clone());
+        annotations.insert(
+            "org.portstamp.manifest.sha256".into(),
+            header.manifest_sha256.clone(),
+        );
+        annotations.insert(
+            "org.portstamp.receipt.sha256".into(),
+            header.receipt_sha256.clone(),
+        );
+        annotations.insert(
+            "org.portstamp.approver.key.sha256".into(),
+            header.approver_key_sha256.clone(),
+        );
+        annotations.insert("org.portstamp.policy.id".into(), header.policy_id.clone());
+        annotations.insert(
+            "org.portstamp.destination".into(),
+            header.destination.clone(),
+        );
+        let manifest = manifest(&receipt_digest, header.receipt_bytes, &layers, annotations)?;
+        let expected = format!("sha256:{}", hex::encode(Sha256::digest(&manifest)));
+
+        // Every referenced blob is now verified and stored. Pin the exact manifest bytes
+        // durably immediately before the PUT: a retry can then confirm or resend this artifact
+        // instead of inventing a new one from a fresh receipt.
+        checkpoint
+            .save_manifest(&expected, &manifest)
+            .context("recording the exact OCI manifest intent")?;
+        let committed = self
+            .registry
+            .put_manifest(&self.tag, &manifest)
+            .context("committing the OCI manifest")?;
+        ensure!(
+            committed == expected,
+            "the registry committed a different OCI manifest digest"
+        );
+        ensure!(
+            self.registry
+                .confirm_manifest(&expected)
+                .context("confirming the committed manifest")?,
+            "the registry does not hold the committed manifest bytes"
+        );
+        self.evidence = Some(committed);
+        Ok(())
+    }
+
+    fn terminal_evidence(&self) -> &str {
+        self.evidence
+            .as_deref()
+            .expect("the OCI transport committed before its evidence was read")
+    }
+}
+
+fn oci_layer(file: &portstamp::uploader::DeliveryFile) -> Layer {
+    Layer {
+        title: file.title.clone(),
+        custody: file.name.clone(),
+        digest: format!("sha256:{}", file.sha256),
+        size: file.bytes,
+    }
+}
+
 enum SessionCheck {
     Open { confirmed: u64, location: String },
     Gone,
@@ -1444,41 +1609,6 @@ fn with_digest(location: &str, digest: &str) -> Result<String> {
     } else {
         Ok(format!("{location}?digest={encoded}"))
     }
-}
-
-/// Verifies a descriptor's exact size and SHA-256 and rewinds it for upload.
-pub fn verify_file(file: &mut File, size: u64, digest: &str) -> Result<()> {
-    ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() == size,
-        "a bound file no longer has its declared size"
-    );
-    file.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; HASH_BUFFER];
-    let mut total = 0u64;
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        total += read as u64;
-        hasher.update(&buffer[..read]);
-    }
-    ensure!(total == size, "a bound file changed while hashing");
-    let observed = hex::encode(hasher.finalize());
-    ensure!(
-        observed == digest,
-        "a bound file does not match the authorized digest"
-    );
-    file.seek(SeekFrom::Start(0))?;
-    Ok(())
-}
-
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
 }
 
 #[derive(Serialize)]

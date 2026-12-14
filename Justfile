@@ -16,6 +16,7 @@ test-integration:
     python3 -B tests/waiver.py
     python3 -B tests/release.py
     python3 -B tests/oci.py
+    python3 -B tests/s3.py
     python3 -B tests/approval.py
     python3 -B tests/usb.py
 
