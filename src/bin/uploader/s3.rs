@@ -6,26 +6,45 @@
 //! handoff carried in memory; the secret is overwritten when this transport is dropped and never
 //! appears in a URL, an error or a stored file.
 //!
-//! One original (and the receipt) is sent as a run of immutable part objects under the pending
-//! namespace `<prefix>/.pending/job-<id>/objects/<sha256>/part-NNNNNN`. Parts are provisional
-//! 128 MiB transport parts, never scanner chunks. They are written two at a time, each with its
-//! own `x-amz-checksum-sha256`, and a part is idempotent by key: a retry rewrites the same bytes
-//! to the same key. The commit is the small JSON object `<prefix>/job-<id>/manifest.json`, which
-//! lists every part key, offset, size and SHA-256 and is written **last**, after every original
-//! and the receipt verified.
+//! One original (and the receipt) is one S3 object, written with S3's native multipart upload:
+//! `CreateMultipartUpload` (`POST ?uploads`) returns an upload id, `UploadPart` writes each
+//! provisional 128 MiB transport part two at a time with its own `x-amz-checksum-sha256`, and
+//! `CompleteMultipartUpload` (`POST ?uploadId=...`) assembles the object from the ordered part
+//! list. These are transport parts, never scanner chunks, and while the upload is in progress
+//! there is no object at the key and no uploaded part is separately GET-able: the parts are
+//! server-side session state, so a reader can neither see nor reassemble a partial delivery.
 //!
-//! Native S3 has no atomic multi-object commit: a reader that lists the bucket can see pending
-//! objects before the manifest exists. Consumers therefore MUST treat the manifest object as the
-//! commit point and MUST ignore every pending object it does not name. A job prefix with no
-//! manifest is not a delivered release. The manifest is deterministic for one authorization, so
-//! a retry can confirm or resend the exact bytes a previous attempt pinned. Objects are
-//! content-addressed by the bound SHA-256, so identical bytes are stored once; a consumer
-//! reconstructs an object by concatenating its parts in ascending `number` order, with `offset`
-//! and `bytes` making a gap or a reordering detectable.
+//! Objects land at the deterministic, content-addressed key
+//! `<prefix>/job-<id>/objects/sha256/<sha256>` (the receipt occupies the same namespace under
+//! its own digest), so identical bytes are stored once and one authorization always names the
+//! same keys. The commit is the small JSON object `<prefix>/job-<id>/manifest.json`, which lists
+//! every final object key, its size and whole-object SHA-256, and is written **last**, with
+//! `If-None-Match: *`, only after every original and the receipt completed and verified.
+//!
+//! Native S3 still has no atomic multi-object commit: an object that completed before the
+//! manifest exists is readable at its key by anyone the bucket lets read it. This adapter does
+//! not claim atomic visibility. A server-side copy into a publish namespace is not a usable way
+//! out either, because `CopyObject` is limited to 5 GB, far below the originals this transport
+//! carries. The delivery convention is therefore enforced downstream: consumers MUST treat the
+//! manifest object as the commit point and MUST read only objects named by a committed manifest,
+//! and the bucket policy MUST deny reads to everything else under the job prefix, including
+//! listing-derived keys. The manifest declares `visibility: manifest-commit-only` so a consumer
+//! can refuse a document that does not claim this convention. A job prefix with no manifest is
+//! not a delivered release.
+//!
+//! A retry first reconciles a durable multipart session: `ListParts` (`GET ?uploadId=...`,
+//! paged) reports what the endpoint already stored, and parts whose number and size match the
+//! plan (and whose checksum matches when the endpoint reports one) are skipped; the whole-object
+//! SHA-256 is bound in the manifest and verified separately on readback. An upload id the
+//! endpoint no longer knows is treated as gone and a fresh session is created. A failed attempt
+//! aborts its session before dropping its checkpoint, and a bucket lifecycle rule should abort
+//! incomplete multipart uploads as the backstop for a session whose abort never reached the
+//! endpoint.
 //!
 //! An ETag is an opaque server token; it is never compared with a SHA-256 and never becomes the
 //! integrity evidence for a member. The SHA-256 values here bind the bytes jobd already
-//! authorized; the destination checksum response confirms the server received those bytes.
+//! authorized; each part checksum response and the final manifest readback confirm what the
+//! destination holds.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -45,10 +64,14 @@ use crate::options::{Config, MAX_CHUNK_BYTES};
 /// The destination scheme this transport owns. Only the scheme form is accepted; a virtual-hosted
 /// `https://bucket...` destination is not an uploader destination.
 pub const S3_SCHEME: &str = "s3://";
-/// The manifest object's format tag. A consumer refuses a document it does not know.
-pub const MANIFEST_FORMAT: &str = "portstamp-s3-delivery/1";
+/// The manifest object's format tag. A consumer refuses a document it does not know. Version 2
+/// names one completed object per original (and the receipt) instead of part lists.
+pub const MANIFEST_FORMAT: &str = "portstamp-s3-delivery/2";
+/// The visibility convention every consumer must enforce: objects are addressable by key only,
+/// but the manifest is the commit point. The bucket policy must deny reads outside the set a
+/// committed manifest names.
+pub const MANIFEST_VISIBILITY: &str = "manifest-commit-only";
 const MANIFEST_NAME: &str = "manifest.json";
-const PENDING_NAMESPACE: &str = ".pending";
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 const MAX_BUCKET_BYTES: usize = 63;
@@ -59,14 +82,25 @@ const MAX_REGION_BYTES: usize = 64;
 const MAX_ACCESS_KEY_BYTES: usize = 256;
 const MAX_SECRET_BYTES: usize = 512;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
+/// Create, ListParts and Complete bodies are XML and can carry one part per line. A maximally
+/// paged ListParts response is far below this, and the same bound keeps a hostile or broken
+/// endpoint from making this process assemble an unbounded body.
+const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
-/// The most transport parts one manifest can name. At the 128 MiB part limit this covers a
-/// 1 TiB object; a larger object needs a different delivery design, not a silently oversized
-/// manifest.
+/// The most transport parts one object may plan. At the 128 MiB part limit this covers a 1 TiB
+/// object, and it stays below S3's own 10,000-part ceiling; a larger object needs a different
+/// delivery design, not a silently oversized upload.
 const MAX_PARTS: usize = 8_000;
 const CONCURRENT_PARTS: usize = 2;
 const MAX_REQUEST_ATTEMPTS: usize = 4;
 const HASH_BUFFER: u64 = 1024 * 1024;
+/// The part numbers one ListParts page asks for. This is S3's default and maximum.
+const LIST_PAGE_PARTS: u32 = 1000;
+/// A real endpoint pages 1,000 parts at a time, so even the maximum plan needs eight pages. The
+/// larger bound tolerates a test endpoint that returns smaller pages while still refusing a
+/// response that never finishes.
+const MAX_LIST_PAGES: usize = 128;
+const MAX_UPLOAD_ID_BYTES: usize = 2048;
 
 /// The parsed destination: exactly one bucket and one validated key prefix.
 pub struct S3Destination {
@@ -312,31 +346,24 @@ struct PartPlan {
     checksum: String,
 }
 
-/// One uploaded part, as the manifest records it.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManifestPart {
-    pub number: u32,
-    pub key: String,
-    pub offset: u64,
-    pub bytes: u64,
-    pub sha256: String,
-}
-
+/// One completed object, as the manifest records it. `key` is the bucket-relative final key;
+/// there is exactly one per original (and one for the receipt), never a part list.
 #[derive(Serialize, Deserialize)]
 pub struct ManifestObject {
     pub custody: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    pub key: String,
     pub bytes: u64,
     pub sha256: String,
-    pub parts: Vec<ManifestPart>,
 }
 
-/// The commit object. It is written last; its presence is what makes the pending objects a
+/// The commit object. It is written last; its presence is what makes the completed objects a
 /// delivered release. Every field is deterministic for one authorization.
 #[derive(Serialize, Deserialize)]
 pub struct ManifestDocument {
     pub format: String,
+    pub visibility: String,
     pub job: i64,
     pub destination: String,
     pub request_id: String,
@@ -348,6 +375,49 @@ pub struct ManifestDocument {
     pub files: Vec<ManifestObject>,
 }
 
+/// One multipart session this attempt owns. `parts` maps a part number to the endpoint's ETag;
+/// the ETags are held in memory only and recovered from ListParts after a restart.
+struct MultipartUpload {
+    key: String,
+    uri: String,
+    upload_id: String,
+    part_bytes: u64,
+    parts: BTreeMap<u32, String>,
+}
+
+impl MultipartUpload {
+    fn progress(&self) -> S3Progress {
+        S3Progress {
+            key: self.uri.clone(),
+            upload_id: self.upload_id.clone(),
+            part_bytes: self.part_bytes,
+            done: self.parts.keys().copied().collect(),
+        }
+    }
+}
+
+/// One part ListParts reported. The checksum is optional because not every implementation
+/// returns part checksums; when it is absent, the part number and stored size are the
+/// reconciliation criterion.
+struct ListedPart {
+    number: u32,
+    bytes: u64,
+    etag: String,
+    checksum: Option<String>,
+}
+
+struct ListPage {
+    parts: Vec<ListedPart>,
+    truncated: bool,
+    next_marker: Option<u32>,
+}
+
+enum ListOutcome {
+    /// The endpoint does not know this upload id any more.
+    Gone,
+    Parts(Vec<ListedPart>),
+}
+
 pub struct S3Transport<'a> {
     agent: ureq::Agent,
     endpoint: String,
@@ -356,10 +426,9 @@ pub struct S3Transport<'a> {
     credential: Credential,
     destination: S3Destination,
     job: i64,
-    pending_root: String,
     manifest_key: String,
     guard: Guard<'a>,
-    objects: BTreeMap<String, Vec<ManifestPart>>,
+    objects: BTreeMap<String, String>,
     evidence: Option<String>,
 }
 
@@ -387,10 +456,6 @@ impl<'a> S3Transport<'a> {
                 .timeout_global(Some(Duration::from_secs(config.request_timeout_secs)))
                 .build(),
         );
-        let pending_root = format!(
-            "{}/{PENDING_NAMESPACE}/job-{job}",
-            destination.prefix.as_str()
-        );
         let manifest_key = format!("{}/job-{job}/{MANIFEST_NAME}", destination.prefix);
         Ok(Self {
             agent,
@@ -400,7 +465,6 @@ impl<'a> S3Transport<'a> {
             credential,
             destination,
             job,
-            pending_root,
             manifest_key,
             guard,
             objects: BTreeMap::new(),
@@ -408,20 +472,35 @@ impl<'a> S3Transport<'a> {
         })
     }
 
-    fn object_root(&self, sha256: &str) -> String {
-        format!("{}/objects/{sha256}", self.pending_root)
+    /// The one deterministic, content-addressed key for an object's bytes.
+    fn object_key(&self, sha256: &str) -> String {
+        format!(
+            "{}/job-{}/objects/sha256/{sha256}",
+            self.destination.prefix, self.job
+        )
     }
 
     fn object_uri(&self, sha256: &str) -> String {
         format!(
             "{S3_SCHEME}{}/{}",
             self.destination.bucket,
-            self.object_root(sha256)
+            self.object_key(sha256)
         )
     }
 
-    fn part_key(&self, sha256: &str, number: u32) -> String {
-        format!("{}/part-{number:06}", self.object_root(sha256))
+    fn key_from_uri(&self, uri: &str) -> Result<String> {
+        let base = self.destination.base();
+        let suffix = uri
+            .strip_prefix(&base)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .context("a checkpointed S3 upload location is outside the bound destination")?;
+        ensure!(
+            !suffix.is_empty(),
+            "a checkpointed S3 upload location names no object"
+        );
+        // The base already carries the key prefix; the bucket-relative key is that prefix plus
+        // the suffix the checkpoint recorded.
+        Ok(format!("{}/{suffix}", self.destination.prefix))
     }
 
     fn upload_object(
@@ -453,6 +532,10 @@ impl<'a> S3Transport<'a> {
             metadata.is_file() && metadata.len() == size,
             "a bound file no longer has its declared size"
         );
+        // Identical bytes already completed in this attempt are one object, not a second upload.
+        if self.objects.contains_key(digest) {
+            return Ok(());
+        }
 
         // One pass binds the whole-file SHA-256 and every part checksum. Nothing can leave the
         // host until the file matches the digest jobd authorized and the plan is durable.
@@ -463,105 +546,175 @@ impl<'a> S3Transport<'a> {
         );
         ensure!(
             plans.len() <= MAX_PARTS,
-            "the object needs {} transport parts, more than the {MAX_PARTS} this manifest can name",
+            "the object needs {} transport parts, more than the {MAX_PARTS} this transport supports",
             plans.len()
         );
 
-        let object_uri = self.object_uri(sha256);
-        let mut done: BTreeMap<u32, ManifestPart> = BTreeMap::new();
-        let stored = checkpoint.s3(digest);
-        let reusable = stored.as_ref().is_some_and(|progress| {
-            progress.key == object_uri && progress.part_bytes == chunk_bytes
-        });
-        if reusable && let Some(progress) = &stored {
-            for number in &progress.done {
-                let Some(index) = usize::try_from(*number).ok().and_then(|n| n.checked_sub(1))
-                else {
-                    continue;
-                };
-                let Some(plan) = plans.get(index) else {
-                    continue;
-                };
-                if plan.number != *number {
-                    continue;
-                }
-                let key = self.part_key(sha256, plan.number);
-                if let Some(part) = self.head_part(&key, plan)? {
-                    done.insert(plan.number, part);
+        let key = self.object_key(sha256);
+        let uri = self.object_uri(sha256);
+        let mut upload = match checkpoint.s3(digest) {
+            Some(progress) if progress.key == uri && progress.part_bytes == chunk_bytes => {
+                match self
+                    .list_parts(&key, &progress.upload_id)
+                    .context("reconciling the S3 multipart upload")?
+                {
+                    ListOutcome::Gone => None,
+                    ListOutcome::Parts(listed) => Some(self.reconcile(progress, listed, &plans)?),
                 }
             }
-        }
-        let intent = S3Progress {
-            key: object_uri.clone(),
-            part_bytes: chunk_bytes,
-            done: done.keys().copied().collect(),
+            Some(progress) => {
+                // A changed key or part size cannot reuse the old session. Release it before the
+                // stale record is dropped so it does not sit in the bucket as an orphan; if the
+                // abort cannot be confirmed, fail and keep the record for a later attempt.
+                let stale_key = self
+                    .key_from_uri(&progress.key)
+                    .context("an unusable S3 upload checkpoint is outside the bound destination")?;
+                self.abort_multipart(&stale_key, &progress.upload_id)
+                    .context("releasing an unusable S3 multipart upload before starting over")?;
+                checkpoint
+                    .clear_s3(digest)
+                    .context("dropping an unusable S3 upload checkpoint")?;
+                None
+            }
+            None => None,
         };
-        let unchanged = reusable
-            && stored
-                .as_ref()
-                .is_some_and(|progress| progress.done == intent.done);
-        if !unchanged {
-            checkpoint
-                .save_s3(digest, &intent)
-                .context("recording the S3 part intent")?;
-        }
 
+        let mut upload = match upload.take() {
+            Some(upload) => {
+                checkpoint
+                    .save_s3(digest, &upload.progress())
+                    .context("recording the reconciled S3 multipart upload")?;
+                upload
+            }
+            None => self.start_upload(&key, &uri, digest, chunk_bytes, checkpoint)?,
+        };
+
+        match self.fill_and_complete(&file, &plans, &mut upload, digest, checkpoint) {
+            Ok(()) => {
+                self.objects.insert(digest.to_owned(), upload.key.clone());
+                // The session record stays until jobd acknowledges the terminal result or the
+                // checkpoint expires; `delivered` removes it. It cannot be resumed once the
+                // upload is complete, which the next attempt discovers through ListParts.
+                Ok(())
+            }
+            Err(error) => Err(self.abandon(&upload, digest, checkpoint, error)),
+        }
+    }
+
+    /// Creates a new multipart session and records its upload id durably before a part can be
+    /// sent. If the record cannot be saved, the session is aborted rather than leaked.
+    fn start_upload(
+        &self,
+        key: &str,
+        uri: &str,
+        digest: &str,
+        chunk_bytes: u64,
+        checkpoint: &mut Checkpoint,
+    ) -> Result<MultipartUpload> {
+        let upload_id = self.create_multipart(key)?;
+        let upload = MultipartUpload {
+            key: key.to_owned(),
+            uri: uri.to_owned(),
+            upload_id,
+            part_bytes: chunk_bytes,
+            parts: BTreeMap::new(),
+        };
+        if let Err(error) = checkpoint.save_s3(digest, &upload.progress()) {
+            return match self.abort_multipart(&upload.key, &upload.upload_id) {
+                Ok(()) => Err(error.context("recording the S3 multipart upload intent")),
+                Err(abort) => Err(error.context(format!(
+                    "recording the S3 multipart upload intent failed and releasing the session \
+                     also failed: {abort}"
+                ))),
+            };
+        }
+        Ok(upload)
+    }
+
+    /// Keeps only the listed parts that the plan still covers and that the endpoint reports at
+    /// the planned size, and at the planned checksum when it reports one.
+    fn reconcile(
+        &self,
+        progress: S3Progress,
+        listed: Vec<ListedPart>,
+        plans: &[PartPlan],
+    ) -> Result<MultipartUpload> {
+        let key = self.key_from_uri(&progress.key)?;
+        let mut parts = BTreeMap::new();
+        for part in listed {
+            let Some(index) = usize::try_from(part.number)
+                .ok()
+                .and_then(|number| number.checked_sub(1))
+            else {
+                continue;
+            };
+            let Some(plan) = plans.get(index) else {
+                continue;
+            };
+            if plan.number != part.number || part.bytes != plan.bytes {
+                continue;
+            }
+            if let Some(checksum) = part.checksum.as_deref()
+                && checksum != plan.checksum
+            {
+                continue;
+            }
+            parts.insert(part.number, part.etag);
+        }
+        Ok(MultipartUpload {
+            key,
+            uri: progress.key,
+            upload_id: progress.upload_id,
+            part_bytes: progress.part_bytes,
+            parts,
+        })
+    }
+
+    fn fill_and_complete(
+        &self,
+        file: &File,
+        plans: &[PartPlan],
+        upload: &mut MultipartUpload,
+        digest: &str,
+        checkpoint: &mut Checkpoint,
+    ) -> Result<()> {
         let missing: Vec<usize> = plans
             .iter()
             .enumerate()
-            .filter_map(|(index, plan)| (!done.contains_key(&plan.number)).then_some(index))
+            .filter_map(|(index, plan)| (!upload.parts.contains_key(&plan.number)).then_some(index))
             .collect();
         if !missing.is_empty() {
-            self.upload_missing(
-                &file,
-                sha256,
-                &plans,
-                &missing,
-                &object_uri,
-                chunk_bytes,
-                digest,
-                checkpoint,
-                &mut done,
-            )?;
+            self.upload_missing(file, plans, &missing, upload, digest, checkpoint)?;
         }
-        ensure!(
-            done.len() == plans.len(),
-            "the S3 transport did not verify every part of the object"
-        );
-        // The part intent stays until jobd records the terminal result or the checkpoint
-        // expires. A retry after a crash between the last part and the manifest rechecks the
-        // recorded parts with HEAD instead of re-uploading them; `delivered` then removes it.
-        let verified: Vec<ManifestPart> = plans
-            .iter()
-            .map(|plan| {
-                done.remove(&plan.number)
-                    .with_context(|| format!("transport part {} is missing", plan.number))
-            })
-            .collect::<Result<_>>()?;
-        self.objects.insert(digest.to_owned(), verified);
-        Ok(())
+        for plan in plans {
+            ensure!(
+                upload.parts.contains_key(&plan.number),
+                "the S3 multipart upload is missing transport part {}",
+                plan.number
+            );
+        }
+        self.complete_multipart(&upload.key, &upload.upload_id, &upload.parts, plans)
     }
 
     /// Uploads the missing parts two at a time. Each worker guards the capability before every
-    /// request and writes its completed part to the channel; this thread records that progress
-    /// durably as it arrives, so a crash resumes from verified parts only.
-    #[allow(clippy::too_many_arguments)]
+    /// request and writes its part ETag to the channel; this thread records that progress
+    /// durably as it arrives, so a crash resumes from the endpoint's own ListParts view.
     fn upload_missing(
         &self,
         file: &File,
-        sha256: &str,
         plans: &[PartPlan],
         missing: &[usize],
-        object_uri: &str,
-        chunk_bytes: u64,
+        upload: &mut MultipartUpload,
         digest: &str,
         checkpoint: &mut Checkpoint,
-        done: &mut BTreeMap<u32, ManifestPart>,
     ) -> Result<()> {
-        let client = self;
         let (sender, receiver) = mpsc::channel();
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
+        // Own the session identity so the receiver loop can record progress through `upload`
+        // while the part workers only borrow these two strings.
+        let key = upload.key.clone();
+        let upload_id = upload.upload_id.clone();
         let mut failure: Option<anyhow::Error> = None;
         std::thread::scope(|scope| {
             let workers = missing.len().min(CONCURRENT_PARTS);
@@ -570,6 +723,8 @@ impl<'a> S3Transport<'a> {
                 let sender = sender.clone();
                 let next = &next;
                 let stop = &stop;
+                let key = key.as_str();
+                let upload_id = upload_id.as_str();
                 handles.push(scope.spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
                         let index = next.fetch_add(1, Ordering::SeqCst);
@@ -577,10 +732,9 @@ impl<'a> S3Transport<'a> {
                             break;
                         };
                         let plan = &plans[plan_index];
-                        let key = client.part_key(sha256, plan.number);
-                        match client.upload_part(&key, plan, file) {
-                            Ok(part) => {
-                                if sender.send(Ok((plan.number, part))).is_err() {
+                        match self.upload_part(key, upload_id, plan, file) {
+                            Ok(etag) => {
+                                if sender.send(Ok((plan.number, etag))).is_err() {
                                     break;
                                 }
                             }
@@ -596,18 +750,13 @@ impl<'a> S3Transport<'a> {
             drop(sender);
             for received in receiver {
                 match received {
-                    Ok((number, part)) => {
-                        done.insert(number, part);
-                        if failure.is_none() {
-                            let progress = S3Progress {
-                                key: object_uri.to_owned(),
-                                part_bytes: chunk_bytes,
-                                done: done.keys().copied().collect(),
-                            };
-                            if let Err(error) = checkpoint.save_s3(digest, &progress) {
-                                failure = Some(error.context("recording S3 part progress"));
-                                stop.store(true, Ordering::SeqCst);
-                            }
+                    Ok((number, etag)) => {
+                        upload.parts.insert(number, etag);
+                        if failure.is_none()
+                            && let Err(error) = checkpoint.save_s3(digest, &upload.progress())
+                        {
+                            failure = Some(error.context("recording S3 part progress"));
+                            stop.store(true, Ordering::SeqCst);
                         }
                     }
                     Err(error) => {
@@ -630,16 +779,26 @@ impl<'a> S3Transport<'a> {
         }
     }
 
-    fn upload_part(&self, key: &str, plan: &PartPlan, file: &File) -> Result<ManifestPart> {
+    fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        plan: &PartPlan,
+        file: &File,
+    ) -> Result<String> {
         let body = Body::Range {
             file,
             offset: plan.offset,
             length: plan.bytes,
         };
+        let query = [
+            ("partNumber", plan.number.to_string()),
+            ("uploadId", upload_id.to_owned()),
+        ];
         let mut response = self.request(
             "PUT",
             key,
-            &[],
+            &query,
             Some(&plan.checksum),
             &plan.sha256,
             &body,
@@ -666,40 +825,166 @@ impl<'a> S3Transport<'a> {
         );
         let etag = etag.context("the S3 endpoint returned no ETag for a part")?;
         ensure!(!etag.is_empty(), "the S3 endpoint returned an empty ETag");
-        Ok(ManifestPart {
-            number: plan.number,
-            key: key.to_owned(),
-            offset: plan.offset,
-            bytes: plan.bytes,
-            sha256: plan.sha256.clone(),
-        })
+        Ok(etag)
     }
 
-    /// Returns the stored part only when the endpoint attests the planned size and checksum.
-    /// Anything else is re-uploaded; an ETag alone never proves content.
-    fn head_part(&self, key: &str, plan: &PartPlan) -> Result<Option<ManifestPart>> {
-        let mut response = self.request("HEAD", key, &[], None, EMPTY_SHA256, &Body::None, &[])?;
+    fn create_multipart(&self, key: &str) -> Result<String> {
+        let query = [("uploads", String::new())];
+        let mut response =
+            self.request("POST", key, &query, None, EMPTY_SHA256, &Body::None, &[])?;
         let status = response.status().as_u16();
-        if status == 404 {
-            return Ok(None);
-        }
+        let body = read_bounded(&mut response, MAX_XML_BYTES, "the S3 multipart response")?;
         if status != 200 {
-            let body = read_bounded(&mut response, MAX_ERROR_BYTES, "the S3 HEAD response")?;
-            return Err(status_error("checking an S3 transport part", status, &body));
+            return Err(status_error(
+                "starting an S3 multipart upload",
+                status,
+                &body,
+            ));
         }
-        let length =
-            header(&response, "content-length").and_then(|value| value.parse::<u64>().ok());
-        let checksum = header(&response, "x-amz-checksum-sha256");
-        if length == Some(plan.bytes) && checksum == Some(plan.checksum.as_str()) {
-            return Ok(Some(ManifestPart {
-                number: plan.number,
-                key: key.to_owned(),
-                offset: plan.offset,
-                bytes: plan.bytes,
-                sha256: plan.sha256.clone(),
-            }));
+        if let Some(error) = error_document(&body) {
+            bail!("starting an S3 multipart upload failed inside HTTP 200: {error}");
         }
-        Ok(None)
+        let text =
+            std::str::from_utf8(&body).context("the S3 multipart response is not UTF-8 text")?;
+        let upload_id = xml_value(text, "UploadId")
+            .context("the S3 endpoint returned no multipart upload id")?;
+        validate_upload_id(&upload_id)?;
+        Ok(upload_id)
+    }
+
+    fn list_parts(&self, key: &str, upload_id: &str) -> Result<ListOutcome> {
+        let mut listed = Vec::new();
+        let mut marker = 0u32;
+        let mut last = 0u32;
+        for _ in 0..MAX_LIST_PAGES {
+            let query = [
+                ("uploadId", upload_id.to_owned()),
+                ("max-parts", LIST_PAGE_PARTS.to_string()),
+                ("part-number-marker", marker.to_string()),
+            ];
+            let mut response =
+                self.request("GET", key, &query, None, EMPTY_SHA256, &Body::None, &[])?;
+            let status = response.status().as_u16();
+            let body = read_bounded(&mut response, MAX_XML_BYTES, "the S3 ListParts response")?;
+            if status == 404 && error_code(&body).as_deref() == Some("NoSuchUpload") {
+                return Ok(ListOutcome::Gone);
+            }
+            if status != 200 {
+                return Err(status_error("listing S3 transport parts", status, &body));
+            }
+            if let Some(error) = error_document(&body) {
+                bail!("listing S3 transport parts failed inside HTTP 200: {error}");
+            }
+            let page = parse_list_parts(&body, upload_id, key)?;
+            for part in page.parts {
+                ensure!(
+                    part.number > last,
+                    "the S3 endpoint listed transport parts out of order"
+                );
+                last = part.number;
+                listed.push(part);
+            }
+            ensure!(
+                listed.len() <= MAX_PARTS + LIST_PAGE_PARTS as usize,
+                "the S3 endpoint listed more transport parts than the plan can hold"
+            );
+            if !page.truncated {
+                return Ok(ListOutcome::Parts(listed));
+            }
+            let next = page
+                .next_marker
+                .context("the S3 endpoint truncated ListParts without a next marker")?;
+            ensure!(next > marker, "the S3 ListParts marker did not advance");
+            marker = next;
+        }
+        bail!("the S3 endpoint kept paging ListParts beyond {MAX_LIST_PAGES} pages")
+    }
+
+    fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &BTreeMap<u32, String>,
+        plans: &[PartPlan],
+    ) -> Result<()> {
+        let body = complete_document(parts, plans)?;
+        let digest = hex::encode(Sha256::digest(&body));
+        let query = [("uploadId", upload_id.to_owned())];
+        let mut response =
+            self.request("POST", key, &query, None, &digest, &Body::Bytes(&body), &[])?;
+        let status = response.status().as_u16();
+        let response_body =
+            read_bounded(&mut response, MAX_XML_BYTES, "the S3 multipart completion")?;
+        if status != 200 {
+            return Err(status_error(
+                "completing an S3 multipart upload",
+                status,
+                &response_body,
+            ));
+        }
+        if let Some(error) = error_document(&response_body) {
+            bail!("the S3 multipart completion failed inside HTTP 200: {error}");
+        }
+        let text = std::str::from_utf8(&response_body)
+            .context("the S3 completion response is not UTF-8 text")?;
+        ensure!(
+            text.contains("<CompleteMultipartUploadResult"),
+            "the S3 endpoint returned no multipart completion result"
+        );
+        if let Some(returned) = xml_value(text, "Key") {
+            ensure!(
+                returned == key,
+                "the S3 completion names a different object key"
+            );
+        }
+        Ok(())
+    }
+
+    /// Aborts one multipart session. A session the endpoint no longer knows is already gone, so
+    /// that is success; anything else is reported for the caller to keep its checkpoint.
+    fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
+        let query = [("uploadId", upload_id.to_owned())];
+        let mut response =
+            self.request("DELETE", key, &query, None, EMPTY_SHA256, &Body::None, &[])?;
+        let status = response.status().as_u16();
+        let body = read_bounded(&mut response, MAX_ERROR_BYTES, "the S3 abort response")?;
+        if status == 404 && error_code(&body).as_deref() == Some("NoSuchUpload") {
+            return Ok(());
+        }
+        if status != 200 && status != 204 {
+            return Err(status_error(
+                "aborting an S3 multipart upload",
+                status,
+                &body,
+            ));
+        }
+        if let Some(error) = error_document(&body) {
+            bail!("the S3 multipart abort failed inside HTTP 200: {error}");
+        }
+        Ok(())
+    }
+
+    /// Releases a failed session and drops its checkpoint only once the endpoint confirmed the
+    /// session is gone. If the abort itself fails, the checkpoint is kept so a later attempt can
+    /// reconcile the session instead of forgetting it.
+    fn abandon(
+        &self,
+        upload: &MultipartUpload,
+        digest: &str,
+        checkpoint: &mut Checkpoint,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        match self.abort_multipart(&upload.key, &upload.upload_id) {
+            Ok(()) => match checkpoint.clear_s3(digest) {
+                Ok(()) => error,
+                Err(clear) => error.context(format!(
+                    "the abandoned S3 upload state could not be cleared: {clear}"
+                )),
+            },
+            Err(abort) => error.context(format!(
+                "releasing the abandoned S3 multipart upload failed: {abort}"
+            )),
+        }
     }
 
     fn put_manifest(&self, key: &str, bytes: &[u8]) -> Result<()> {
@@ -862,10 +1147,10 @@ impl<'a> S3Transport<'a> {
         }
         let mut builder = ureq::http::Request::builder().method(method).uri(&url);
         builder = builder.header("authorization", authorization);
+        // Send the host header we signed. ureq would otherwise derive it from the URI and omit
+        // an explicit scheme-default port (for example `:443`), which would make the signed
+        // canonical request disagree with the wire request.
         for (name, value) in &headers {
-            if name == "host" {
-                continue;
-            }
             builder = builder.header(name.as_str(), value.as_str());
         }
         for (name, value) in extra_headers {
@@ -971,16 +1256,16 @@ impl Transport for S3Transport<'_> {
 
     fn commit(&mut self, binding: &DeliveryBinding<'_>, checkpoint: &mut Checkpoint) -> Result<()> {
         let header = binding.header;
-        let receipt_key = format!("sha256:{}", header.receipt_sha256);
-        let receipt_parts = self
+        let receipt_digest = format!("sha256:{}", header.receipt_sha256);
+        let receipt_key = self
             .objects
-            .get(&receipt_key)
+            .get(&receipt_digest)
             .with_context(|| "the receipt was not uploaded before the manifest commit")?
             .clone();
         let mut files = Vec::with_capacity(binding.originals.len());
         for original in binding.originals {
-            let key = format!("sha256:{}", original.sha256);
-            let parts = self.objects.get(&key).with_context(|| {
+            let digest = format!("sha256:{}", original.sha256);
+            let key = self.objects.get(&digest).with_context(|| {
                 format!(
                     "original {} was not uploaded before the manifest commit",
                     original.name
@@ -989,13 +1274,14 @@ impl Transport for S3Transport<'_> {
             files.push(ManifestObject {
                 custody: original.name.clone(),
                 title: Some(original.title.clone()),
+                key: key.clone(),
                 bytes: original.bytes,
                 sha256: original.sha256.clone(),
-                parts: parts.clone(),
             });
         }
         let document = ManifestDocument {
             format: MANIFEST_FORMAT.into(),
+            visibility: MANIFEST_VISIBILITY.into(),
             job: self.job,
             destination: header.destination.clone(),
             request_id: header.request_id.clone(),
@@ -1006,9 +1292,9 @@ impl Transport for S3Transport<'_> {
             receipt: ManifestObject {
                 custody: "receipt.json".into(),
                 title: None,
+                key: receipt_key,
                 bytes: header.receipt_bytes,
                 sha256: header.receipt_sha256.clone(),
-                parts: receipt_parts,
             },
             files,
         };
@@ -1036,7 +1322,7 @@ impl Transport for S3Transport<'_> {
             None => {}
         }
         // The pinned intent is the exact artifact this attempt verified. A retry confirms or
-        // resends it; it never renders a different manifest over committed parts.
+        // resends it; it never renders a different manifest over an existing commit.
         checkpoint
             .save_manifest(&expected, &bytes)
             .context("recording the exact S3 manifest intent")?;
@@ -1098,7 +1384,7 @@ impl Read for RangeReader<'_> {
 }
 
 /// Hashes the whole file and each transport part in one pass. A zero-byte object still has one
-/// planned part, so its manifest names the exact empty object that was stored.
+/// planned part, so it completes as the exact empty object that was authorized.
 fn hash_parts(file: &File, size: u64, part_bytes: u64) -> Result<(String, Vec<PartPlan>)> {
     ensure!(part_bytes > 0, "the transport part size must be positive");
     let count = if size == 0 {
@@ -1108,7 +1394,7 @@ fn hash_parts(file: &File, size: u64, part_bytes: u64) -> Result<(String, Vec<Pa
     };
     ensure!(
         count <= MAX_PARTS as u64,
-        "the object needs {count} transport parts, more than the {MAX_PARTS} this manifest can name"
+        "the object needs {count} transport parts, more than the {MAX_PARTS} this transport supports"
     );
     let mut whole = Sha256::new();
     let mut plans = Vec::with_capacity(count as usize);
@@ -1143,6 +1429,118 @@ fn hash_parts(file: &File, size: u64, part_bytes: u64) -> Result<(String, Vec<Pa
     }
     ensure!(offset == size, "the transport parts do not cover the file");
     Ok((hex::encode(whole.finalize()), plans))
+}
+
+/// Builds the CompleteMultipartUpload document from the ordered plan. Every planned part must
+/// have an ETag; an ETag is only ever used to select the uploaded part, never as a digest.
+fn complete_document(parts: &BTreeMap<u32, String>, plans: &[PartPlan]) -> Result<Vec<u8>> {
+    let mut xml = String::from("<CompleteMultipartUpload>");
+    for plan in plans {
+        let etag = parts.get(&plan.number).with_context(|| {
+            format!(
+                "the S3 multipart upload has no ETag for transport part {}",
+                plan.number
+            )
+        })?;
+        xml.push_str("<Part><PartNumber>");
+        xml.push_str(&plan.number.to_string());
+        xml.push_str("</PartNumber><ETag>");
+        xml.push_str(&xml_escape(etag));
+        xml.push_str("</ETag></Part>");
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    ensure!(
+        xml.len() <= MAX_XML_BYTES,
+        "the S3 multipart completion document exceeds {MAX_XML_BYTES} bytes"
+    );
+    Ok(xml.into_bytes())
+}
+
+fn parse_list_parts(body: &[u8], upload_id: &str, key: &str) -> Result<ListPage> {
+    let text = std::str::from_utf8(body).context("the S3 ListParts response is not UTF-8 text")?;
+    if let Some(returned) = xml_value(text, "UploadId") {
+        ensure!(
+            returned == upload_id,
+            "the S3 ListParts response names a different upload"
+        );
+    }
+    if let Some(returned) = xml_value(text, "Key") {
+        ensure!(
+            returned == key,
+            "the S3 ListParts response names a different object"
+        );
+    }
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<Part>") {
+        let after = &rest[start + "<Part>".len()..];
+        let end = after
+            .find("</Part>")
+            .context("the S3 ListParts response has an unterminated part")?;
+        let block = &after[..end];
+        let number = xml_value(block, "PartNumber")
+            .context("a listed S3 transport part has no number")?
+            .parse::<u32>()
+            .context("a listed S3 transport part number is not a number")?;
+        let bytes = xml_value(block, "Size")
+            .context("a listed S3 transport part has no size")?
+            .parse::<u64>()
+            .context("a listed S3 transport part size is not a number")?;
+        let etag = xml_value(block, "ETag").context("a listed S3 transport part has no ETag")?;
+        ensure!(
+            !etag.is_empty(),
+            "a listed S3 transport part has an empty ETag"
+        );
+        // Some endpoints emit an empty checksum element rather than omitting it; that is the
+        // same as no checksum, and the part number and size still decide whether to skip.
+        let checksum = xml_value(block, "ChecksumSHA256").filter(|value| !value.is_empty());
+        parts.push(ListedPart {
+            number,
+            bytes,
+            etag,
+            checksum,
+        });
+        rest = &after[end + "</Part>".len()..];
+    }
+    let truncated =
+        xml_value(text, "IsTruncated").is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let next_marker = xml_value(text, "NextPartNumberMarker")
+        .map(|value| {
+            value
+                .parse::<u32>()
+                .context("the S3 ListParts next marker is not a number")
+        })
+        .transpose()?;
+    Ok(ListPage {
+        parts,
+        truncated,
+        next_marker,
+    })
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
+fn validate_upload_id(upload_id: &str) -> Result<()> {
+    ensure!(
+        !upload_id.is_empty()
+            && upload_id.len() <= MAX_UPLOAD_ID_BYTES
+            && upload_id.bytes().all(|byte| byte.is_ascii_graphic()),
+        "the S3 endpoint returned an unusable multipart upload id"
+    );
+    Ok(())
 }
 
 fn canonical_query(query: &[(&str, String)]) -> String {
@@ -1356,12 +1754,31 @@ fn read_bounded(
 
 fn error_document(body: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(body).ok()?;
-    if !text.contains("<Error>") {
+    if !has_error_element(text) {
         return None;
     }
-    let code = xml_value(text, "Code").unwrap_or("error");
-    let message = xml_value(text, "Message").unwrap_or("");
+    let code = xml_value(text, "Code").unwrap_or_else(|| "error".to_owned());
+    let message = xml_value(text, "Message").unwrap_or_default();
     Some(sanitize(&format!("{code}: {message}")))
+}
+
+fn error_code(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    if !has_error_element(text) {
+        return None;
+    }
+    xml_value(text, "Code")
+}
+
+/// An S3 error element may carry attributes (`<Error xmlns="...">`), which a literal `<Error>`
+/// search would miss. A success document never contains an `Error` element.
+fn has_error_element(text: &str) -> bool {
+    text.match_indices("<Error").any(|(index, _)| {
+        let rest = &text[index + "<Error".len()..];
+        rest.chars()
+            .next()
+            .is_some_and(|character| character == '>' || character.is_ascii_whitespace())
+    })
 }
 
 fn status_error(what: &str, status: u16, body: &[u8]) -> anyhow::Error {
@@ -1371,12 +1788,46 @@ fn status_error(what: &str, status: u16, body: &[u8]) -> anyhow::Error {
     }
 }
 
-fn xml_value<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+/// Extracts one element's text and decodes the XML entities a server may use inside it. ETags
+/// are the practical case: many endpoints write their quotes as `&quot;`, and the decoded token
+/// is what CompleteMultipartUpload must echo back.
+fn xml_value(body: &str, name: &str) -> Option<String> {
     let open = format!("<{name}>");
     let close = format!("</{name}>");
     let start = body.find(&open)? + open.len();
     let end = body[start..].find(&close)? + start;
-    Some(body[start..end].trim())
+    Some(xml_unescape(body[start..end].trim()))
+}
+
+fn xml_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let entity = &rest[index..];
+        let named = [
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&apos;", '\''),
+        ]
+        .iter()
+        .find_map(|(name, character)| entity.strip_prefix(name).map(|tail| (*character, tail)));
+        match named {
+            Some((character, tail)) => {
+                out.push(character);
+                rest = tail;
+            }
+            // An entity this parser does not know is kept literally, never guessed at.
+            None => {
+                out.push('&');
+                rest = &entity[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn sanitize(text: &str) -> String {
@@ -1561,15 +2012,9 @@ mod tests {
 
     #[test]
     fn manifest_json_shape_is_stable_and_complete() {
-        let part = ManifestPart {
-            number: 1,
-            key: "releases/.pending/job-7/objects/aa/part-000001".into(),
-            offset: 0,
-            bytes: 4,
-            sha256: "b".repeat(64),
-        };
         let document = ManifestDocument {
             format: MANIFEST_FORMAT.into(),
+            visibility: MANIFEST_VISIBILITY.into(),
             job: 7,
             destination: "s3://releases/prefix".into(),
             request_id: "c".repeat(64),
@@ -1580,46 +2025,149 @@ mod tests {
             receipt: ManifestObject {
                 custody: "receipt.json".into(),
                 title: None,
+                key: "prefix/job-7/objects/sha256/ee".into(),
                 bytes: 4,
                 sha256: "e".repeat(64),
-                parts: vec![part.clone()],
             },
             files: vec![ManifestObject {
                 custody: "original/0000".into(),
                 title: Some("notes.txt".into()),
+                key: "prefix/job-7/objects/sha256/aa".into(),
                 bytes: 4,
                 sha256: "a".repeat(64),
-                parts: vec![part],
             }],
         };
         let bytes = serde_json::to_vec(&document).expect("manifest");
         let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(value["format"], MANIFEST_FORMAT);
+        assert_eq!(value["visibility"], MANIFEST_VISIBILITY);
         assert_eq!(value["job"], 7);
         assert_eq!(value["destination"], "s3://releases/prefix");
         assert_eq!(value["receipt"]["custody"], "receipt.json");
         assert!(value["receipt"].get("title").is_none());
         assert_eq!(value["files"][0]["custody"], "original/0000");
         assert_eq!(value["files"][0]["title"], "notes.txt");
-        let part = &value["files"][0]["parts"][0];
-        for field in ["number", "key", "offset", "bytes", "sha256"] {
-            assert!(part.get(field).is_some(), "missing {field}");
+        for entry in [&value["receipt"], &value["files"][0]] {
+            assert!(entry.get("parts").is_none(), "the schema has no part lists");
+            assert!(entry.get("key").is_some());
+            assert_eq!(entry["sha256"].as_str().expect("sha").len(), 64);
         }
-        assert_eq!(part["sha256"].as_str().expect("sha").len(), 64);
         let decoded: ManifestDocument = serde_json::from_slice(&bytes).expect("round trip");
+        assert_eq!(decoded.files[0].key, value["files"][0]["key"]);
+    }
+
+    #[test]
+    fn list_parts_parses_pages_checksums_and_markers() {
+        let body = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ListPartsResult>
+  <Bucket>bucket</Bucket>
+  <Key>prefix/job-7/objects/sha256/aa</Key>
+  <UploadId>upload-1</UploadId>
+  <PartNumberMarker>0</PartNumberMarker>
+  <NextPartNumberMarker>2</NextPartNumberMarker>
+  <MaxParts>2</MaxParts>
+  <IsTruncated>true</IsTruncated>
+  <Part>
+    <PartNumber>1</PartNumber>
+    <ETag>&quot;etag-1&quot;</ETag>
+    <Size>65536</Size>
+    <ChecksumSHA256>checksum-1</ChecksumSHA256>
+  </Part>
+  <Part>
+    <PartNumber>2</PartNumber>
+    <ETag>"etag-2"</ETag>
+    <Size>1</Size>
+  </Part>
+</ListPartsResult>"#;
+        let page =
+            parse_list_parts(body, "upload-1", "prefix/job-7/objects/sha256/aa").expect("page");
+        assert!(page.truncated);
+        assert_eq!(page.next_marker, Some(2));
+        assert_eq!(page.parts.len(), 2);
+        assert_eq!(page.parts[0].number, 1);
+        assert_eq!(page.parts[0].bytes, 65536);
+        assert_eq!(page.parts[0].etag, "\"etag-1\"");
+        assert_eq!(page.parts[0].checksum.as_deref(), Some("checksum-1"));
+        assert_eq!(page.parts[1].number, 2);
+        assert!(page.parts[1].checksum.is_none());
+        assert!(parse_list_parts(body, "upload-2", "prefix/job-7/objects/sha256/aa").is_err());
+        assert!(parse_list_parts(body, "upload-1", "prefix/job-7/objects/sha256/bb").is_err());
+        assert!(parse_list_parts(b"<ListPartsResult><Part><PartNumber>1", "u", "k").is_err());
+    }
+
+    #[test]
+    fn complete_document_is_ordered_and_escaped() {
+        let mut parts = BTreeMap::new();
+        parts.insert(2, "etag-2".to_owned());
+        parts.insert(1, "a&b".to_owned());
+        let plans = vec![
+            PartPlan {
+                number: 1,
+                offset: 0,
+                bytes: 1,
+                sha256: "a".repeat(64),
+                checksum: "x".into(),
+            },
+            PartPlan {
+                number: 2,
+                offset: 1,
+                bytes: 1,
+                sha256: "b".repeat(64),
+                checksum: "y".into(),
+            },
+        ];
+        let document = complete_document(&parts, &plans).expect("document");
+        let text = std::str::from_utf8(&document).expect("utf8");
         assert_eq!(
-            decoded.files[0].parts[0].key,
-            value["files"][0]["parts"][0]["key"]
+            text,
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>a&amp;b</ETag></Part><Part><PartNumber>2</PartNumber><ETag>etag-2</ETag></Part></CompleteMultipartUpload>"
         );
+        parts.remove(&1);
+        assert!(complete_document(&parts, &plans).is_err());
+    }
+
+    #[test]
+    fn xml_entities_are_decoded_once() {
+        assert_eq!(xml_unescape("&quot;etag&quot;"), "\"etag\"");
+        assert_eq!(xml_unescape("a&amp;b"), "a&b");
+        assert_eq!(xml_unescape("&lt;x&gt;"), "<x>");
+        assert_eq!(xml_unescape("&apos;x&apos;"), "'x'");
+        // A doubly encoded entity decodes exactly one layer and is never guessed at further.
+        assert_eq!(xml_unescape("&amp;quot;"), "&quot;");
+        assert_eq!(xml_unescape("plain & unknown"), "plain & unknown");
+    }
+
+    #[test]
+    fn upload_ids_are_bounded() {
+        assert!(validate_upload_id("upload-1").is_ok());
+        assert!(validate_upload_id("abc+/=_-").is_ok());
+        assert!(validate_upload_id("").is_err());
+        assert!(validate_upload_id("has space").is_err());
+        assert!(validate_upload_id("line\nbreak").is_err());
+        assert!(validate_upload_id(&"a".repeat(MAX_UPLOAD_ID_BYTES + 1)).is_err());
     }
 
     #[test]
     fn error_documents_are_parsed_and_sanitized() {
         let body = b"<Error><Code>InternalError</Code><Message>hold on\x07</Message></Error>";
+        let attributed =
+            b"<Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Code>NoSuchUpload</Code></Error>";
+        assert_eq!(error_code(attributed).as_deref(), Some("NoSuchUpload"));
+        assert_eq!(
+            error_document(attributed).as_deref(),
+            Some("NoSuchUpload: ")
+        );
+        assert!(has_error_element(
+            "<Errors><Error><Code>x</Code></Error></Errors>"
+        ));
+        assert!(!has_error_element(
+            "<CompleteMultipartUploadResult></CompleteMultipartUploadResult>"
+        ));
         assert_eq!(
             error_document(body).as_deref(),
             Some("InternalError: hold on")
         );
+        assert_eq!(error_code(body).as_deref(), Some("InternalError"));
         assert!(error_document(b"").is_none());
         assert!(
             status_error("reading", 500, body)

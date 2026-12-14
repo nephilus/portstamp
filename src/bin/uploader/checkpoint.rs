@@ -8,7 +8,8 @@
 //! directory fsync.
 //!
 //! The checkpoint holds one transport's resumable progress: an OCI upload-session location and
-//! its confirmed/submitted offsets, or an S3 part intent and the part numbers already verified.
+//! its confirmed/submitted offsets, or an S3 multipart upload id, its transport part size and the
+//! part numbers the endpoint reported stored.
 //! It also holds the exact bounded manifest bytes and digest it was about to commit. It never
 //! holds the destination credential, the capability bearer, payload bytes or a receipt. A
 //! resumable location is itself sensitive, which is why the state directory lives on the
@@ -42,10 +43,14 @@ const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const MANIFEST_DIGEST_BYTES: usize = 7 + 64;
 const MAX_MANIFEST_INTENT_BYTES: usize = MANIFEST_DIGEST_BYTES + 1 + MAX_MANIFEST_BYTES;
 const MAX_DIGEST_BYTES: usize = 71;
-/// An S3 part-intent record is small: one destination prefix, the transport part size and the
-/// ascending numbers already verified. Even the maximum part count stays far below this.
+/// An S3 multipart-progress record is small: one destination location, one upload id, the
+/// transport part size and the ascending numbers the endpoint reported. Even the maximum part
+/// count stays far below this.
 const MAX_S3_PROGRESS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_S3_DONE: usize = 65_536;
+/// An S3 multipart upload id is an opaque server token. S3's own ids are far shorter; this bound
+/// keeps a corrupted checkpoint from asking this process to replay an enormous value.
+const MAX_UPLOAD_ID_BYTES: usize = 2048;
 /// A capability cannot authorize a request after it expires, so its checkpoint is dead once the
 /// expiry plus this grace period has passed. The grace covers a lost confirmation and a retry.
 const RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
@@ -67,12 +72,14 @@ pub struct UploadProgress {
     pub submitted: u64,
 }
 
-/// One S3 object's recoverable position: the destination-scoped part prefix and the transport
-/// part size it was planned with, plus the part numbers whose stored bytes were verified. A
-/// resume rechecks those parts against the endpoint; the list is an optimization, not proof.
+/// One S3 object's recoverable multipart position: the destination-scoped final object location,
+/// the endpoint's multipart upload id, the transport part size the session was planned with, and
+/// the part numbers the endpoint reported stored. A resume rechecks those parts with ListParts;
+/// the list is an optimization, because the endpoint's own listing is authoritative.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct S3Progress {
     pub key: String,
+    pub upload_id: String,
     pub part_bytes: u64,
     pub done: Vec<u32>,
 }
@@ -185,7 +192,7 @@ impl Checkpoint {
         Some(progress)
     }
 
-    /// Durably records one S3 object's part intent and verified part numbers.
+    /// Durably records one S3 object's multipart upload id and stored part numbers.
     pub fn save_s3(&mut self, digest: &str, progress: &S3Progress) -> Result<()> {
         let name = s3_name(digest)?;
         self.validate_s3(progress)?;
@@ -195,6 +202,16 @@ impl Checkpoint {
             "S3 part progress exceeds the checkpoint limit"
         );
         self.write_atomic(&name, &bytes)
+    }
+
+    /// Drops one S3 object's multipart progress once its session was aborted or is unusable.
+    pub fn clear_s3(&mut self, digest: &str) -> Result<()> {
+        let name = s3_name(digest)?;
+        match unlink_at(self.dir.as_raw_fd(), &name) {
+            Ok(()) => sync_dir(self.dir.as_raw_fd()).context("syncing S3 progress removal"),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("removing S3 progress"),
+        }
     }
 
     /// The exact OCI manifest a previous attempt was about to commit or did commit. Retaining the
@@ -322,7 +339,7 @@ impl Checkpoint {
                 && progress.key.len() <= MAX_LOCATION_BYTES
                 && !progress.key.chars().any(char::is_control)
                 && progress.key == progress.key.trim(),
-            "the checkpoint S3 part prefix is not bounded"
+            "the checkpoint S3 object location is not bounded"
         );
         ensure!(
             progress.key.starts_with(&self.base)
@@ -331,7 +348,16 @@ impl Checkpoint {
                     .as_bytes()
                     .get(self.base.len())
                     .is_some_and(|byte| *byte == b'/'),
-            "the checkpoint S3 part prefix is outside the bound destination"
+            "the checkpoint S3 object location is outside the bound destination"
+        );
+        ensure!(
+            !progress.upload_id.is_empty()
+                && progress.upload_id.len() <= MAX_UPLOAD_ID_BYTES
+                && progress
+                    .upload_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic()),
+            "the checkpoint S3 upload id is not bounded"
         );
         ensure!(
             progress.part_bytes > 0 && progress.part_bytes <= crate::options::MAX_CHUNK_BYTES,
@@ -878,39 +904,60 @@ mod tests {
         let mut checkpoint = Checkpoint::open(&state, &header).expect("open");
         let digest = format!("sha256:{}", "2".repeat(64));
         let progress = S3Progress {
-            key: "s3://releases/quarantine/.pending/job-1/objects/aa".into(),
+            key: "s3://releases/quarantine/job-1/objects/sha256/aa".into(),
+            upload_id: "upload-1".into(),
             part_bytes: 1024,
             done: vec![1, 2, 9],
         };
         checkpoint.save_s3(&digest, &progress).expect("save");
         let read = checkpoint.s3(&digest).expect("progress");
         assert_eq!(read.key, progress.key);
+        assert_eq!(read.upload_id, progress.upload_id);
         assert_eq!(read.part_bytes, progress.part_bytes);
         assert_eq!(read.done, progress.done);
         for outside in [
             S3Progress {
-                key: "s3://releases/other/.pending/job-1/objects/aa".into(),
+                key: "s3://releases/other/job-1/objects/sha256/aa".into(),
+                upload_id: "upload-1".into(),
                 part_bytes: 1024,
                 done: vec![],
             },
             S3Progress {
                 key: "s3://releases/quarantine-elsewhere/job-1".into(),
+                upload_id: "upload-1".into(),
                 part_bytes: 1024,
                 done: vec![],
             },
             S3Progress {
-                key: "s3://releases/quarantine/.pending/job-1/objects/aa".into(),
+                key: "s3://releases/quarantine/job-1/objects/sha256/aa".into(),
+                upload_id: String::new(),
+                part_bytes: 1024,
+                done: vec![],
+            },
+            S3Progress {
+                key: "s3://releases/quarantine/job-1/objects/sha256/aa".into(),
+                upload_id: "has space".into(),
+                part_bytes: 1024,
+                done: vec![],
+            },
+            S3Progress {
+                key: "s3://releases/quarantine/job-1/objects/sha256/aa".into(),
+                upload_id: "upload-1".into(),
                 part_bytes: crate::options::MAX_CHUNK_BYTES + 1,
                 done: vec![],
             },
             S3Progress {
-                key: "s3://releases/quarantine/.pending/job-1/objects/aa".into(),
+                key: "s3://releases/quarantine/job-1/objects/sha256/aa".into(),
+                upload_id: "upload-1".into(),
                 part_bytes: 1024,
                 done: vec![2, 1],
             },
         ] {
             assert!(checkpoint.save_s3(&digest, &outside).is_err());
         }
+        checkpoint.clear_s3(&digest).expect("clear");
+        assert!(checkpoint.s3(&digest).is_none());
+        checkpoint.save_s3(&digest, &progress).expect("save again");
         checkpoint.delivered().expect("delivered");
         assert!(checkpoint.s3(&digest).is_none());
     }
