@@ -3,42 +3,47 @@
 
 For each transport (nfs, s3, oci) this drives the REAL release uploader against a
 real-size original and records, as evidence rows on stdout (JSONL):
-  - upload: wall time and throughput for a full delivery of the fixture,
-  - resume: the uploader is SIGKILLed mid-upload, restarted, and resumes from its
-    checkpoint; the row records killed-at bytes and resumed-from evidence,
-  - readback: a full second pass over the delivered bytes at the destination
-    verifying the whole-file SHA-256 the handoff bound (consumer-side verification),
-  - manifest: the manifest exists, names the delivered objects, and the terminal
-    digest equals the manifest's sha256.
+  - upload: wall time and throughput for one full delivery of the fixture,
+  - resume: a second delivery of the SAME job whose uploader was SIGKILLed only after
+    its checkpoint recorded durable partial progress (the driver observes the
+    checkpoint file, not a timer); the restart resumes from that state,
+  - readback: a full consumer-side pass over the delivered bytes verifying the
+    whole-file SHA-256 the handoff bound, for every backend.
 
-The fixture path must already exist with a .sha256 sidecar (see gen_fixture.py
-procedure in the notebook: one non-sparse seeded file). Legs are run one at a
-time against destinations that can hold one copy; the caller cleans the
-destination between legs.
+One delivery per phase, per backend: the resumed attempt IS the killed attempt's
+delivery, continued — the uploader's state directory is kept across the kill so the
+checkpoint (keyed by request_id + destination + manifest) is what resumes, never a
+fresh re-delivery. Destinations are cleaned by the caller between legs; disk holds
+one destination copy plus the fixture at a time.
 
 Credentials/destinations come from a 0600 JSON config (never arguments in logs):
   PORTSTAMP_BULK_QUAL_CONFIG (default ~/.config/portstamp/bulk-qual.json):
     {"fixture": "/path/to/original-0000",
-     "fixture_sha256": "..." (optional, sidecar used otherwise),
+     "fixture_sha256": "..." (optional, .sha256 sidecar used otherwise),
+     "workdir": "/var/tmp/bulk-qual/work" (checkpoint state survives here),
      "nfs_root": "/mnt/where/the/export/is/mounted",
      "s3_endpoint": "http://127.0.0.1:19000", "s3_bucket": "name",
      "s3_access_key": "...", "s3_secret_key": "...",
      "oci_url": "oci://host:port/repository", "oci_user": "...", "oci_password": "..."}
 Only the keys a requested leg needs are required.
 """
-import hashlib, json, os, signal, socket, struct, subprocess, sys, tempfile, time
+import base64, datetime, hashlib, hmac, json, os, signal, socket, struct, sys, tempfile, time
+import urllib.parse, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from s3 import (MockJobd, Uploader, handoff, sha256, poll, send_frame, receive_frame)
 
 MIB = 1024 * 1024
-JOB_BASE = 900001
-CHUNK_BYTES = 128 * MIB          # the transport chunk, not a scanner chunk
+JOB = 900001
+CHUNK_BYTES = int(os.environ.get('PORTSTAMP_BULK_QUAL_CHUNK_BYTES', 128 * MIB))
+# the transport chunk, not a scanner chunk; overridable so a small shape-test fixture
+# still spans several chunks
 REGION = 'us-east-1'
 CONFIG_PATH = Path(os.environ.get(
     'PORTSTAMP_BULK_QUAL_CONFIG',
     Path.home() / '.config/portstamp/bulk-qual.json'))
+CHECKPOINT_POLL = 0.2            # seconds between checkpoint observations
 
 
 def load_config(legs):
@@ -48,9 +53,10 @@ def load_config(legs):
     if mode != 0o600:
         raise SystemExit(f'{CONFIG_PATH} must be mode 0600 (found {oct(mode)})')
     config = json.loads(CONFIG_PATH.read_text())
-    required = {'nfs': ('fixture', 'nfs_root'),
-                's3': ('fixture', 's3_endpoint', 's3_bucket', 's3_access_key', 's3_secret_key'),
-                'oci': ('fixture', 'oci_url', 'oci_user', 'oci_password')}
+    required = {'nfs': ('fixture', 'workdir', 'nfs_root'),
+                's3': ('fixture', 'workdir', 's3_endpoint', 's3_bucket',
+                       's3_access_key', 's3_secret_key'),
+                'oci': ('fixture', 'workdir', 'oci_url', 'oci_user', 'oci_password')}
     for leg in legs:
         for field in required[leg]:
             if not config.get(field):
@@ -78,52 +84,95 @@ class DestDir:
 
     def __init__(self, destination, endpoint=None):
         self.destination = destination
-        self.endpoint = endpoint or 'http://unused.example'
+        self.endpoint = endpoint or 'http://127.0.0.1:9'
 
 
+class LegContext:
+    """One delivery per job: destination, credentials, and persistent state.
 
-def leg_upload(leg, config, digest, fixture_stat, *, kill_at_secs=None, label='upload', job=None):
-    """One delivery attempt of the fixture through the real uploader.
-
-    Returns (finished_message, uploader) with the uploader still alive, or raises.
-    If kill_at_secs is set, the uploader is SIGKILLed that many seconds after the
-    handoff starts; the returned finished message is then None and the caller
-    restarts for resume.
+    The state directory lives under the configured workdir and is kept across the
+    kill; the uploader's checkpoint (keyed by request_id + destination +
+    manifest_sha256) is what the restarted process resumes from.
     """
-    leg_dir = {'nfs': lambda: Path(config['nfs_root']) / leg,
-               's3': lambda: None, 'oci': lambda: None}[leg]()
-    if leg_dir is not None:
-        leg_dir.mkdir(parents=True, exist_ok=True)
-    destination = {
-        'nfs': lambda: f"nfs://{config['nfs_root']}/{leg}",
-        's3': lambda: f"s3://{config['s3_bucket']}/{leg}",
-        'oci': lambda: config['oci_url'],
-    }[leg]()
-    token = {
-        'nfs': lambda: 'unused:nfs',
-        's3': lambda: f"{config['s3_access_key']}:{config['s3_secret_key']}",
-        'oci': lambda: f"{config['oci_user']}:{config['oci_password']}",
-    }[leg]()
-    with tempfile.TemporaryDirectory(prefix=f'bulk-qual-{leg}-') as tmp:
-        root = Path(tmp)
-        jobd = MockJobd(root / 'jobd.sock', 'f' * 64, int(time.time()) + 4 * 3600)
-        endpoint = config.get('s3_endpoint') if leg == 's3' else 'http://127.0.0.1:9'
-        uploader = Uploader(root, DestDir(destination, endpoint), jobd)
-        uploader.kill()
-        uploader.omit_endpoint = leg != 's3'
-        # restart with the final endpoint decision (the constructor's start is discarded);
-        # drop the harness default --chunk-bytes and pass the transport chunk we qualify with
-        uploader.kill()
+
+    def __init__(self, leg, config, job):
+        self.leg = leg
+        self.config = config
+        self.job = job
+        self.work = Path(config['workdir']) / f'{leg}-job-{job}'
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.runtime = self.work / 'uploader'
+        self.state = self.work / 'private-state'
+        self.runtime.mkdir(exist_ok=True)
+        self.runtime.chmod(0o2750)
+        self.state.mkdir(exist_ok=True)
+        self.state.chmod(0o700)
+        self.log = self.work / 'uploader.log'
+        if leg == 'nfs':
+            (Path(config['nfs_root']) / leg).mkdir(parents=True, exist_ok=True)
+            self.destination = f"nfs://{config['nfs_root']}/{leg}"
+        elif leg == 's3':
+            self.destination = f"s3://{config['s3_bucket']}/{leg}"
+        else:
+            self.destination = config['oci_url']
+
+    def token(self):
+        if self.leg == 'nfs':
+            return 'unused:nfs'
+        if self.leg == 's3':
+            return f"{self.config['s3_access_key']}:{self.config['s3_secret_key']}"
+        return f"{self.config['oci_user']}:{self.config['oci_password']}"
+
+    def uploader(self, jobd):
+        """A harness Uploader bound to this context's persistent runtime and state."""
+        uploader = Uploader.__new__(Uploader)
+        uploader.root = self.work
+        uploader.runtime = self.runtime
+        uploader.state = self.state
+        uploader.socket = self.runtime / 'uploader.sock'
+        uploader.log = self.log
+        uploader.jobd = jobd
+        uploader.mock = DestDir(self.destination, self.config.get('s3_endpoint')
+                                if self.leg == 's3' else None)
+        uploader.proc = None
+        uploader.omit_endpoint = self.leg != 's3'
         uploader.omit_chunk_bytes = True
         uploader.start(extra_args=['--chunk-bytes', str(CHUNK_BYTES)])
-        # one object: the fixture itself, opened directly, with its recorded digest
+        return uploader
+
+    def checkpoint_files(self):
+        """Progress records the uploader durably wrote for this delivery."""
+        found = []
+        for name in os.listdir(self.state):
+            if name.startswith(('.tmp-',)):
+                continue
+            path = self.state / name
+            if path.is_dir():
+                for inner in os.listdir(path):
+                    if inner.endswith('.json'):
+                        found.append(path / inner)
+        return found
+
+
+def attempt(ctx, digest, fixture_stat, *, kill_on_progress=False):
+    """One handoff attempt through a fresh uploader process on the persistent state.
+
+    kill_on_progress: SIGKILL the uploader once its checkpoint directory holds a
+    durable progress record for the original (observed, not timed). Returns
+    (finished_message_or_None, killed_after_bytes).
+    """
+    config = ctx.config
+    jobd = MockJobd(ctx.work / f'jobd-{time.time_ns()}.sock', 'f' * 64,
+                    int(time.time()) + 4 * 3600)
+    uploader = ctx.uploader(jobd)
+    try:
         handle = open(config['fixture'], 'rb')
         rows = [{'name': 'original/0000', 'title': 'bulk-qual-fixture',
-                'bytes': fixture_stat.st_size, 'sha256': digest}]
-        receipt = json.dumps({'format': 'portstamp-receipt-fixture/1', 'job': job,
-                              'detail': f'bulk qualification {leg} leg job {job}'}, separators=(',', ':')).encode()
+                 'bytes': fixture_stat.st_size, 'sha256': digest}]
+        receipt = json.dumps({'format': 'portstamp-receipt-fixture/1', 'job': ctx.job,
+                              'detail': f'bulk qualification {ctx.leg} leg job {ctx.job}'},
+                             separators=(',', ':')).encode()
         expires = int(time.time()) + 3600
-        job = job or JOB_BASE
         jobd.manifest_sha256 = 'f' * 64
         jobd.expires_unix = expires
         created, name = tempfile.mkstemp(prefix='bulk-receipt-')
@@ -133,13 +182,14 @@ def leg_upload(leg, config, digest, fixture_stat, *, kill_at_secs=None, label='u
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         connection.settimeout(3600)
         connection.connect(os.fspath(uploader.socket))
+        killed_bytes = None
         try:
-            header = {'job': job, 'request_id': 'e' * 64, 'job_request': 'bulk-qual',
-                      'capability': 'a' * 64, 'destination': destination,
+            header = {'job': ctx.job, 'request_id': 'e' * 64, 'job_request': 'bulk-qual',
+                      'capability': 'a' * 64, 'destination': ctx.destination,
                       'expires_unix': expires, 'manifest_sha256': 'f' * 64,
                       'receipt_sha256': sha256(receipt), 'receipt_bytes': len(receipt),
                       'policy_id': 'bulk-qual', 'approver_key_sha256': 'b' * 64,
-                      'token': token, 'original_count': 1}
+                      'token': ctx.token(), 'original_count': 1}
             send_frame(connection, {'Header': header})
             send_frame(connection, {'Receipt': {'bytes': len(receipt), 'sha256': sha256(receipt)}},
                        [receipt_handle.fileno()])
@@ -147,18 +197,40 @@ def leg_upload(leg, config, digest, fixture_stat, *, kill_at_secs=None, label='u
             send_frame(connection, {'End': None})
             accepted = receive_frame(connection)
             assert 'Accepted' in accepted, accepted
-            if kill_at_secs is not None:
-                # Kill mid-transfer only when the upload is big enough that the moment is
-                # inside the payload write; a small fixture completes before the timer and
-                # the follow-up attempt then exercises manifest reconciliation instead.
-                deadline = time.time() + kill_at_secs
-                while time.time() < deadline:
-                    if uploader.proc.poll() is not None:
-                        break
-                    time.sleep(0.05)
-                if uploader.proc.poll() is None:
-                    uploader.proc.send_signal(signal.SIGKILL)
-                return None, uploader
+            if kill_on_progress:
+                # Kill only after the checkpoint durably records partial progress of the
+                # payload: the observed record, not a timer, decides the moment.
+                def durable_progress():
+                    for record in ctx.checkpoint_files():
+                        # only the original's progress counts: the receipt's own record
+                        # appears first and is not payload progress
+                        try:
+                            progress = json.loads(record.read_text())
+                        except (OSError, ValueError):
+                            continue
+                        payload = progress.get('NfsProgress') or progress.get('S3Progress') \
+                            or progress.get('UploadProgress') or progress
+                        if not isinstance(payload, dict):
+                            continue
+                        location = payload.get('location', '')
+                        if digest not in location and digest not in record.name:
+                            continue
+                        done = payload.get('bytes') or payload.get('done')
+                        if isinstance(done, int) and done > 0:
+                            # The first durable record for the ORIGINAL decides the kill
+                            # moment. When the write finishes between two observations the
+                            # record shows the full size and the kill lands between the
+                            # payload write and the manifest commit — still a genuine
+                            # interruption the restart must reconcile. killed_fraction
+                            # records which case happened.
+                            return done
+                        if isinstance(done, list) and done:
+                            return len(done)
+                    return None
+                killed_bytes = poll(durable_progress, timeout=600, interval=CHECKPOINT_POLL)
+                uploader.proc.send_signal(signal.SIGKILL)
+                uploader.proc.wait(timeout=10)
+                return None, killed_bytes
             finished = receive_frame(connection)
             assert list(finished) == ['Finished'], finished
             send_frame(connection, {'Recorded': None})
@@ -168,29 +240,31 @@ def leg_upload(leg, config, digest, fixture_stat, *, kill_at_secs=None, label='u
                     pass
             except (TimeoutError, OSError):
                 pass
-            return finished['Finished'], uploader
+            return finished['Finished'], None
         finally:
             connection.close()
             receipt_handle.close()
             handle.close()
-            uploader.kill()
-            jobd.close()
             Path(name).unlink(missing_ok=True)
+    finally:
+        uploader.kill()
+        jobd.close()
 
 
-def readback_file(path, expected_digest, expected_size):
-    """Consumer-side full readback and hash of a delivered file."""
+def readback_file(path, expected_digest, expected_size, opener=None):
+    """Consumer-side full readback and hash of a delivered object."""
     h = hashlib.sha256()
     size = 0
     t0 = time.time()
-    with open(path, 'rb', buffering=0) as f:
+    stream = opener(path) if opener else open(path, 'rb', buffering=0)
+    with stream as f:
         while True:
             block = f.read(8 * MIB)
             if not block:
                 break
             h.update(block)
             size += len(block)
-    return {'phase': 'readback', 'path': str(path), 'bytes': size,
+    return {'phase': 'readback', 'bytes': size,
             'sha256': h.hexdigest(), 'matches': h.hexdigest() == expected_digest,
             'size_matches': size == expected_size, 'secs': round(time.time() - t0, 1)}
 
@@ -199,48 +273,150 @@ def run_leg(leg, config):
     emit.leg = leg
     fixture_stat = os.stat(config['fixture'])
     digest = fixture_digest(config)
-    # phase 1: full upload (timed)
+    # phase 1: full upload of its own job (timed)
+    ctx = LegContext(leg, config, JOB + 10)
     t0 = time.time()
-    finished, _ = leg_upload(leg, config, digest, fixture_stat, job=JOB_BASE + 10)
+    finished, _ = attempt(ctx, digest, fixture_stat)
     upload_secs = time.time() - t0
-    emit({'phase': 'upload', 'bytes': fixture_stat.st_size,
+    emit({'phase': 'upload', 'bytes': fixture_stat.st_size, 'chunk_bytes': CHUNK_BYTES,
           'secs': round(upload_secs, 1),
           'mib_per_s': round(fixture_stat.st_size / MIB / upload_secs, 1),
           'terminal_digest': finished['digest']})
-    # phase 2: kill mid-upload and resume — one job, killed partway, then completed
-    kill_at = min(max(upload_secs / 4, 2), 600)
-    leg_upload(leg, config, digest, fixture_stat,
-               kill_at_secs=kill_at, label='kill', job=JOB_BASE + 11)
+    readback(leg, config, JOB + 10, digest, fixture_stat, finished)
+    # phase 2: one delivery, killed on observed durable progress, resumed to completion
+    ctx = LegContext(leg, config, JOB + 11)
+    _, killed_bytes = attempt(ctx, digest, fixture_stat, kill_on_progress=True)
     t0 = time.time()
-    resumed, _ = leg_upload(leg, config, digest, fixture_stat,
-                             label='resume', job=JOB_BASE + 11)
+    resumed, _ = attempt(ctx, digest, fixture_stat)
     resume_secs = time.time() - t0
     assert resumed['digest'] is not None, resumed
-    emit({'phase': 'resume', 'kill_after_secs': round(kill_at, 1),
+    emit({'phase': 'resume', 'killed_after_bytes': killed_bytes,
+          'killed_fraction': round(killed_bytes / fixture_stat.st_size, 4),
           'secs': round(resume_secs, 1),
-          'terminal_digest': resumed['digest'],
-          'killed_mid_transfer': upload_secs > kill_at})
-    # phase 3 (nfs only here; s3/oci readback needs their own clients): consumer readback
+          'terminal_digest': resumed['digest']})
+    readback(leg, config, JOB + 11, digest, fixture_stat, resumed)
+
+
+def readback(leg, config, job, digest, fixture_stat, finished):
+    """Consumer-side verification of the delivered bytes, per backend."""
     if leg == 'nfs':
-        manifest = json.loads((Path(config['nfs_root']) / leg /
-                               f'job-{JOB_BASE + 10}' / 'manifest.json').read_text())
-        obj = manifest['files'][0]
         leg_dir = Path(config['nfs_root']) / leg
-        row = readback_file(leg_dir / obj['key'], digest, fixture_stat.st_size)
+        manifest = json.loads((leg_dir / f'job-{job}' / 'manifest.json').read_text())
+        row = readback_file(leg_dir / manifest['files'][0]['key'],
+                            digest, fixture_stat.st_size)
         row['manifest_names'] = [f['key'] for f in manifest['files']]
-        emit(row)
-        assert row['matches'] and row['size_matches'], row
-    return finished, digest, fixture_stat
+    elif leg == 's3':
+        row = s3_readback(config, job, digest, fixture_stat)
+    else:
+        row = oci_readback(config, job, digest, fixture_stat, finished)
+    emit(row)
+    assert row['matches'] and row['size_matches'], row
+
+
+def s3_signed_get(config, key):
+    """A presigned-free SigV4 GET for readback, mirroring tests/s3-real.py."""
+    import urllib.error
+    endpoint = config['s3_endpoint'].rstrip('/')
+    host = urllib.parse.urlparse(endpoint).netloc
+    ak, sk = config['s3_access_key'], config['s3_secret_key']
+    t = datetime.datetime.now(datetime.timezone.utc)
+    amzdate = t.strftime('%Y%m%dT%H%M%SZ'); datestamp = t.strftime('%Y%m%d')
+    payload_hash = hashlib.sha256(b'').hexdigest()
+    headers = {'host': host, 'x-amz-content-sha256': payload_hash, 'x-amz-date': amzdate}
+    signed = sorted(headers.items())
+    canonical = ''.join(f'{k}:{v}\n' for k, v in signed)
+    signed_headers = ';'.join(k for k, _ in signed)
+    request = '\n'.join(['GET', f'/{config["s3_bucket"]}/{key}', '', canonical,
+                        signed_headers, payload_hash])
+    scope = f'{datestamp}/{REGION}/s3/aws4_request'
+    string = '\n'.join(['AWS4-HMAC-SHA256', amzdate, scope,
+                        hashlib.sha256(request.encode()).hexdigest()])
+    def der(key_, msg): return hmac.new(key_, msg.encode(), hashlib.sha256).digest()
+    k = der(der(der(der(('AWS4' + sk).encode(), datestamp), REGION), 's3'), 'aws4_request')
+    sig = hmac.new(k, string.encode(), hashlib.sha256).hexdigest()
+    req = urllib.request.Request(f'{endpoint}/{config["s3_bucket"]}/{key}', method='GET')
+    req.add_header('Authorization', f'AWS4-HMAC-SHA256 Credential={ak}/{scope}, '
+                                    f'SignedHeaders={signed_headers}, Signature={sig}')
+    for k2, v in headers.items():
+        if k2 != 'host':
+            req.add_header(k2, v)
+    return req
+
+
+def s3_readback(config, job, digest, fixture_stat):
+    """GET the object at its final content-addressed key and hash the whole body."""
+    # the manifest names the final key; fetch it first
+    import urllib.error
+    manifest_key = f's3/job-{job}/manifest.json'
+    req = s3_signed_get(config, manifest_key)
+    with urllib.request.urlopen(req, timeout=60) as r:
+        manifest = json.loads(r.read())
+    object_key = manifest['files'][0]['key']
+
+    # stream the body through the hashing reader
+    h = hashlib.sha256()
+    size = 0
+    t0 = time.time()
+    with urllib.request.urlopen(s3_signed_get(config, object_key), timeout=600) as r:
+        while True:
+            block = r.read(8 * MIB)
+            if not block:
+                break
+            h.update(block)
+            size += len(block)
+    return {'phase': 'readback', 'bytes': size, 'sha256': h.hexdigest(),
+            'matches': h.hexdigest() == digest,
+            'size_matches': size == fixture_stat.st_size,
+            'secs': round(time.time() - t0, 1),
+            'manifest_names': [f['key'] for f in manifest['files']]}
+
+
+def oci_readback(config, job, digest, fixture_stat, finished):
+    """OCI readback: GET the committed manifest, then stream the bound blob layer."""
+    import urllib.request
+    endpoint = config['oci_url']
+    parsed = urllib.parse.urlparse(endpoint)
+    host = parsed.netloc
+    repository = parsed.path.lstrip('/')
+    auth = base64.b64encode(f"{config['oci_user']}:{config['oci_password']}"
+                            .encode()).decode()
+    base = (f"{parsed.scheme}://{host}/v2/{repository}").rstrip('/')
+    accept = 'application/vnd.oci.image.manifest.v1+json'
+    # The terminal digest names the committed manifest; fetch it to find the layer
+    manifest_digest = finished['digest']
+    req = urllib.request.Request(f'{base}/manifests/{manifest_digest}',
+                                 headers={'Accept': accept,
+                                          'Authorization': f'Basic {auth}'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        manifest = json.loads(r.read())
+    layer = manifest['layers'][0]
+    h = hashlib.sha256()
+    size = 0
+    t0 = time.time()
+    req = urllib.request.Request(
+        f'{base}/blobs/{layer["digest"]}',
+        headers={'Authorization': f'Basic {auth}'})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        while True:
+            block = r.read(8 * MIB)
+            if not block:
+                break
+            h.update(block)
+            size += len(block)
+    return {'phase': 'readback', 'bytes': size, 'sha256': h.hexdigest(),
+            'matches': h.hexdigest() == digest,
+            'size_matches': size == fixture_stat.st_size,
+            'secs': round(time.time() - t0, 1),
+            'layer_digest': layer['digest']}
 
 
 def main():
     legs = sys.argv[1:] or ['nfs', 's3', 'oci']
     config = load_config(legs)
-    results = {}
     for leg in legs:
-        results[leg] = run_leg(leg, config)
+        run_leg(leg, config)
     print(json.dumps({'format': 'portstamp-bulk-qual/1', 'legs': sorted(legs),
-                      'job': JOB_BASE, 'status': 'legs-complete'}), flush=True)
+                      'job': JOB, 'status': 'legs-complete'}), flush=True)
 
 
 if __name__ == '__main__':
