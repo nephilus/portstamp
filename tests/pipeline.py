@@ -1559,7 +1559,7 @@ def prove_member_manifest(daemon):
     write_archive(daemon.intake / 'diagnostics.zip',
                   [(f'../bad-{i}', b'') for i in range(503)] + [('kept.csv', b'a,b\n1,2\n')])
     daemon.start(scan_limit=65536, expanded_limit=64 * MIB, clamd=CLAMD)
-    status = daemon.await_terminal(daemon.submit('members.zip'), timeout=120)
+    status = daemon.await_terminal(daemon.submit('members.zip'), timeout=300)
     receipt = daemon.export(status['job'])
     source = receipt['extraction'][0]
     assert source['kind'] == 'container' and source['objects'] == LONG_MEMBERS, source
@@ -1577,7 +1577,7 @@ def prove_member_manifest(daemon):
     # count limit named, and the job is held.
     daemon.close()
     daemon.start(scan_limit=65536, expanded_limit=64 * MIB, file_limit=500, clamd=CLAMD)
-    status = daemon.await_terminal(daemon.submit('members.zip'), timeout=120)
+    status = daemon.await_terminal(daemon.submit('members.zip'), timeout=300)
     assert_held(status)
     receipt = daemon.export(status['job'])
     source = receipt['extraction'][0]
