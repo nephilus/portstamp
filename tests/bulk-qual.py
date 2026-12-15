@@ -227,19 +227,32 @@ def attempt(ctx, digest, fixture_stat, *, kill_on_progress=False):
                         if not isinstance(done, (int, list)) or not done:
                             done = payload.get('bytes')
                         if isinstance(done, int) and done > 0:
-                            # The first durable record for the ORIGINAL decides the kill
-                            # moment. When the write finishes between two observations the
-                            # record shows the full size and the kill lands between the
-                            # payload write and the manifest commit — still a genuine
-                            # interruption the restart must reconcile. killed_fraction
-                            # records which case happened.
+                            # Only PARTIAL progress counts: a full-size record proves
+                            # the payload write already finished, so a kill then would
+                            # not interrupt the delivery. (NFS writes `bytes: size` —
+                            # the total — from the first chunk sync, so the fallback
+                            # to that field below is exactly why the total is
+                            # rejected here.)
+                            if done >= fixture_stat.st_size:
+                                return None
                             return done
                         if isinstance(done, list) and done:
                             return len(done)
                     return None
                 killed_bytes = poll(durable_progress, timeout=3600, interval=CHECKPOINT_POLL)
+                # A full-progress record must fail the run, not emit a resume row: an
+                # "interruption" that killed an already-finished delivery is a false
+                # gate. (A slower watcher would simply have watched the whole upload.)
+                assert killed_bytes is not None, (
+                    'kill gate never observed PARTIAL progress for the original: '
+                    'no interruption happened')
                 uploader.proc.send_signal(signal.SIGKILL)
-                uploader.proc.wait(timeout=10)
+                exit_status = uploader.proc.wait(timeout=10)
+                # send_signal() silently skips an already-exited child; only the exit
+                # status proves the SIGKILL landed on a live process.
+                assert exit_status == -signal.SIGKILL, (
+                    f'uploader exited with {exit_status} before the kill landed; '
+                    'no interruption happened')
                 return None, killed_bytes
             finished = receive_frame(connection)
             assert list(finished) == ['Finished'], finished
