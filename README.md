@@ -46,20 +46,24 @@ raise the registry's maximum blob size.
 
 **Bulk transport qualification (2026-12-16, aorus1, disposable endpoints).** Each of the
 three transports delivered one **400 GiB** non-sparse original (a single multi-hundred-GB
-object — the bulk-lane worst case), survived a SIGKILL mid-delivery with a checkpoint
-resume, and passed a consumer-side full readback verifying the whole-file SHA-256:
+object — the bulk-lane worst case), was SIGKILLed during the delivery run and recovered
+by checkpoint resume, and passed a consumer-side full readback verifying the whole-file
+SHA-256. S3 and OCI kills are recorded mid-delivery from durable checkpoint counters; the
+NFS kill's offset and phase were not recorded (see table):
 
 | Transport | Endpoint | Upload | Kill point | Resume | Readback |
 |---|---|---|---|---|---|
-| NFS (directory) | loopback NFSv3 export | 30:45 (222 MiB/s) | not recorded (the watcher read the record's total, so the kill landed after the payload write); restart and readback were verified | reconciled from checkpoint, 30:47 | 8:58, digest verified |
+| NFS (directory) | loopback NFSv3 export | 30:45 (222 MiB/s) | not recorded — the watcher matched the checkpoint record's total-bytes field, which is present from the first chunk sync, so neither offset nor phase is evidenced; the restart's 30:47 (≈ the 30:45 upload) indicates the payload was re-delivered from scratch | re-delivered, 30:47 | 8:58, digest verified |
 | S3 (multipart) | SeaweedFS gateway, loopback | 34:12 (200 MiB/s) | after part 2 of 3200 | resumed from ListParts, 34:28 | 4:42, digest verified |
 | OCI (registry) | zot, loopback | 24:45 (276 MiB/s) | 256 MiB confirmed of 400 GiB | resumed from blob session, 22:52 | 10:28, digest verified |
 
 The S3 and OCI interruption phases are recorded by the driver from the checkpoint's
-durable progress counters. The NFS kill offset was not recorded for the run above: the
-watcher matched the progress record's total byte count instead of its durable `done`
-counter, so the NFS leg's interruption is evidenced by the restart reconciliation and
-readback, not by a mid-write kill (the driver now reads the durable counter first). The
+durable progress counters. The NFS run's interruption is evidenced only by the restart
+and readback: the watcher matched the progress record's total byte count — a field
+present from the first chunk sync — instead of its durable `done` counter, so neither
+the kill's offset nor its phase is recorded; the restart duration (30:47, ≈ the full
+upload) suggests the payload was re-delivered from scratch (the driver now reads the
+durable counter first). The
 OCI readbacks were performed with ranged GETs (the driver's single full-stream GET hit
 zot's i/o timeout and truncated; a separate operator-run ranged readback of all
 429,496,729,600 bytes verified the digest — the driver now does ranged readback itself).
