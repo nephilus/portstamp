@@ -8,8 +8,9 @@
 //! directory fsync.
 //!
 //! The checkpoint holds one transport's resumable progress: an OCI upload-session location and
-//! its confirmed/submitted offsets, or an S3 multipart upload id, its transport part size and the
-//! part numbers the endpoint reported stored.
+//! its confirmed/submitted offsets, an S3 multipart upload id, its transport part size and the
+//! part numbers the endpoint reported stored, or an NFS object's final location and the bytes
+//! durably written to its resumable part file.
 //! It also holds the exact bounded manifest bytes and digest it was about to commit. It never
 //! holds the destination credential, the capability bearer, payload bytes or a receipt. A
 //! resumable location is itself sensitive, which is why the state directory lives on the
@@ -51,6 +52,9 @@ const MAX_S3_DONE: usize = 65_536;
 /// An S3 multipart upload id is an opaque server token. S3's own ids are far shorter; this bound
 /// keeps a corrupted checkpoint from asking this process to replay an enormous value.
 const MAX_UPLOAD_ID_BYTES: usize = 2048;
+/// An NFS progress record is one destination location, the transport chunk size and two byte
+/// counters, so it needs only the location bound plus room for the numbers.
+const MAX_NFS_PROGRESS_BYTES: usize = MAX_LOCATION_BYTES + 256;
 /// A capability cannot authorize a request after it expires, so its checkpoint is dead once the
 /// expiry plus this grace period has passed. The grace covers a lost confirmation and a retry.
 const RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
@@ -84,6 +88,18 @@ pub struct S3Progress {
     pub done: Vec<u32>,
 }
 
+/// One NFS object's recoverable position: the destination-scoped final object location, the
+/// transport chunk size the part was written with, the whole-object byte size and the bytes
+/// durably written to the hidden part file. The part file itself is deterministic from the
+/// authorization binding and the object digest.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsProgress {
+    pub location: String,
+    pub part_bytes: u64,
+    pub done: u64,
+    pub bytes: u64,
+}
+
 /// The exact OCI manifest bytes whose blobs an earlier attempt verified, plus their digest.
 pub struct ManifestIntent {
     pub digest: String,
@@ -100,6 +116,8 @@ pub struct Checkpoint {
     /// the same request cannot run concurrently even if they bind different manifests.
     _auth_lock: File,
     base: String,
+    /// The authorization binding derived from the request, destination and manifest digest.
+    binding: String,
 }
 
 impl Checkpoint {
@@ -145,11 +163,18 @@ impl Checkpoint {
             _lock: lock,
             _auth_lock: auth_lock,
             base,
+            binding,
         };
         checkpoint.remove_temporary_files();
         checkpoint.record_expiry(header.expires_unix)?;
-        checkpoint.prune_expired(&binding, euid);
+        checkpoint.prune_expired(&checkpoint.binding, euid);
         Ok(checkpoint)
+    }
+
+    /// The authorization binding. It is unique per authorization and safe as a filename
+    /// component, so a transport can scope resumable state to one authorization.
+    pub fn binding(&self) -> &str {
+        &self.binding
     }
 
     /// Returns the recoverable progress for one blob digest, if a valid checkpoint exists.
@@ -211,6 +236,37 @@ impl Checkpoint {
             Ok(()) => sync_dir(self.dir.as_raw_fd()).context("syncing S3 progress removal"),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error).context("removing S3 progress"),
+        }
+    }
+
+    /// Returns the recoverable NFS part position for one object digest, if a valid record exists.
+    pub fn nfs(&self, digest: &str) -> Option<NfsProgress> {
+        let name = nfs_name(digest).ok()?;
+        let bytes = read_file_at(self.dir.as_raw_fd(), &name, MAX_NFS_PROGRESS_BYTES).ok()??;
+        let progress: NfsProgress = serde_json::from_slice(&bytes).ok()?;
+        self.validate_nfs(&progress).ok()?;
+        Some(progress)
+    }
+
+    /// Durably records one NFS object's final location and the bytes written to its part file.
+    pub fn save_nfs(&mut self, digest: &str, progress: &NfsProgress) -> Result<()> {
+        let name = nfs_name(digest)?;
+        self.validate_nfs(progress)?;
+        let bytes = serde_json::to_vec(progress).context("encoding NFS part progress")?;
+        ensure!(
+            bytes.len() <= MAX_NFS_PROGRESS_BYTES,
+            "NFS part progress exceeds the checkpoint limit"
+        );
+        self.write_atomic(&name, &bytes)
+    }
+
+    /// Drops one NFS object's part progress once its record is unusable.
+    pub fn clear_nfs(&mut self, digest: &str) -> Result<()> {
+        let name = nfs_name(digest)?;
+        match unlink_at(self.dir.as_raw_fd(), &name) {
+            Ok(()) => sync_dir(self.dir.as_raw_fd()).context("syncing NFS progress removal"),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("removing NFS progress"),
         }
     }
 
@@ -293,7 +349,11 @@ impl Checkpoint {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if name == RETAINED_MANIFEST || is_blob_name(name) || is_s3_name(name) {
+            if name == RETAINED_MANIFEST
+                || is_blob_name(name)
+                || is_s3_name(name)
+                || is_nfs_name(name)
+            {
                 match std::fs::remove_file(entry.path()) {
                     Ok(()) => removed = true,
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -329,6 +389,34 @@ impl Checkpoint {
         ensure!(
             progress.confirmed <= progress.submitted,
             "the checkpoint confirms more bytes than were submitted"
+        );
+        Ok(())
+    }
+
+    fn validate_nfs(&self, progress: &NfsProgress) -> Result<()> {
+        ensure!(
+            !progress.location.is_empty()
+                && progress.location.len() <= MAX_LOCATION_BYTES
+                && !progress.location.chars().any(char::is_control)
+                && progress.location == progress.location.trim(),
+            "the checkpoint NFS object location is not bounded"
+        );
+        ensure!(
+            progress.location.starts_with(&self.base)
+                && progress
+                    .location
+                    .as_bytes()
+                    .get(self.base.len())
+                    .is_some_and(|byte| *byte == b'/'),
+            "the checkpoint NFS object location is outside the bound destination"
+        );
+        ensure!(
+            progress.part_bytes > 0 && progress.part_bytes <= crate::options::MAX_CHUNK_BYTES,
+            "the checkpoint NFS part size is not bounded"
+        );
+        ensure!(
+            progress.done <= progress.bytes,
+            "the checkpoint NFS progress exceeds the object size"
         );
         Ok(())
     }
@@ -686,6 +774,25 @@ fn s3_name(digest: &str) -> Result<String> {
     Ok(format!("s3-{hex}.json"))
 }
 
+fn nfs_name(digest: &str) -> Result<String> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .context("an NFS object digest is not a sha256 digest")?;
+    ensure!(
+        is_lower_hex(hex, 64),
+        "an NFS object digest is not a sha256 digest"
+    );
+    Ok(format!("nfs-{hex}.json"))
+}
+
+fn is_nfs_name(name: &str) -> bool {
+    name.is_ascii()
+        && name.len() == "nfs-".len() + 64 + ".json".len()
+        && name.starts_with("nfs-")
+        && name.ends_with(".json")
+        && is_lower_hex(&name["nfs-".len()..name.len() - ".json".len()], 64)
+}
+
 fn is_s3_name(name: &str) -> bool {
     name.is_ascii()
         && name.len() == "s3-".len() + 64 + ".json".len()
@@ -960,6 +1067,67 @@ mod tests {
         checkpoint.save_s3(&digest, &progress).expect("save again");
         checkpoint.delivered().expect("delivered");
         assert!(checkpoint.s3(&digest).is_none());
+    }
+
+    #[test]
+    fn nfs_part_progress_stays_inside_the_bound_destination() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = temp.path().join("state");
+        let mut header = header();
+        header.destination = "nfs:///var/lib/portstamp/releases".into();
+        let mut checkpoint = Checkpoint::open(&state, &header).expect("open");
+        let digest = format!("sha256:{}", "3".repeat(64));
+        let progress = NfsProgress {
+            location: "nfs:///var/lib/portstamp/releases/job-1/objects/sha256/aa".into(),
+            part_bytes: 1024,
+            done: 2048,
+            bytes: 4096,
+        };
+        checkpoint.save_nfs(&digest, &progress).expect("save");
+        let read = checkpoint.nfs(&digest).expect("progress");
+        assert_eq!(read.location, progress.location);
+        assert_eq!(read.part_bytes, progress.part_bytes);
+        assert_eq!(read.done, progress.done);
+        assert_eq!(read.bytes, progress.bytes);
+        for outside in [
+            NfsProgress {
+                location: "nfs:///var/lib/portstamp/other/job-1/objects/sha256/aa".into(),
+                part_bytes: 1024,
+                done: 2048,
+                bytes: 4096,
+            },
+            NfsProgress {
+                location: "nfs:///var/lib/portstamp/releases-elsewhere/job-1".into(),
+                part_bytes: 1024,
+                done: 2048,
+                bytes: 4096,
+            },
+            NfsProgress {
+                location: "nfs:///var/lib/portstamp/releases/job-1/objects/sha256/aa".into(),
+                part_bytes: 0,
+                done: 2048,
+                bytes: 4096,
+            },
+            NfsProgress {
+                location: "nfs:///var/lib/portstamp/releases/job-1/objects/sha256/aa".into(),
+                part_bytes: crate::options::MAX_CHUNK_BYTES + 1,
+                done: 2048,
+                bytes: 4096,
+            },
+            NfsProgress {
+                location: "nfs:///var/lib/portstamp/releases/job-1/objects/sha256/aa".into(),
+                part_bytes: 1024,
+                done: 4097,
+                bytes: 4096,
+            },
+        ] {
+            assert!(checkpoint.save_nfs(&digest, &outside).is_err());
+        }
+        checkpoint.clear_nfs(&digest).expect("clear");
+        assert!(checkpoint.nfs(&digest).is_none());
+        checkpoint.save_nfs(&digest, &progress).expect("save again");
+        checkpoint.delivered().expect("delivered");
+        assert!(checkpoint.nfs(&digest).is_none());
     }
 
     #[test]

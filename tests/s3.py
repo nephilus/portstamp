@@ -776,7 +776,7 @@ def delivery_files(files):
 
 
 def handoff(uploader, files, *, token=TOKEN, timeout=120, job=JOB, destination=None,
-            receipt=None, receipt_sha256=None, file_sha256=None):
+            receipt=None, receipt_sha256=None, file_sha256=None, acknowledge=True):
     """Sends one delivery handoff and returns the terminal Finished message."""
     destination = destination or uploader.mock.destination
     if receipt is None:
@@ -830,15 +830,16 @@ def handoff(uploader, files, *, token=TOKEN, timeout=120, job=JOB, destination=N
         assert 'Accepted' in accepted, accepted
         finished = receive_frame(connection)
         assert list(finished) == ['Finished'], finished
-        send_frame(connection, {'Recorded': None})
-        # The uploader clears the checkpoint after jobd's durable recording. Wait for its end of
-        # the connection so a provenance check does not race that cleanup.
-        connection.settimeout(5)
-        try:
-            while connection.recv(1024):
+        if acknowledge:
+            send_frame(connection, {'Recorded': None})
+            # The uploader clears the checkpoint after jobd's durable recording. Wait for its
+            # end of the connection so a provenance check does not race that cleanup.
+            connection.settimeout(5)
+            try:
+                while connection.recv(1024):
+                    pass
+            except (TimeoutError, OSError):
                 pass
-        except (TimeoutError, OSError):
-            pass
         return finished['Finished']
     finally:
         connection.close()

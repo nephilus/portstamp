@@ -32,9 +32,9 @@ pub struct Options {
     /// socket directory.
     #[arg(long, value_name = "PATH")]
     pub state_dir: Option<PathBuf>,
-    /// Maximum payload bytes in one registry PATCH/PUT request and the part size of an S3
-    /// multipart upload. This bounds transport requests; it does not change how the scanner
-    /// chunks files.
+    /// Maximum payload bytes in one registry PATCH/PUT request, the part size of an S3
+    /// multipart upload and the write chunk of an NFS object file. This bounds transport
+    /// requests; it does not change how the scanner chunks files.
     #[arg(long, value_name = "BYTES", default_value_t = MAX_CHUNK_BYTES)]
     pub chunk_bytes: u64,
     /// An additional origin allowed to issue registry bearer tokens. The destination origin is

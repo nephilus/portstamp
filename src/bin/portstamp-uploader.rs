@@ -8,6 +8,8 @@ mod deliver;
 mod destination;
 #[path = "uploader/jobd_client.rs"]
 mod jobd_client;
+#[path = "uploader/nfs.rs"]
+mod nfs;
 #[path = "uploader/options.rs"]
 mod options;
 #[path = "uploader/registry.rs"]

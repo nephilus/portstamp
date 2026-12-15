@@ -98,6 +98,11 @@ pub fn open<'a>(
             text, job, credential, config, guard,
         )?));
     }
+    if text.starts_with(crate::nfs::NFS_SCHEME) {
+        return Ok(Box::new(crate::nfs::NfsTransport::connect(
+            text, job, credential, config, guard,
+        )?));
+    }
     let scheme: String = text
         .split_once("://")
         .map_or(text, |(scheme, _)| scheme)
@@ -120,6 +125,9 @@ pub fn destination_base(text: &str) -> Result<String> {
     }
     if text.starts_with(crate::s3::S3_SCHEME) {
         return crate::s3::S3Destination::parse(text).map(|destination| destination.base());
+    }
+    if text.starts_with(crate::nfs::NFS_SCHEME) {
+        return crate::nfs::NfsDestination::parse(text).map(|destination| destination.base);
     }
     let (scheme, rest) = text
         .split_once("://")
