@@ -219,7 +219,13 @@ def attempt(ctx, digest, fixture_stat, *, kill_on_progress=False):
                             continue
                         # NFS and S3 record a byte count or done-part list; an OCI blob
                         # session records confirmed/submitted byte counts instead.
-                        done = payload.get('bytes') or payload.get('done') or payload.get('confirmed')
+                        # Durable progress first: NFS records done bytes, S3 a done-part
+                        # list, an OCI session its confirmed byte count. A record's
+                        # total `bytes` field says the write FINISHED, not where it
+                        # is; using it as the kill trigger fires only after completion.
+                        done = payload.get('done') or payload.get('confirmed')
+                        if not isinstance(done, (int, list)) or not done:
+                            done = payload.get('bytes')
                         if isinstance(done, int) and done > 0:
                             # The first durable record for the ORIGINAL decides the kill
                             # moment. When the write finishes between two observations the
@@ -486,19 +492,27 @@ def oci_readback(config, job, digest, fixture_stat, finished):
     with urllib.request.urlopen(req, timeout=60) as r:
         manifest = json.loads(r.read())
     layer = manifest['layers'][0]
+    # A full-stream blob GET can hit the endpoint's write i/o timeout against a hashing
+    # consumer (zot cuts mid-body); ranged requests carry the same bytes without it.
     h = hashlib.sha256()
     size = 0
     t0 = time.time()
-    req = urllib.request.Request(
-        f'{base}/blobs/{layer["digest"]}',
-        headers={'Authorization': f'Basic {auth}'})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        while True:
-            block = r.read(8 * MIB)
-            if not block:
-                break
-            h.update(block)
-            size += len(block)
+    pos = 0
+    range_bytes = 4 * 1024 ** 3
+    while pos < fixture_stat.st_size:
+        end = min(pos + range_bytes, fixture_stat.st_size) - 1
+        req = urllib.request.Request(
+            f'{base}/blobs/{layer["digest"]}',
+            headers={'Authorization': f'Basic {auth}',
+                     'Range': f'bytes={pos}-{end}'})
+        with urllib.request.urlopen(req, timeout=600) as r:
+            while True:
+                block = r.read(64 * MIB)
+                if not block:
+                    break
+                h.update(block)
+                size += len(block)
+        pos = end + 1
     return {'phase': 'readback', 'bytes': size, 'sha256': h.hexdigest(),
             'matches': h.hexdigest() == digest,
             'size_matches': size == fixture_stat.st_size,

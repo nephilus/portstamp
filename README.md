@@ -51,9 +51,18 @@ resume, and passed a consumer-side full readback verifying the whole-file SHA-25
 
 | Transport | Endpoint | Upload | Kill point | Resume | Readback |
 |---|---|---|---|---|---|
-| NFS (directory) | loopback NFSv3 export | 30:45 (222 MiB/s) | after write, before manifest commit | reconciled, 30:47 | 8:58, digest verified |
+| NFS (directory) | loopback NFSv3 export | 30:45 (222 MiB/s) | not recorded (the watcher read the record's total, so the kill landed after the payload write); restart and readback were verified | reconciled from checkpoint, 30:47 | 8:58, digest verified |
 | S3 (multipart) | SeaweedFS gateway, loopback | 34:12 (200 MiB/s) | after part 2 of 3200 | resumed from ListParts, 34:28 | 4:42, digest verified |
-| OCI (registry) | zot, loopback | 24:45 (276 MiB/s) | 256 MiB confirmed of 400 GiB | resumed from blob session, 22:52 | ranged readback 10:28, digest verified |
+| OCI (registry) | zot, loopback | 24:45 (276 MiB/s) | 256 MiB confirmed of 400 GiB | resumed from blob session, 22:52 | 10:28, digest verified |
+
+The S3 and OCI interruption phases are recorded by the driver from the checkpoint's
+durable progress counters. The NFS kill offset was not recorded for the run above: the
+watcher matched the progress record's total byte count instead of its durable `done`
+counter, so the NFS leg's interruption is evidenced by the restart reconciliation and
+readback, not by a mid-write kill (the driver now reads the durable counter first). The
+OCI readbacks were performed with ranged GETs (the driver's single full-stream GET hit
+zot's i/o timeout and truncated; a separate operator-run ranged readback of all
+429,496,729,600 bytes verified the digest — the driver now does ranged readback itself).
 
 Two endpoint realities this qualification surfaced and the adapter now handles: SeaweedFS
 emits quoted ETags in ListParts as numeric XML character references (`&#34;`), which the
