@@ -75,7 +75,15 @@ blob GET cuts off against a slow consumer at its i/o timeout, so consumer readba
 huge blobs uses ranged requests. These are disposable loopback endpoints, not the pilot
 production targets: the batch scales (4–40 TB, many originals per batch) and the
 production Nexus remain unqualified until the same run is repeated against them.
-NFS-first stands for the pilot; all three transports are qualified at single-object scale.
+All three transports are qualified at single-object scale. NFS-first was chosen for
+pilot egress simplicity, but the consumer-side access model points the other way: app
+teams receive Nexus repository access by default, so `oci://` delivery needs no
+per-consumer bootstrap while NFS needs an export, mount, and credential path per team.
+Flipping the operational default to OCI is warranted by that access asymmetry but
+still gated on the unqualified items above: the 400 GiB run repeated against the
+production pilot registry, batch-scale evidence, and the pilot's actual pull client
+tested against a multi-hundred-GB blob (the ranged readback lives in the qualification
+harness, not the shipped uploader — the uploader only pushes; no shipped code pulls).
 
 `oci://` destinations require TLS; `oci+http://` is accepted only for a loopback test registry.
 
