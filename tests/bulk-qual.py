@@ -27,7 +27,7 @@ Credentials/destinations come from a 0600 JSON config (never arguments in logs):
      "oci_url": "oci://host:port/repository", "oci_user": "...", "oci_password": "..."}
 Only the keys a requested leg needs are required.
 """
-import base64, datetime, hashlib, hmac, json, os, signal, socket, struct, sys, tempfile, time
+import base64, datetime, hashlib, hmac, json, os, shutil, signal, socket, struct, sys, tempfile, time
 import urllib.parse, urllib.request
 from pathlib import Path
 
@@ -283,6 +283,9 @@ def run_leg(leg, config):
           'mib_per_s': round(fixture_stat.st_size / MIB / upload_secs, 1),
           'terminal_digest': finished['digest']})
     readback(leg, config, JOB + 10, digest, fixture_stat, finished)
+    # The verified baseline copy is removed before the interruption leg: the disk holds
+    # one 400 GiB destination copy at a time. The evidence rows above already record it.
+    cleanup_delivery(leg, config, JOB + 10)
     # phase 2: one delivery, killed on observed durable progress, resumed to completion
     ctx = LegContext(leg, config, JOB + 11)
     _, killed_bytes = attempt(ctx, digest, fixture_stat, kill_on_progress=True)
@@ -295,6 +298,17 @@ def run_leg(leg, config):
           'secs': round(resume_secs, 1),
           'terminal_digest': resumed['digest']})
     readback(leg, config, JOB + 11, digest, fixture_stat, resumed)
+
+
+def cleanup_delivery(leg, config, job):
+    """Removes one delivery's destination copy after its evidence was recorded."""
+    if leg == 'nfs':
+        shutil.rmtree(Path(config['nfs_root']) / leg / f'job-{job}', ignore_errors=True)
+    elif leg == 's3':
+        s3_delete_prefix(config, f'{leg}/job-{job}')
+    else:
+        oci_delete_prefix(config, job)
+    emit({'phase': 'cleanup', 'job': job})
 
 
 def readback(leg, config, job, digest, fixture_stat, finished):
@@ -314,27 +328,41 @@ def readback(leg, config, job, digest, fixture_stat, finished):
 
 
 def s3_signed_get(config, key):
-    """A presigned-free SigV4 GET for readback, mirroring tests/s3-real.py."""
+    """A SigV4-signed GET request object for one key."""
+    return _s3_request(config, 'GET', f'/{config["s3_bucket"]}/{key}', '')
+
+
+def s3_request(config, method, path, query):
+    """One SigV4-signed S3 request; returns (status, body bytes)."""
+    req = _s3_request(config, method, path, query)
     import urllib.error
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def _s3_request(config, method, path, query):
     endpoint = config['s3_endpoint'].rstrip('/')
     host = urllib.parse.urlparse(endpoint).netloc
     ak, sk = config['s3_access_key'], config['s3_secret_key']
-    t = datetime.datetime.now(datetime.timezone.utc)
-    amzdate = t.strftime('%Y%m%dT%H%M%SZ'); datestamp = t.strftime('%Y%m%d')
+    now = datetime.datetime.now(datetime.timezone.utc)
+    amzdate = now.strftime('%Y%m%dT%H%M%SZ'); datestamp = now.strftime('%Y%m%d')
     payload_hash = hashlib.sha256(b'').hexdigest()
     headers = {'host': host, 'x-amz-content-sha256': payload_hash, 'x-amz-date': amzdate}
     signed = sorted(headers.items())
     canonical = ''.join(f'{k}:{v}\n' for k, v in signed)
     signed_headers = ';'.join(k for k, _ in signed)
-    request = '\n'.join(['GET', f'/{config["s3_bucket"]}/{key}', '', canonical,
-                        signed_headers, payload_hash])
+    request = '\n'.join([method, path, query, canonical, signed_headers, payload_hash])
     scope = f'{datestamp}/{REGION}/s3/aws4_request'
     string = '\n'.join(['AWS4-HMAC-SHA256', amzdate, scope,
                         hashlib.sha256(request.encode()).hexdigest()])
     def der(key_, msg): return hmac.new(key_, msg.encode(), hashlib.sha256).digest()
     k = der(der(der(der(('AWS4' + sk).encode(), datestamp), REGION), 's3'), 'aws4_request')
     sig = hmac.new(k, string.encode(), hashlib.sha256).hexdigest()
-    req = urllib.request.Request(f'{endpoint}/{config["s3_bucket"]}/{key}', method='GET')
+    req = urllib.request.Request(f'{endpoint}{path}' + (f'?{query}' if query else ''),
+                                 method=method)
     req.add_header('Authorization', f'AWS4-HMAC-SHA256 Credential={ak}/{scope}, '
                                     f'SignedHeaders={signed_headers}, Signature={sig}')
     for k2, v in headers.items():
@@ -369,6 +397,43 @@ def s3_readback(config, job, digest, fixture_stat):
             'size_matches': size == fixture_stat.st_size,
             'secs': round(time.time() - t0, 1),
             'manifest_names': [f['key'] for f in manifest['files']]}
+
+
+def s3_delete_prefix(config, prefix):
+    """Deletes every object under a prefix (list-versions then delete each key)."""
+    # objects are few (one per original + manifest + receipt); list then delete by key
+    keys = []
+    marker = ''
+    while True:
+        query = f'list-type=2&prefix={urllib.parse.quote(prefix)}'
+        if marker:
+            query += f'&start-after={urllib.parse.quote(marker)}'
+        req = s3_signed_get(config, f'?{query}') if False else None
+        # s3_signed_get builds GET paths; reuse its signer with a query string
+        status, body = s3_request(config, 'GET', '/', query)
+        assert status == 200, (status, body[:200])
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(body)
+        ns = '{http://s3.amazonaws.com/doc/2006-03-01/}'
+        page = [k.text for k in root.findall(f'{ns}Contents/{ns}Key')]
+        keys += page
+        truncated = root.find(f'{ns}IsTruncated')
+        if truncated is not None and truncated.text == 'true' and page:
+            marker = page[-1]
+        else:
+            break
+    for key in keys:
+        status, _ = s3_request(config, 'DELETE', f'/{config["s3_bucket"]}/{key}', '')
+        assert status in (200, 204), (status, key)
+    return len(keys)
+
+
+def oci_delete_prefix(config, job):
+    """zot has no multi-delete API; the qualification's storage dir is host-visible.
+    The OCI leg's evidence is recorded before this runs; the caller empties the zot
+    data directory between legs (or restarts zot with an empty volume)."""
+    shutil.rmtree('/var/tmp/bulk-qual/zot-data', ignore_errors=True)
+    Path('/var/tmp/bulk-qual/zot-data').mkdir(parents=True, exist_ok=True)
 
 
 def oci_readback(config, job, digest, fixture_stat, finished):
