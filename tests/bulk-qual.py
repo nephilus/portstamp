@@ -217,7 +217,9 @@ def attempt(ctx, digest, fixture_stat, *, kill_on_progress=False):
                         location = payload.get('location', '')
                         if digest not in location and digest not in record.name:
                             continue
-                        done = payload.get('bytes') or payload.get('done')
+                        # NFS and S3 record a byte count or done-part list; an OCI blob
+                        # session records confirmed/submitted byte counts instead.
+                        done = payload.get('bytes') or payload.get('done') or payload.get('confirmed')
                         if isinstance(done, int) and done > 0:
                             # The first durable record for the ORIGINAL decides the kill
                             # moment. When the write finishes between two observations the
@@ -468,7 +470,7 @@ def oci_delete_prefix(config, job):
 def oci_readback(config, job, digest, fixture_stat, finished):
     """OCI readback: GET the committed manifest, then stream the bound blob layer."""
     import urllib.request
-    endpoint = config['oci_url']
+    endpoint = config['oci_url'].replace('oci+http://', 'http://').replace('oci://', 'https://')
     parsed = urllib.parse.urlparse(endpoint)
     host = parsed.netloc
     repository = parsed.path.lstrip('/')

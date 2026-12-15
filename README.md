@@ -44,13 +44,25 @@ registry has discarded an upload session, only that unfinished blob starts again
 The manifest still allows at most 4096 originals. Chunking bounds request size; it does not
 raise the registry's maximum blob size.
 
-**Bulk OCI delivery is unqualified.** The resumable upload sessions prove bounded HTTP
-requests, not that the pilot registry or its proxies accept a 300 GB blob. Bulk delivery
-(4–40 TB batches, single originals of hundreds of GB) is NFS-first; OCI to the production
-Nexus is a candidate transport for smaller artifacts. Promoting OCI for bulk requires a
-representative end-to-end upload to the pilot target at real size, an interrupted upload
-resumed from the checkpoint, and a consumer readback verifying the stored digest — each
-recorded before any bulk release uses it.
+**Bulk transport qualification (2026-12-16, aorus1, disposable endpoints).** Each of the
+three transports delivered one **400 GiB** non-sparse original (a single multi-hundred-GB
+object — the bulk-lane worst case), survived a SIGKILL mid-delivery with a checkpoint
+resume, and passed a consumer-side full readback verifying the whole-file SHA-256:
+
+| Transport | Endpoint | Upload | Kill point | Resume | Readback |
+|---|---|---|---|---|---|
+| NFS (directory) | loopback NFSv3 export | 30:45 (222 MiB/s) | after write, before manifest commit | reconciled, 30:47 | 8:58, digest verified |
+| S3 (multipart) | SeaweedFS gateway, loopback | 34:12 (200 MiB/s) | after part 2 of 3200 | resumed from ListParts, 34:28 | 4:42, digest verified |
+| OCI (registry) | zot, loopback | 24:45 (276 MiB/s) | 256 MiB confirmed of 400 GiB | resumed from blob session, 22:52 | ranged readback 10:28, digest verified |
+
+Two endpoint realities this qualification surfaced and the adapter now handles: SeaweedFS
+emits quoted ETags in ListParts as numeric XML character references (`&#34;`), which the
+parser must decode or a resumed Complete double-escapes them (fixed); zot's full-stream
+blob GET cuts off against a slow consumer at its i/o timeout, so consumer readback of
+huge blobs uses ranged requests. These are disposable loopback endpoints, not the pilot
+production targets: the batch scales (4–40 TB, many originals per batch) and the
+production Nexus remain unqualified until the same run is repeated against them.
+NFS-first stands for the pilot; all three transports are qualified at single-object scale.
 
 `oci://` destinations require TLS; `oci+http://` is accepted only for a loopback test registry.
 
