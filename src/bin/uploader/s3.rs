@@ -1814,17 +1814,47 @@ fn xml_unescape(text: &str) -> String {
         ]
         .iter()
         .find_map(|(name, character)| entity.strip_prefix(name).map(|tail| (*character, tail)));
-        match named {
-            Some((character, tail)) => {
-                out.push(character);
-                rest = tail;
-            }
-            // An entity this parser does not know is kept literally, never guessed at.
-            None => {
-                out.push('&');
-                rest = &entity[1..];
-            }
+        if let Some((character, tail)) = named {
+            out.push(character);
+            rest = tail;
+            continue;
         }
+        // A numeric character reference like &#34; for a quote: S3 implementations may emit
+        // these for an ETag inside a ListParts response, and keeping them literally would
+        // double-escape the value when it is echoed into a CompleteMultipartUpload document.
+        if let Some(rest_entity) = entity.strip_prefix("&#") {
+            let (digits, semicolon) = match rest_entity.find(';') {
+                Some(end) => (&rest_entity[..end], &rest_entity[end + 1..]),
+                None => {
+                    out.push('&');
+                    rest = &entity[1..];
+                    continue;
+                }
+            };
+            let code = if let Some(hex) = digits
+                .strip_prefix('x')
+                .or_else(|| digits.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                digits.parse::<u32>().ok()
+            };
+            match code.and_then(char::from_u32) {
+                Some(character) => {
+                    out.push(character);
+                    rest = semicolon;
+                }
+                // An undecodable reference is kept literally, never guessed at.
+                None => {
+                    out.push('&');
+                    rest = &entity[1..];
+                }
+            }
+            continue;
+        }
+        // An entity this parser does not know is kept literally, never guessed at.
+        out.push('&');
+        rest = &entity[1..];
     }
     out.push_str(rest);
     out
@@ -2075,7 +2105,7 @@ mod tests {
   </Part>
   <Part>
     <PartNumber>2</PartNumber>
-    <ETag>"etag-2"</ETag>
+    <ETag>&#34;etag-2&#34;</ETag>
     <Size>1</Size>
   </Part>
 </ListPartsResult>"#;
@@ -2087,12 +2117,25 @@ mod tests {
         assert_eq!(page.parts[0].number, 1);
         assert_eq!(page.parts[0].bytes, 65536);
         assert_eq!(page.parts[0].etag, "\"etag-1\"");
+        // A numeric character reference must decode like a named one: an endpoint that emits
+        // &#34; for a quoted ETag must resume, not send a double-escaped tag to Complete.
+        assert_eq!(page.parts[1].etag, "\"etag-2\"");
         assert_eq!(page.parts[0].checksum.as_deref(), Some("checksum-1"));
         assert_eq!(page.parts[1].number, 2);
         assert!(page.parts[1].checksum.is_none());
         assert!(parse_list_parts(body, "upload-2", "prefix/job-7/objects/sha256/aa").is_err());
         assert!(parse_list_parts(body, "upload-1", "prefix/job-7/objects/sha256/bb").is_err());
         assert!(parse_list_parts(b"<ListPartsResult><Part><PartNumber>1", "u", "k").is_err());
+    }
+
+    #[test]
+    fn xml_unescape_decodes_numeric_references() {
+        assert_eq!(xml_unescape("&#34;tag&#34;"), "\"tag\"");
+        assert_eq!(xml_unescape("&#x22;tag&#x22;"), "\"tag\"");
+        assert_eq!(xml_unescape("a&amp;b"), "a&b");
+        // Unknown or malformed references stay literal, never guessed at.
+        assert_eq!(xml_unescape("&#zz;"), "&#zz;");
+        assert_eq!(xml_unescape("&#"), "&#");
     }
 
     #[test]
