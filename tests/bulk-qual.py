@@ -281,11 +281,20 @@ def run_leg(leg, config):
     emit({'phase': 'upload', 'bytes': fixture_stat.st_size, 'chunk_bytes': CHUNK_BYTES,
           'secs': round(upload_secs, 1),
           'mib_per_s': round(fixture_stat.st_size / MIB / upload_secs, 1),
-          'terminal_digest': finished['digest']})
+          'terminal_digest': finished['digest'],
+          'detail': finished.get('detail')})
     readback(leg, config, JOB + 10, digest, fixture_stat, finished)
     # The verified baseline copy is removed before the interruption leg: the disk holds
     # one 400 GiB destination copy at a time. The evidence rows above already record it.
     cleanup_delivery(leg, config, JOB + 10)
+    # A second full write needs the payload's worth of free space on the fixture's
+    # filesystem (the destination backends live on the same volume); measured, not
+    # assumed from logical deletes.
+    usage = os.statvfs(Path(config['fixture']).anchor)
+    free = usage.f_bavail * usage.f_frsize
+    assert free > fixture_stat.st_size, (
+        f'only {free} bytes free for a second {fixture_stat.st_size}-byte delivery; '
+        'the destination did not reclaim the baseline copy')
     # phase 2: one delivery, killed on observed durable progress, resumed to completion
     ctx = LegContext(leg, config, JOB + 11)
     _, killed_bytes = attempt(ctx, digest, fixture_stat, kill_on_progress=True)
@@ -400,21 +409,18 @@ def s3_readback(config, job, digest, fixture_stat):
 
 
 def s3_delete_prefix(config, prefix):
-    """Deletes every object under a prefix (list-versions then delete each key)."""
-    # objects are few (one per original + manifest + receipt); list then delete by key
+    """Deletes every object under a prefix, then verifies the destination reclaimed it."""
+    import xml.etree.ElementTree as ET
+    ns = '{http://s3.amazonaws.com/doc/2006-03-01/}'
     keys = []
     marker = ''
     while True:
         query = f'list-type=2&prefix={urllib.parse.quote(prefix)}'
         if marker:
             query += f'&start-after={urllib.parse.quote(marker)}'
-        req = s3_signed_get(config, f'?{query}') if False else None
-        # s3_signed_get builds GET paths; reuse its signer with a query string
-        status, body = s3_request(config, 'GET', '/', query)
+        status, body = s3_request(config, 'GET', f'/{config["s3_bucket"]}', query)
         assert status == 200, (status, body[:200])
-        import xml.etree.ElementTree as ET
         root = ET.fromstring(body)
-        ns = '{http://s3.amazonaws.com/doc/2006-03-01/}'
         page = [k.text for k in root.findall(f'{ns}Contents/{ns}Key')]
         keys += page
         truncated = root.find(f'{ns}IsTruncated')
@@ -422,9 +428,20 @@ def s3_delete_prefix(config, prefix):
             marker = page[-1]
         else:
             break
+    assert keys, f'cleanup found no objects under {prefix}: the listing is wrong'
     for key in keys:
         status, _ = s3_request(config, 'DELETE', f'/{config["s3_bucket"]}/{key}', '')
         assert status in (200, 204), (status, key)
+    # a delete the destination did not reclaim is not a cleanup: re-list and require
+    # the prefix to be gone, then require the backing volume's used space to have
+    # dropped by at least the deleted payload
+    def reclaimed():
+        status, body = s3_request(config, 'GET', f'/{config["s3_bucket"]}', query)
+        if status != 200:
+            return None
+        root = ET.fromstring(body)
+        return True if not root.findall(f'{ns}Contents') else None
+    poll(reclaimed, timeout=300, interval=1)
     return len(keys)
 
 
