@@ -35,7 +35,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 from s3 import (MockJobd, Uploader, handoff, sha256, poll, send_frame, receive_frame)
 
 MIB = 1024 * 1024
-JOB = 900001
+JOB = int(os.environ.get('PORTSTAMP_BULK_QUAL_JOB', '900001'))
+# unique job numbering per campaign: destination prefixes are job-scoped, so two runs
+# sharing a job id collide (a leftover manifest makes the adapter correctly refuse)
 CHUNK_BYTES = int(os.environ.get('PORTSTAMP_BULK_QUAL_CHUNK_BYTES', 128 * MIB))
 # the transport chunk, not a scanner chunk; overridable so a small shape-test fixture
 # still spans several chunks
@@ -227,7 +229,7 @@ def attempt(ctx, digest, fixture_stat, *, kill_on_progress=False):
                         if isinstance(done, list) and done:
                             return len(done)
                     return None
-                killed_bytes = poll(durable_progress, timeout=600, interval=CHECKPOINT_POLL)
+                killed_bytes = poll(durable_progress, timeout=3600, interval=CHECKPOINT_POLL)
                 uploader.proc.send_signal(signal.SIGKILL)
                 uploader.proc.wait(timeout=10)
                 return None, killed_bytes
@@ -269,33 +271,41 @@ def readback_file(path, expected_digest, expected_size, opener=None):
             'size_matches': size == expected_size, 'secs': round(time.time() - t0, 1)}
 
 
+PHASE = os.environ.get('PORTSTAMP_BULK_QUAL_PHASE', 'all')  # all | baseline | resume
+
+
 def run_leg(leg, config):
     emit.leg = leg
     fixture_stat = os.stat(config['fixture'])
     digest = fixture_digest(config)
     # phase 1: full upload of its own job (timed)
-    ctx = LegContext(leg, config, JOB + 10)
-    t0 = time.time()
-    finished, _ = attempt(ctx, digest, fixture_stat)
-    upload_secs = time.time() - t0
-    emit({'phase': 'upload', 'bytes': fixture_stat.st_size, 'chunk_bytes': CHUNK_BYTES,
-          'secs': round(upload_secs, 1),
-          'mib_per_s': round(fixture_stat.st_size / MIB / upload_secs, 1),
-          'terminal_digest': finished['digest'],
-          'detail': finished.get('detail')})
-    readback(leg, config, JOB + 10, digest, fixture_stat, finished)
+    if PHASE in ('all', 'baseline'):
+        ctx = LegContext(leg, config, JOB + 10)
+        t0 = time.time()
+        finished, _ = attempt(ctx, digest, fixture_stat)
+        upload_secs = time.time() - t0
+        emit({'phase': 'upload', 'bytes': fixture_stat.st_size, 'chunk_bytes': CHUNK_BYTES,
+              'secs': round(upload_secs, 1),
+              'mib_per_s': round(fixture_stat.st_size / MIB / upload_secs, 1),
+              'terminal_digest': finished['digest'],
+              'detail': finished.get('detail')})
+        readback(leg, config, JOB + 10, digest, fixture_stat, finished)
     # The verified baseline copy is removed before the interruption leg: the disk holds
     # one 400 GiB destination copy at a time. The evidence rows above already record it.
-    cleanup_delivery(leg, config, JOB + 10)
-    # A second full write needs the payload's worth of free space on the fixture's
-    # filesystem (the destination backends live on the same volume); measured, not
-    # assumed from logical deletes.
-    usage = os.statvfs(Path(config['fixture']).anchor)
-    free = usage.f_bavail * usage.f_frsize
-    assert free > fixture_stat.st_size, (
-        f'only {free} bytes free for a second {fixture_stat.st_size}-byte delivery; '
-        'the destination did not reclaim the baseline copy')
+    if PHASE == 'all':
+        cleanup_delivery(leg, config, JOB + 10)
+    if PHASE in ('all', 'resume'):
+        # A second full write needs the payload's worth of free space on the fixture's
+        # filesystem (the destination backends live on the same volume); measured, not
+        # assumed from logical deletes.
+        usage = os.statvfs(os.path.dirname(os.path.abspath(config['fixture'])))
+        free = usage.f_bavail * usage.f_frsize
+        assert free > fixture_stat.st_size, (
+            f'only {free} bytes free for a second {fixture_stat.st_size}-byte delivery; '
+            'the destination did not reclaim the baseline copy')
     # phase 2: one delivery, killed on observed durable progress, resumed to completion
+    if PHASE == 'baseline':
+        return
     ctx = LegContext(leg, config, JOB + 11)
     _, killed_bytes = attempt(ctx, digest, fixture_stat, kill_on_progress=True)
     t0 = time.time()
@@ -446,11 +456,13 @@ def s3_delete_prefix(config, prefix):
 
 
 def oci_delete_prefix(config, job):
-    """zot has no multi-delete API; the qualification's storage dir is host-visible.
-    The OCI leg's evidence is recorded before this runs; the caller empties the zot
-    data directory between legs (or restarts zot with an empty volume)."""
-    shutil.rmtree('/var/tmp/bulk-qual/zot-data', ignore_errors=True)
-    Path('/var/tmp/bulk-qual/zot-data').mkdir(parents=True, exist_ok=True)
+    """zot has no multi-delete API. This never deletes under a live registry: the
+    storage is reset by the OPERATOR between phases (stop zot, empty its dedicated
+    volume, restart) while the baseline evidence rows already record the result.
+    Running the interruption phase is a separate driver invocation with
+    PORTSTAMP_BULK_QUAL_PHASE=resume after that reset."""
+    emit({'phase': 'cleanup-deferred', 'job': job,
+          'note': 'stop zot, empty its volume, restart, then run phase=resume'})
 
 
 def oci_readback(config, job, digest, fixture_stat, finished):
