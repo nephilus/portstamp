@@ -161,12 +161,22 @@ pub fn advance(engine: &mut Engine) -> Result<()> {
                             if let Some(delivery) = &record.status.delivery
                                 && delivery.state == portstamp::release::DeliveryState::Delivered
                             {
-                                cleanup_delivered(
-                                    &engine.custody,
-                                    &mut engine.ledger,
-                                    job,
-                                    &record.request.id,
-                                )?;
+                                // Only deliveries recorded with an automatic cleanup obligation
+                                // delete their derived tree here. A delivered active root child
+                                // without an obligation (pre-upgrade ledger shape) is marked
+                                // delivered and advances without deletion; explicit cleanup can
+                                // remove its output later.
+                                if engine
+                                    .ledger
+                                    .has_derived_cleanup_obligation(job, &record.request.id)?
+                                {
+                                    cleanup_delivered(
+                                        &engine.custody,
+                                        &mut engine.ledger,
+                                        job,
+                                        &record.request.id,
+                                    )?;
+                                }
                                 let detail = format!(
                                     "delivered under release request {}",
                                     record.request.id

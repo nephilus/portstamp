@@ -698,6 +698,15 @@ impl Ledger {
         Ok(rows)
     }
 
+    pub fn has_derived_cleanup_obligation(&self, job: i64, request_id: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM derived_cleanup_obligations WHERE job = ?1 AND request_id = ?2",
+            params![job, request_id],
+            |row| row.get(0),
+        )?;
+        Ok(count == 1)
+    }
+
     pub fn verify_delivery_committed(&self, job: i64, request_id: &str) -> Result<()> {
         let row: Option<(i64, String, Option<String>)> = self
             .conn

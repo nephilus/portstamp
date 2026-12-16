@@ -1987,6 +1987,121 @@ def prove_cleanup_failure_does_not_stop_later_jobs(daemon, registry):
           'successful cleanup clears it', flush=True)
 
 
+def prove_pending_delivered_root_child_without_obligation_keeps_output(daemon, registry):
+    keys = release.Keys(daemon.root)
+    pipeline.replace_intake(daemon, {
+        'alpha': [('note.txt', b'alpha child\n')],
+        'beta': [('note.txt', b'beta child\n')],
+    })
+    pipeline.write_zip(daemon.intake / 'alpha' / 'nested.zip',
+                       [('inside.txt', b'alpha derived output\n')])
+    pipeline.write_zip(daemon.intake / 'beta' / 'nested.zip',
+                       [('beta.txt', b'beta derived output\n')])
+    daemon.start('--release-trust', trust(daemon.root, keys, registry.destination),
+                 '--uploader-socket', str(daemon.uploader.socket),
+                 '--intake-mode', 'root-folders', definitions_age=DEFINITIONS_MAX_AGE)
+    entries = daemon.call('Intake', offset=0)['Intake']['entries']
+    assert [entry['name'] for entry in entries] == ['alpha', 'beta'], entries
+    reply = daemon.call('Start', selected=[entry['token'] for entry in entries])
+    assert 'Accepted' in reply, reply
+    first = reply['Accepted']['job']
+    assert daemon.finish(first)['processing'] == 'reported'
+    before = daemon.export(first)
+    assert before['derived']['status'] == 'verified', before['derived']
+    before_files = before['derived']['files']
+    first_dir = daemon.root / 'state' / 'jobs' / str(first)
+    first_output = first_dir / 'output'
+    snapshot = copy_tree_files(first_output)
+    assert snapshot, 'no derived output tree for the first root child'
+    record = authorize(daemon, keys, first, registry.destination)
+    request_id = record['request']['id']
+    reply = deliver(daemon, first, request_id)
+    assert 'Error' not in reply, reply
+
+    # Poll the ledger directly, without an RPC (an RPC would run root advance).
+    def delivered_and_cleaned():
+        with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+            state = db.execute(
+                'SELECT state FROM release_deliveries WHERE request_id = ?',
+                (request_id,)).fetchone()
+            cleanup = db.execute(
+                'SELECT job FROM derived_cleanups WHERE job = ?', (first,)).fetchone()
+        return True if state == ('delivered',) and cleanup is not None else None
+
+    pipeline.poll(delivered_and_cleaned, timeout=30, interval=0.05)
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        rows = db.execute(
+            'SELECT run, seq, folder, job, outcome FROM root_children ORDER BY run, seq'
+        ).fetchall()
+        db.execute('DELETE FROM derived_cleanups WHERE job = ?', (first,))
+        db.execute('DELETE FROM derived_cleanup_obligations WHERE job = ?', (first,))
+    assert len(rows) == 2 and rows[0][4] == 'active' and rows[0][3] == first, rows
+    assert rows[1][4] == 'pending' and rows[1][3] is None, rows
+    run_id = rows[0][0]
+    restore_tree_files(first_output, snapshot)
+
+    daemon.close()
+    daemon.start('--release-trust', trust(daemon.root, keys, registry.destination),
+                 '--uploader-socket', str(daemon.uploader.socket),
+                 '--intake-mode', 'root-folders', definitions_age=DEFINITIONS_MAX_AGE)
+
+    def advanced_without_cleanup():
+        with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+            current = db.execute(
+                'SELECT run, seq, folder, job, outcome FROM root_children ORDER BY run, seq'
+            ).fetchall()
+            cleanup = db.execute(
+                'SELECT job FROM derived_cleanups WHERE job = ?', (first,)).fetchone()
+        if (len(current) == 2 and current[0][4] == 'delivered'
+                and current[1][3] is not None and cleanup is None):
+            return current
+        return None
+
+    rows = pipeline.poll(advanced_without_cleanup, timeout=10, interval=0.05)
+    assert copy_tree_files(first_output) == snapshot, \
+        'root advance deleted an obligationless delivered child output'
+    second = rows[1][3]
+    assert second != first and rows[1][4] == 'active', rows
+    assert daemon.finish(second)['processing'] == 'reported'
+    second_output = daemon.root / 'state' / 'jobs' / str(second) / 'output'
+    second_snapshot = copy_tree_files(second_output)
+    assert second_snapshot, 'the second root child has no derived tree'
+
+    code, report, error = run_cleanup_cli(daemon, False)
+    assert code == 0, (code, report, error)
+    assert len(report['candidates']) == 1, report
+    candidate = report['candidates'][0]
+    assert candidate['job'] == first and candidate['run'] == run_id, candidate
+    assert candidate['request_id'] == request_id, candidate
+    assert candidate['output'] == str(first_output), candidate
+    assert candidate['files'] == len(before_files), candidate
+    assert candidate['bytes'] == sum(item['bytes'] for item in before_files), candidate
+    assert copy_tree_files(first_output) == snapshot, 'dry run deleted the root child output'
+
+    code, report, error = run_cleanup_cli(daemon, True)
+    assert code == 0, (code, report, error)
+    assert [item['job'] for item in report['cleaned']] == [first], report
+    assert report['failures'] == [], report
+    assert not any(path.is_file() for path in first_output.rglob('*'))
+    assert copy_tree_files(second_output) == second_snapshot
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        row = db.execute(
+            'SELECT run, request_id FROM derived_cleanups WHERE job = ?', (first,)).fetchone()
+    assert row == (run_id, request_id), row
+    assert (first_dir / 'frozen.json').is_file()
+    assert len(list((first_dir / 'original').iterdir())) == 2
+    after = daemon.export(first)
+    assert after['derived']['status'] == 'deleted_after_delivery', after['derived']
+    assert after['derived']['files'] == before_files, after['derived']
+    assert after['objects'] == before['objects'] and after['originals'] == before['originals']
+    after_second = daemon.export(second)
+    assert after_second['derived']['status'] == 'verified', after_second['derived']
+    print('PASS: restarting with a pending delivered root child lacking a cleanup obligation '
+          'marks it delivered and advances without deleting its output; only the explicit dry '
+          'run and --apply remove it, leaving originals, frozen manifest, ledger and the next '
+          'child output intact', flush=True)
+
+
 def nexus_request(base, user, password, method, path, body=None, headers=None):
     basic = 'Basic ' + base64.b64encode(f'{user}:{password}'.encode()).decode()
 
@@ -2153,6 +2268,7 @@ def main():
         prove_root_run_delivery_cleanup,
         prove_late_delivery_result_after_expiry_keeps_output,
         prove_explicit_cleanup_of_pre_upgrade_delivery,
+        prove_pending_delivered_root_child_without_obligation_keeps_output,
         prove_cleanup_failure_does_not_stop_later_jobs,
     ]
     only = set()

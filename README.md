@@ -277,8 +277,11 @@ later receipt export for that job reports `derived.status = "deleted_after_deliv
 frozen files, manifest digest and deletion time, while its objects and originals are unchanged.
 Intermediates are not compressed, and no other job's expanded tree is deleted.
 
-Startup and reaping do not delete expanded outputs of delivered jobs from an earlier version:
-those rows have no `derived_cleanup_obligations` entry. Instead the explicit operator command
+Startup, reaping and root advancement do not delete expanded outputs of delivered jobs from an
+earlier version: those rows have no `derived_cleanup_obligations` entry. If a root child is still
+pending advancement with a committed `Delivered` result but no obligation, root advance records
+its child outcome `delivered` and starts the next child without deleting that output; the explicit
+operator command remains the only deletion path. Instead the explicit operator command
 `portstamp-cleanup --socket <jobd.sock>` is a report-only dry run that lists every delivered job
 whose cleanup row is missing, including its output tree path, frozen derived file count, bytes and
 manifest digest. `portstamp-cleanup --socket <jobd.sock> --apply` performs the deletion for that
@@ -324,7 +327,11 @@ path and byte count without deleting, and `--apply` deletes only the output whil
 frozen manifest, ledger rows and receipt survive. `prove_cleanup_failure_does_not_stop_later_jobs`
 makes one delivered job's output undeletable, proves its failure is recorded per job while the
 later delivered job still cleans and the report surfaces the failure, and then proves a later
-successful cleanup clears the failure row. `src/bin/jobd/intake.rs` unit tests cover strict equality refused,
+successful cleanup clears the failure row. `prove_pending_delivered_root_child_without_obligation_keeps_output`
+restarts with a pending delivered root child whose cleanup/obligation rows were removed, proves
+root advance marks the child delivered and starts the next child without deleting its output,
+and proves only the explicit dry run and `--apply` delete that first child's output while the next
+child's output stays intact. `src/bin/jobd/intake.rs` unit tests cover strict equality refused,
 formula saturation, root intake loose-file and loose-symlink refusal, recursive child file
 collection that skips nested symlinks, and empty-folder refusal, and
 `src/bin/jobd/ledger.rs` proves root-child cancellation rolls back on a mismatched child link
