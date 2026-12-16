@@ -73,5 +73,5 @@ Existing built flows to model against: `DeviceMount`/`DeviceRelease`/`DeviceGran
 ## 8. First steps for the new host
 
 1. Clone the repo, read `README.md` end to end (it doubles as the capability/qualification ledger).
-2. `cargo check` + run one small test file (e.g. `tests/oci.py`) to validate the toolchain.
+2. Validate the toolchain: `cargo build --locked --bins` (tests launch the debug binaries; `cargo check` emits none), then one targeted proof — `python3 -B tests/oci.py --only prove_happy_path` — with `PORTSTAMP_CLAMSCAN`, `PORTSTAMP_LIB_DIR` and `PORTSTAMP_CLAMD` pointing at the pinned tools.
 3. Pick up item 0 or 1 from section 4 with the user — both are scoped and independent.
