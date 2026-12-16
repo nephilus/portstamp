@@ -120,6 +120,45 @@ additive `device_grants` ledger table and appears in the receipt's `intake.devic
 with the device evidence, mount options and window. The broker's own deployment (account, unit,
 capability limits, USBGuard baseline) lives in the `portstamp-bootc` repository.
 
+### Allowlist request and approve
+
+A request records what the broker reported about the one attached device that is not allowlisted
+yet — port, descriptor hash, vendor and product ids, serial and block device — bound to the pinned
+policy and approver key it was captured under, plus the exact entry JSON an approver may sign. The
+operator captures it with `w` on the job screen or `portstamp-device-allowlist request --job N`. A
+capture authorizes nothing and mounts nothing.
+
+The approver — a different account in the two-account workflow — reads the queue
+(`portstamp-device-allowlist queue`, or `show --id ID`), signs a complete
+`portstamp-device-allowlist/1` body off this host with the pinned key, and runs
+`portstamp-device-allowlist import --request ID --allowlist FILE --signature FILE`; `--out-dir DIR`
+writes `device-allowlist.json` and `device-allowlist.sig` (0644) for the ST to install beside the
+broker's trust file. jobd verifies the detached signature with `--device-trust` (the same trust file
+the broker loads), requires the body to name the pinned policy and carry an entry for the requested
+port and descriptor hash, requires it to be active now, and records the exact signed bytes, their
+digest, the signer and the importing uid. Re-importing identical bytes is idempotent; a different
+body is refused. Nothing in jobd or the console signs or holds a private key: signing is
+operator-run off this host, and installing the allowlist is ST provisioning. The broker still
+verifies the installed body itself before it authorizes or mounts anything.
+
+A captured request expires seven days after the observation — PROVISIONAL, pending the owner's
+ratification, stated here and defined once in `REQUEST_TTL_SECS` — and an expired request is not
+queued and cannot be decided; the device must be captured again. The signed body's own
+`issued_unix`/`expires_unix` window belongs to the approver, and the broker enforces it.
+
+Evidence: `tests/usb.py` proves the capture refusals (no attached device, two unlisted devices, a
+device classified out as a hub, composite or NIC, and a port the pinned policy does not permit),
+that a capture records no grant and asks the broker for no mount, that a wrong-device, wrong-port,
+impostor-signed, port-not-permitted or stale body is refused and nothing is recorded, idempotent
+re-import and the refusal of a different body, the receipt's `intake.device_allowlist_requests`
+evidence, the refusal of both capabilities without `--device-trust`, that a signed body built from
+the broker's own device view admits that device, and the operator console's `w` key in an 80×24
+tmux pane. `tests/approval.py --roles` proves with three numeric UIDs that the operator captures,
+the approver sees the queue, the operator cannot import a valid signed body and the approver cannot
+capture one, and that the approver's CLI import records the exact bytes with `imported_by_uid` the
+approver, while no mount is requested. Whether a real approver holds and uses the pinned key, and
+the installation of the allowlist, are operational steps on the appliance, not automated gates.
+
 ## Linux release
 
 [GitHub Releases](https://github.com/nephilus/portstamp/releases) publishes an application-only tarball for x86-64 Linux, built on Ubuntu 24.04. It contains jobd, the operator and approver TUI, the media broker, the release uploader, the extraction worker, the waiver CLI, the definitions importer, and license notices. It does not include an OS image, scanner, definitions, account setup, or service units.

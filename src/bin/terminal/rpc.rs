@@ -112,7 +112,12 @@ fn classify(request: &Request) -> ReplyKind {
         | Request::DeliveryVerify { .. } => ReplyKind::Release,
         Request::DeviceMount { .. }
         | Request::DeviceRelease { .. }
-        | Request::DeviceGrants { .. } => ReplyKind::Device,
+        | Request::DeviceGrants { .. }
+        | Request::DeviceAllowlistRequest { .. }
+        | Request::DeviceAllowlistImport { .. }
+        | Request::DeviceAllowlistShow { .. }
+        | Request::DeviceAllowlistList { .. }
+        | Request::DeviceAllowlistQueue { .. } => ReplyKind::Device,
         Request::Audit | Request::AuditClearanceImport { .. } => ReplyKind::Audit,
     }
 }

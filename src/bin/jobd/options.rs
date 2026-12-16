@@ -109,6 +109,14 @@ pub struct Options {
     /// refused; the rest of the intake path is unaffected.
     #[arg(long, value_name = "PATH", default_value = portstamp::mediad::DEFAULT_SOCKET)]
     pub mediad_socket: PathBuf,
+    /// Enable the USB device allowlist request-and-approve flow with a pinned approver key.
+    ///
+    /// Absolute path to the same JSON trust file the media broker loads: policy_id, approver,
+    /// public_key_pem (Ed25519) and the ports the policy permits. Capture and import are refused
+    /// without it. Importing records evidence only; the broker verifies the provisioned signed
+    /// allowlist itself before any mount.
+    #[arg(long, value_name = "PATH")]
+    pub device_trust: Option<PathBuf>,
     /// The release uploader's restricted socket. jobd hands one issued capability and the
     /// exact bound descriptors to this service; it never pushes content itself.
     #[arg(long, value_name = "PATH", default_value = portstamp::uploader::DEFAULT_SOCKET)]
@@ -174,6 +182,8 @@ pub struct Config {
     pub extractor: PathBuf,
     pub waiver_trust: Option<PathBuf>,
     pub release_trust: Option<PathBuf>,
+    /// The pinned device-allowlist approver key for captured requests and imported decisions.
+    pub device_trust: Option<PathBuf>,
     /// The media broker socket. It stays configured even when the broker is absent; a USB mount
     /// request then fails closed rather than the daemon refusing to start.
     pub mediad_socket: PathBuf,
@@ -325,6 +335,11 @@ impl Options {
         {
             bail!("--audit-trust must be an absolute path");
         }
+        if let Some(path) = &self.device_trust
+            && !path.is_absolute()
+        {
+            bail!("--device-trust must be an absolute path");
+        }
         if let Some(st) = self.st_uid {
             if roles.is_none() {
                 bail!(
@@ -370,6 +385,7 @@ impl Options {
             extractor,
             waiver_trust: self.waiver_trust,
             release_trust: self.release_trust,
+            device_trust: self.device_trust,
             mediad_socket: self.mediad_socket,
             uploader_socket: self.uploader_socket,
             uploader_uid: self.uploader_uid,
@@ -442,6 +458,7 @@ mod tests {
             extractor: Some("/e".into()),
             waiver_trust: None,
             release_trust: None,
+            device_trust: None,
             mediad_socket: portstamp::mediad::DEFAULT_SOCKET.into(),
             uploader_socket: portstamp::uploader::DEFAULT_SOCKET.into(),
             uploader_uid: None,

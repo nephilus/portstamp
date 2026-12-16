@@ -185,6 +185,7 @@ mod tests {
             extractor: "/e".into(),
             waiver_trust: None,
             release_trust: None,
+            device_trust: None,
             mediad_socket: portstamp::mediad::DEFAULT_SOCKET.into(),
             uploader_socket: portstamp::uploader::DEFAULT_SOCKET.into(),
             uploader_uid: None,

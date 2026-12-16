@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use portstamp::device_allowlist::DeviceGrant;
-use portstamp::mediad::{MediReply, MediRequest};
+use portstamp::mediad::{DeviceView, MediReply, MediRequest};
 
 const GRANT_TIMEOUT: Duration = Duration::from_secs(25);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
+const DEVICES_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Client {
     socket: PathBuf,
@@ -45,6 +46,16 @@ impl Client {
                 grant.validate_mounted(job, request_id)?;
                 Ok(grant)
             }
+            MediReply::Error(message) => bail!("{message}"),
+            _ => bail!("unexpected reply from the media broker"),
+        }
+    }
+
+    /// The attached devices as the broker classified them. A request capture uses this to record
+    /// the one unlisted device; listing never authorizes or mounts anything.
+    pub fn devices(&self) -> Result<Vec<DeviceView>> {
+        match self.call(MediRequest::Devices, DEVICES_TIMEOUT)? {
+            MediReply::Devices { devices } => Ok(devices),
             MediReply::Error(message) => bail!("{message}"),
             _ => bail!("unexpected reply from the media broker"),
         }

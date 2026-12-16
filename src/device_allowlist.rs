@@ -9,12 +9,28 @@
 //!
 //! Nothing here mounts a device or writes a USBGuard policy. The media broker verifies the signed
 //! body, binds it to the pinned trust file, and records one grant per mounted device.
+//!
+//! A captured request is the other half of the conversation: it records the attached device the
+//! broker reported, scopes it to one pinned policy and approver key, and prints the entry JSON an
+//! approver may embed in a body they sign off this host. A request authorizes nothing. Only the
+//! imported, signature-verified body is a decision, and only the broker can act on it.
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const ALLOWLIST_FORMAT: &str = "portstamp-device-allowlist/1";
 pub const DESCRIPTOR_FORMAT: &str = "portstamp-device-descriptor/1";
+/// The recorded request an approver reads before signing an allowlist body.
+pub const REQUEST_FORMAT: &str = "portstamp-device-allowlist-request/1";
+/// A captured request is identified by 32 lowercase hex characters.
+pub const REQUEST_ID_HEX: usize = 32;
+/// How long a captured request stays open for a decision, counted from the observation.
+///
+/// PROVISIONAL, pending the user's ratification: seven days, then the device evidence must be
+/// re-captured. This is the only place the window is defined; the README states it once and must
+/// be changed with this constant.
+pub const REQUEST_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// The mount options every device grant is mounted with. They are recorded verbatim in the grant
 /// and in the receipt, so a later reader never has to infer them from the broker's defaults.
 pub const MOUNT_OPTIONS: &str = "ro,nodev,nosuid,noexec";
@@ -330,6 +346,259 @@ pub struct AllowlistStatus {
     pub loaded_unix: u64,
 }
 
+/// What the media broker reported about one attached device when the request was captured.
+/// The descriptor hash binds only the values the device reports about itself; it is a label that
+/// makes accidental substitution visible, not proof of device identity.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceObservation {
+    pub via_port: String,
+    pub descriptor_sha256: String,
+    pub vendor_id: String,
+    pub product_id: String,
+    pub serial: String,
+    pub block_device: String,
+}
+
+impl DeviceObservation {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            valid_via_port(&self.via_port),
+            "device observation port must look like `bus-port[.port...]`"
+        );
+        anyhow::ensure!(
+            is_lower_hex(&self.descriptor_sha256, DIGEST_HEX),
+            "device observation descriptor hash must be 64 lowercase hex characters"
+        );
+        anyhow::ensure!(
+            is_lower_hex(&self.vendor_id, 4) && is_lower_hex(&self.product_id, 4),
+            "device observation vendor and product ids must be 4 lowercase hex characters"
+        );
+        anyhow::ensure!(
+            bounded_optional(&self.serial, MAX_SERIAL_BYTES),
+            "device observation serial must be at most {MAX_SERIAL_BYTES} bytes without control characters"
+        );
+        anyhow::ensure!(
+            self.block_device.len() <= MAX_BLOCK_DEVICE_BYTES
+                && self.block_device.starts_with('/')
+                && !self.block_device.chars().any(char::is_control),
+            "device observation block device must be an absolute path without control characters"
+        );
+        Ok(())
+    }
+}
+
+/// One captured request: the attached device as the broker saw it, the policy and pinned key it
+/// was captured under, and the exact entry JSON the approver may embed in the body they sign.
+/// The request authorizes nothing; only a signed allowlist body the broker verifies can admit the
+/// device, and the import records that decision as evidence.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceAllowlistRequest {
+    pub format: String,
+    pub id: String,
+    pub job: i64,
+    pub job_request: String,
+    pub requested_by_uid: u32,
+    pub observed_unix: u64,
+    pub expires_unix: u64,
+    pub policy_id: String,
+    pub policy_sha256: String,
+    pub approver_key_sha256: String,
+    pub evidence: DeviceObservation,
+    pub candidate: String,
+}
+
+impl DeviceAllowlistRequest {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.format == REQUEST_FORMAT,
+            "unsupported device allowlist request format"
+        );
+        anyhow::ensure!(
+            is_lower_hex(&self.id, REQUEST_ID_HEX),
+            "device allowlist request id must be {REQUEST_ID_HEX} lowercase hex characters"
+        );
+        anyhow::ensure!(self.job > 0, "device allowlist request must name a job");
+        anyhow::ensure!(
+            bounded(&self.job_request, MAX_FIELD_BYTES),
+            "device allowlist request must name the job's request id"
+        );
+        anyhow::ensure!(
+            self.observed_unix > 0 && self.expires_unix > self.observed_unix,
+            "invalid device allowlist request window"
+        );
+        anyhow::ensure!(
+            bounded(&self.policy_id, MAX_FIELD_BYTES),
+            "device allowlist request policy id must be nonempty, trimmed, at most {MAX_FIELD_BYTES} bytes, and contain no control characters"
+        );
+        anyhow::ensure!(
+            is_lower_hex(&self.policy_sha256, DIGEST_HEX)
+                && is_lower_hex(&self.approver_key_sha256, DIGEST_HEX),
+            "device allowlist request digests are invalid"
+        );
+        self.evidence.validate()?;
+        let entry: DeviceAllowlistEntry =
+            serde_json::from_str(&self.candidate).context("decoding the candidate entry")?;
+        entry.validate()?;
+        anyhow::ensure!(
+            entry.via_port == self.evidence.via_port
+                && entry.descriptor_sha256 == self.evidence.descriptor_sha256,
+            "candidate entry does not name the observed device"
+        );
+        Ok(())
+    }
+
+    /// Whether the request is still open for a decision. `imported` comes from the stored
+    /// decision, never from the request text.
+    pub fn state(&self, imported: bool, now: u64) -> RequestState {
+        if imported {
+            RequestState::Imported
+        } else if now >= self.expires_unix {
+            RequestState::Expired
+        } else {
+            RequestState::Pending
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestState {
+    Pending,
+    Imported,
+    Expired,
+}
+
+impl RequestState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Imported => "imported",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+/// The signed allowlist body exactly as it verified, kept as the decision's evidence. The body
+/// itself may carry other entries; the request binding is that one entry names the observed port
+/// and descriptor hash.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AllowlistDecision {
+    pub allowlist_sha256: String,
+    pub allowlist_bytes: String,
+    pub signature_hex: String,
+    pub policy_id: String,
+    pub approver: String,
+    pub key_sha256: String,
+    pub entries: usize,
+    pub issued_unix: u64,
+    pub expires_unix: u64,
+    pub imported_by_uid: u32,
+    pub imported_unix: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DeviceAllowlistRecord {
+    pub request: DeviceAllowlistRequest,
+    pub request_sha256: String,
+    pub request_json: String,
+    pub state: RequestState,
+    pub decision: Option<AllowlistDecision>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DeviceAllowlistQueueEntry {
+    pub id: String,
+    pub job: i64,
+    pub requested_by_uid: u32,
+}
+
+/// The receipt's evidence for one request and its decision. The exact bodies stay in the ledger;
+/// this names their digests and the fields a reader needs to audit the decision.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DeviceAllowlistEvidence {
+    pub id: String,
+    pub job: i64,
+    pub request_sha256: String,
+    pub requested_by_uid: u32,
+    pub observed_unix: u64,
+    pub expires_unix: u64,
+    pub policy_id: String,
+    pub evidence: DeviceObservation,
+    pub state: RequestState,
+    pub decision: Option<DeviceAllowlistDecisionEvidence>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DeviceAllowlistDecisionEvidence {
+    pub allowlist_sha256: String,
+    pub signature_hex: String,
+    pub policy_id: String,
+    pub approver: String,
+    pub key_sha256: String,
+    pub entries: usize,
+    pub issued_unix: u64,
+    pub expires_unix: u64,
+    pub imported_by_uid: u32,
+    pub imported_unix: u64,
+}
+
+impl DeviceAllowlistRecord {
+    pub fn evidence(&self) -> DeviceAllowlistEvidence {
+        DeviceAllowlistEvidence {
+            id: self.request.id.clone(),
+            job: self.request.job,
+            request_sha256: self.request_sha256.clone(),
+            requested_by_uid: self.request.requested_by_uid,
+            observed_unix: self.request.observed_unix,
+            expires_unix: self.request.expires_unix,
+            policy_id: self.request.policy_id.clone(),
+            evidence: self.request.evidence.clone(),
+            state: self.state,
+            decision: self
+                .decision
+                .as_ref()
+                .map(|decision| DeviceAllowlistDecisionEvidence {
+                    allowlist_sha256: decision.allowlist_sha256.clone(),
+                    signature_hex: decision.signature_hex.clone(),
+                    policy_id: decision.policy_id.clone(),
+                    approver: decision.approver.clone(),
+                    key_sha256: decision.key_sha256.clone(),
+                    entries: decision.entries,
+                    issued_unix: decision.issued_unix,
+                    expires_unix: decision.expires_unix,
+                    imported_by_uid: decision.imported_by_uid,
+                    imported_unix: decision.imported_unix,
+                }),
+        }
+    }
+}
+
+/// The exact entry JSON the approver may embed in the body they sign. It is a suggestion, not a
+/// binding: the import accepts any entry that names the observed port and descriptor hash, so an
+/// approver may set the serial or the label differently.
+pub fn candidate_entry(evidence: &DeviceObservation) -> anyhow::Result<String> {
+    let entry = DeviceAllowlistEntry {
+        via_port: evidence.via_port.clone(),
+        descriptor_sha256: evidence.descriptor_sha256.clone(),
+        vendor_id: evidence.vendor_id.clone(),
+        product_id: evidence.product_id.clone(),
+        serial: evidence.serial.clone(),
+        label: String::new(),
+    };
+    entry.validate()?;
+    serde_json::to_string(&entry).context("serializing the candidate entry")
+}
+
+/// Whether a signed entry names the observed device: the port and descriptor hash are the signed
+/// key, and a recorded serial must match. The vendor and product ids are redundant because the
+/// descriptor hash already covers them.
+pub fn entry_names(entry: &DeviceAllowlistEntry, evidence: &DeviceObservation) -> bool {
+    entry.via_port == evidence.via_port
+        && entry.descriptor_sha256 == evidence.descriptor_sha256
+        && (entry.serial.is_empty() || entry.serial == evidence.serial)
+}
 /// The broker's descriptor hash. Each component is length-prefixed, so concatenation cannot make
 /// two different descriptor sets hash alike. The result is stable across re-enumeration of the
 /// same attached device.
@@ -547,6 +816,61 @@ mod tests {
         released.state = GrantState::Released;
         released.ended_unix = Some(20);
         assert!(released.validate_mounted(2, "req").is_err());
+    }
+
+    fn observation() -> DeviceObservation {
+        DeviceObservation {
+            via_port: "1-2".into(),
+            descriptor_sha256: "a".repeat(64),
+            vendor_id: "0781".into(),
+            product_id: "5567".into(),
+            serial: "0123456789".into(),
+            block_device: "/dev/sda".into(),
+        }
+    }
+
+    fn request() -> DeviceAllowlistRequest {
+        let evidence = observation();
+        DeviceAllowlistRequest {
+            format: REQUEST_FORMAT.into(),
+            id: "0".repeat(REQUEST_ID_HEX),
+            job: 1,
+            job_request: "req".into(),
+            requested_by_uid: 1000,
+            observed_unix: 100,
+            expires_unix: 100 + REQUEST_TTL_SECS,
+            policy_id: "policy-1".into(),
+            policy_sha256: "b".repeat(64),
+            approver_key_sha256: "c".repeat(64),
+            candidate: candidate_entry(&evidence).expect("candidate"),
+            evidence,
+        }
+    }
+
+    #[test]
+    fn a_request_binds_its_window_and_the_observed_device() {
+        let request = request();
+        request.validate().expect("valid request");
+        assert_eq!(request.state(false, 200), RequestState::Pending);
+        assert_eq!(
+            request.state(false, request.expires_unix),
+            RequestState::Expired
+        );
+        assert_eq!(request.state(true, 200), RequestState::Imported);
+        // The candidate is a whole entry naming the observation, so an approver can paste it
+        // into the body they sign; it is not a binding, which the import checks separately.
+        let entry: DeviceAllowlistEntry =
+            serde_json::from_str(&request.candidate).expect("candidate entry");
+        assert!(entry_names(&entry, &request.evidence));
+        let mut foreign = request.clone();
+        foreign.evidence.via_port = "1-3".into();
+        assert!(
+            foreign.validate().is_err(),
+            "candidate and evidence disagreed"
+        );
+        let mut broken = request;
+        broken.format = "portstamp-device-allowlist-request/2".into();
+        assert!(broken.validate().is_err());
     }
 
     #[test]

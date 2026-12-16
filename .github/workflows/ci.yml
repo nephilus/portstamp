@@ -51,6 +51,8 @@ jobs:
         run: |
           unshare --user --map-current-user --net /usr/bin/python3 -B tests/pipeline.py
           unshare --user --map-current-user --net /usr/bin/python3 -B tests/waiver.py
+      - name: Media broker and device allowlist proofs
+        run: python3 -B tests/usb.py
       - name: Approver console and separate account proof
         run: |
           # Use numeric UIDs on the ephemeral runner, without creating accounts or using runner subuids.

@@ -4,7 +4,10 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use crate::fsutil;
-use crate::lib_contract::device_allowlist::{DeviceEvidence, DeviceGrant, GrantState};
+use crate::lib_contract::device_allowlist::{
+    AllowlistDecision, DeviceAllowlistQueueEntry, DeviceAllowlistRecord, DeviceAllowlistRequest,
+    DeviceEvidence, DeviceGrant, GrantState,
+};
 use crate::lib_contract::release::{
     DeliveryState, ImportedReleaseDecision, ReleaseDelivery, ReleaseQueueEntry, ReleaseRecord,
     ReleaseRequest, ReleaseState, ReleaseStatus,
@@ -198,6 +201,37 @@ CREATE INDEX IF NOT EXISTS device_grants_job ON device_grants (job, started_unix
 CREATE UNIQUE INDEX IF NOT EXISTS device_grants_open ON device_grants (job) WHERE ended_unix IS NULL;
 ";
 
+/// Additive device-allowlist request and decision tables. A request is keyed by its ID and
+/// insert-only; a decision is keyed by its request, so a second decision for the same request is
+/// refused rather than replacing the first. The exact signed body is stored beside its digest and
+/// signature, because that body is the decision. Both tables own no part of the job schema.
+const DEVICE_ALLOWLIST_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS device_allowlist_requests (
+    id TEXT PRIMARY KEY,
+    job INTEGER NOT NULL REFERENCES jobs (job),
+    request_sha256 TEXT NOT NULL,
+    request_bytes TEXT NOT NULL,
+    created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS device_allowlist_requests_job
+    ON device_allowlist_requests (job, created DESC, id DESC);
+CREATE TABLE IF NOT EXISTS device_allowlist_decisions (
+    request_id TEXT PRIMARY KEY REFERENCES device_allowlist_requests (id),
+    request_sha256 TEXT NOT NULL,
+    allowlist_sha256 TEXT NOT NULL,
+    allowlist_bytes TEXT NOT NULL,
+    signature_hex TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    approver TEXT NOT NULL,
+    key_sha256 TEXT NOT NULL,
+    entries INTEGER NOT NULL,
+    issued_unix INTEGER NOT NULL,
+    expires_unix INTEGER NOT NULL,
+    imported_by_uid INTEGER NOT NULL,
+    imported_unix INTEGER NOT NULL
+);
+";
+
 /// Additive audit-hold tables. A hold is durable until an authenticated ST clearance row is
 /// inserted; recovery alone never clears it. Holds and clearances are insert-only evidence. The
 /// tables own no part of the job schema and leave `user_version` untouched.
@@ -253,6 +287,7 @@ impl Ledger {
                 tx.execute_batch(WAIVER_SCHEMA)?;
                 tx.execute_batch(RELEASE_SCHEMA)?;
                 tx.execute_batch(DEVICE_SCHEMA)?;
+                tx.execute_batch(DEVICE_ALLOWLIST_SCHEMA)?;
                 tx.execute_batch(AUDIT_SCHEMA)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.commit()?;
@@ -265,6 +300,7 @@ impl Ledger {
                 tx.execute_batch(WAIVER_SCHEMA)?;
                 tx.execute_batch(RELEASE_SCHEMA)?;
                 tx.execute_batch(DEVICE_SCHEMA)?;
+                tx.execute_batch(DEVICE_ALLOWLIST_SCHEMA)?;
                 tx.execute_batch(AUDIT_SCHEMA)?;
                 tx.commit()?;
             }
@@ -1661,6 +1697,228 @@ impl Ledger {
         Ok((out, more))
     }
 
+    /// Captures one device-allowlist request, serialized exactly once. The stored text is the
+    /// canonical body its digest and any later decision bind; it is written with `INSERT`, never
+    /// replaced, so a request ID names one immutable observation for its whole life.
+    pub fn insert_device_allowlist_request(
+        &mut self,
+        request: &DeviceAllowlistRequest,
+    ) -> Result<DeviceAllowlistRecord> {
+        request.validate()?;
+        let body =
+            serde_json::to_string(request).context("serializing the device allowlist request")?;
+        let sha256 = sha256_hex(body.as_bytes());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO device_allowlist_requests
+                 (id, job, request_sha256, request_bytes, created)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                request.id,
+                request.job,
+                sha256,
+                body,
+                request.observed_unix as i64
+            ],
+        )?;
+        // A repeated capture is not an error when it is byte-identical: the caller may retry
+        // after a lost acknowledgement. Anything else is a different observation under a used ID.
+        if inserted == 0 {
+            let stored: String = tx.query_row(
+                "SELECT request_sha256 FROM device_allowlist_requests WHERE id = ?1",
+                params![request.id],
+                |row| row.get(0),
+            )?;
+            if stored != sha256 {
+                bail!(
+                    "device allowlist request {} already recorded with different content",
+                    request.id
+                );
+            }
+        }
+        tx.commit()?;
+        self.device_allowlist_request(&request.id)?
+            .context("the recorded request disappeared")
+    }
+
+    /// One stored request as the ledger holds it, with its state derived from the stored decision
+    /// and the current clock. The request text is re-read and its digest re-checked, so a tampered
+    /// row is refused instead of served.
+    pub fn device_allowlist_request(&self, id: &str) -> Result<Option<DeviceAllowlistRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT r.request_bytes, r.request_sha256,
+                        d.allowlist_sha256, d.allowlist_bytes, d.signature_hex, d.policy_id,
+                        d.approver, d.key_sha256, d.entries, d.issued_unix, d.expires_unix,
+                        d.imported_by_uid, d.imported_unix
+                 FROM device_allowlist_requests r
+                 LEFT JOIN device_allowlist_decisions d ON d.request_id = r.id
+                 WHERE r.id = ?1",
+                params![id],
+                device_allowlist_row,
+            )
+            .optional()?;
+        row.map(device_allowlist_record).transpose()
+    }
+
+    /// One bounded page of request IDs for a job, newest capture first.
+    pub fn device_allowlist_ids(&self, job: i64, offset: u32) -> Result<(Vec<String>, bool)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM device_allowlist_requests WHERE job = ?1
+             ORDER BY created DESC, id DESC LIMIT ?2 OFFSET ?3",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(
+                params![
+                    job,
+                    crate::protocol::PAGE_SIZE as i64 + 1,
+                    i64::from(offset)
+                ],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let more = ids.len() > crate::protocol::PAGE_SIZE;
+        Ok((
+            ids.into_iter().take(crate::protocol::PAGE_SIZE).collect(),
+            more,
+        ))
+    }
+
+    /// One bounded page of requests the approver may decide now, newest capture first: still
+    /// pending, unexpired, captured under the policy and pinned approver key the daemon holds, by
+    /// the live operator account, and not captured by the approver. The scope is filtered in SQL,
+    /// so a request captured under a retired policy, key or operator account is never listed.
+    pub fn device_allowlist_queue(
+        &self,
+        policy_sha256: &str,
+        approver_key_sha256: &str,
+        operator_uid: u32,
+        approver_uid: u32,
+        now: u64,
+        offset: u32,
+    ) -> Result<(Vec<DeviceAllowlistQueueEntry>, bool)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.job, r.request_bytes FROM device_allowlist_requests r
+             LEFT JOIN device_allowlist_decisions d ON d.request_id = r.id
+             WHERE d.request_id IS NULL
+               AND json_extract(r.request_bytes, '$.policy_sha256') = ?1
+               AND json_extract(r.request_bytes, '$.approver_key_sha256') = ?2
+               AND json_extract(r.request_bytes, '$.requested_by_uid') = ?3
+               AND json_extract(r.request_bytes, '$.requested_by_uid') <> ?4
+               AND json_extract(r.request_bytes, '$.expires_unix') > ?5
+             ORDER BY r.created DESC, r.id DESC LIMIT ?6 OFFSET ?7",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                policy_sha256,
+                approver_key_sha256,
+                i64::from(operator_uid),
+                i64::from(approver_uid),
+                now as i64,
+                crate::protocol::PAGE_SIZE as i64 + 1,
+                i64::from(offset)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        let mut entries = Vec::new();
+        let mut more = false;
+        for row in rows {
+            if entries.len() == crate::protocol::PAGE_SIZE {
+                more = true;
+                break;
+            }
+            let (id, job, body) = row?;
+            // The requester comes from the same stored bytes a decision binds, never from a
+            // second column that could drift.
+            let request: DeviceAllowlistRequest =
+                serde_json::from_str(&body).context("reading stored device allowlist request")?;
+            entries.push(DeviceAllowlistQueueEntry {
+                id,
+                job,
+                requested_by_uid: request.requested_by_uid,
+            });
+        }
+        Ok((entries, more))
+    }
+
+    /// Every request of one job, newest first, for the receipt. Never paged: the receipt is the
+    /// complete evidence record.
+    pub fn device_allowlist_requests(&self, job: i64) -> Result<Vec<DeviceAllowlistRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.request_bytes, r.request_sha256,
+                    d.allowlist_sha256, d.allowlist_bytes, d.signature_hex, d.policy_id,
+                    d.approver, d.key_sha256, d.entries, d.issued_unix, d.expires_unix,
+                    d.imported_by_uid, d.imported_unix
+             FROM device_allowlist_requests r
+             LEFT JOIN device_allowlist_decisions d ON d.request_id = r.id
+             WHERE r.job = ?1 ORDER BY r.created DESC, r.id DESC",
+        )?;
+        let rows = stmt.query_map(params![job], device_allowlist_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(device_allowlist_record(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Records an imported signed allowlist. The request digest is taken from the stored request
+    /// and must match, and the request must not already have a decision, so the insert is one
+    /// atomic statement: either both checks pass and the exact signed body is stored, or nothing
+    /// is written. Expiry and signer trust are decided by the service before it calls this.
+    pub fn insert_device_allowlist_decision(
+        &mut self,
+        request_sha256: &str,
+        decision: &AllowlistDecision,
+    ) -> Result<()> {
+        ensure!(
+            crate::lib_contract::device_allowlist::is_lower_hex(request_sha256, 64)
+                && decision.allowlist_sha256.len() == 64
+                && decision.signature_hex.len() == 128,
+            "the device allowlist decision digests are invalid"
+        );
+        let inserted = self.conn.execute(
+            "INSERT INTO device_allowlist_decisions
+                 (request_id, request_sha256, allowlist_sha256, allowlist_bytes, signature_hex,
+                  policy_id, approver, key_sha256, entries, issued_unix, expires_unix,
+                  imported_by_uid, imported_unix)
+             SELECT r.id, r.request_sha256, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+             FROM device_allowlist_requests r
+             WHERE r.request_sha256 = ?12
+               AND NOT EXISTS (
+                   SELECT 1 FROM device_allowlist_decisions d WHERE d.request_id = r.id
+               )",
+            params![
+                decision.allowlist_sha256,
+                decision.allowlist_bytes,
+                decision.signature_hex,
+                decision.policy_id,
+                decision.approver,
+                decision.key_sha256,
+                decision.entries as i64,
+                decision.issued_unix as i64,
+                decision.expires_unix as i64,
+                decision.imported_by_uid,
+                decision.imported_unix as i64,
+                request_sha256,
+            ],
+        )?;
+        if inserted == 0 {
+            bail!(
+                "the device allowlist decision does not bind the stored request, or one is already recorded"
+            );
+        }
+        Ok(())
+    }
+
     /// Open intents and mounts, for startup reconciliation against the broker.
     pub fn open_device_grants(&self) -> Result<Vec<(i64, String)>> {
         let mut stmt = self.conn.prepare(
@@ -1891,6 +2149,120 @@ fn release_request_body(request: &ReleaseRequest) -> Result<(String, String)> {
     let body = serde_json::to_string(request).context("serializing release request")?;
     let digest = sha256_hex(body.as_bytes());
     Ok((body, digest))
+}
+
+/// One stored device-allowlist request joined with its decision, if any, before decoding.
+type DeviceAllowlistRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
+fn device_allowlist_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceAllowlistRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+    ))
+}
+
+/// Decodes one stored request. The request digest is re-checked against the stored text, so a
+/// tampered row is refused rather than served, and the state is derived from the stored decision
+/// and the current clock, never from a second column.
+fn device_allowlist_record(row: DeviceAllowlistRow) -> Result<DeviceAllowlistRecord> {
+    let (
+        body,
+        request_sha256,
+        allowlist_sha256,
+        allowlist_bytes,
+        signature_hex,
+        policy_id,
+        approver,
+        key_sha256,
+        entries,
+        issued_unix,
+        expires_unix,
+        imported_by_uid,
+        imported_unix,
+    ) = row;
+    if sha256_hex(body.as_bytes()) != request_sha256 {
+        bail!("stored device allowlist request digest does not match its body");
+    }
+    let request: DeviceAllowlistRequest =
+        serde_json::from_str(&body).context("reading stored device allowlist request")?;
+    request.validate()?;
+    let decision = match (
+        allowlist_sha256,
+        allowlist_bytes,
+        signature_hex,
+        policy_id,
+        approver,
+        key_sha256,
+        entries,
+        issued_unix,
+        expires_unix,
+        imported_by_uid,
+        imported_unix,
+    ) {
+        (
+            Some(allowlist_sha256),
+            Some(allowlist_bytes),
+            Some(signature_hex),
+            Some(policy_id),
+            Some(approver),
+            Some(key_sha256),
+            Some(entries),
+            Some(issued_unix),
+            Some(expires_unix),
+            Some(imported_by_uid),
+            Some(imported_unix),
+        ) => Some(AllowlistDecision {
+            allowlist_sha256,
+            allowlist_bytes,
+            signature_hex,
+            policy_id,
+            approver,
+            key_sha256,
+            entries: entries.max(0) as usize,
+            issued_unix: issued_unix.max(0) as u64,
+            expires_unix: expires_unix.max(0) as u64,
+            imported_by_uid: imported_by_uid.max(0) as u32,
+            imported_unix: imported_unix.max(0) as u64,
+        }),
+        (None, None, None, None, None, None, None, None, None, None, None) => None,
+        _ => bail!(
+            "device allowlist decision for {} is stored incompletely",
+            request.id
+        ),
+    };
+    let state = request.state(decision.is_some(), fsutil::unix_now().max(0) as u64);
+    Ok(DeviceAllowlistRecord {
+        request,
+        request_sha256,
+        request_json: body,
+        state,
+        decision,
+    })
 }
 
 /// Decodes one stored object row. Shared by the full receipt read and the paged RPC read so the

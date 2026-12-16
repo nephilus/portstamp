@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use portstamp::device_allowlist::{DeviceGrant, GrantState};
+use portstamp::device_allowlist::{DeviceAllowlistRecord, DeviceGrant, GrantState};
 use portstamp::release::{DeliveryState, ReleaseOutcome, ReleaseRecord, ReleaseState};
 use portstamp::uploader::token_is_bounded;
 use portstamp::waiver::{WaiverInput, WaiverRecord};
@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use crate::audit_trust::AuditTrust;
+use crate::device_allowlist as device_requests;
+use crate::device_trust::DeviceTrust;
 use crate::options::Roles;
 use crate::protocol::{Reply, Request};
 use crate::release as release_auth;
@@ -115,6 +117,9 @@ impl Access {
                                 | Request::ReleaseImport { .. }
                                 | Request::ReleaseStatus { .. }
                                 | Request::ReleaseDeliver { .. }
+                                | Request::DeviceAllowlistQueue { .. }
+                                | Request::DeviceAllowlistShow { .. }
+                                | Request::DeviceAllowlistImport { .. }
                         ),
                         "the approver may only review queue entries, import signed decisions, start a delivery, and read audit state"
                     ),
@@ -132,6 +137,14 @@ impl Access {
                                 Request::ReleaseQueue { .. } | Request::ReleaseImport { .. }
                             ),
                             "only the approver reviews the release queue and imports release decisions"
+                        );
+                        ensure!(
+                            !matches!(
+                                request,
+                                Request::DeviceAllowlistQueue { .. }
+                                    | Request::DeviceAllowlistImport { .. }
+                            ),
+                            "only the approver reviews the device allowlist queue and imports decisions"
                         );
                         ensure!(
                             !matches!(request, Request::DeliveryVerify { .. }),
@@ -186,6 +199,8 @@ struct Controller {
     /// second grant against the first.
     grants: Mutex<()>,
     waiver_trust: Option<Trust>,
+    /// The pinned device-allowlist approver key for imported decisions, if provisioned.
+    device_trust: Option<DeviceTrust>,
     /// The pinned ST key for audit-hold clearances, if provisioned.
     audit_trust: Option<AuditTrust>,
     access: Access,
@@ -196,6 +211,11 @@ pub fn serve(config: crate::options::Config) -> Result<()> {
         .waiver_trust
         .as_deref()
         .map(Trust::load)
+        .transpose()?;
+    let device_trust = config
+        .device_trust
+        .as_deref()
+        .map(DeviceTrust::load)
         .transpose()?;
     let audit_trust = config
         .audit_trust
@@ -233,6 +253,7 @@ pub fn serve(config: crate::options::Config) -> Result<()> {
         export: Mutex::new(()),
         grants: Mutex::new(()),
         waiver_trust,
+        device_trust,
         audit_trust,
         access,
     });
@@ -663,6 +684,87 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                 Reply::Error(format!("media grants refused: {e:#}"))
             })
         }
+        Request::DeviceAllowlistRequest { job } => {
+            drop(engine);
+            device_allowlist_reply(
+                capture_device_request(controller, job, uid)
+                    .map(|record| Reply::DeviceAllowlistRecord(Box::new(record))),
+            )
+        }
+        Request::DeviceAllowlistImport {
+            request_id,
+            allowlist,
+            signature,
+        } => {
+            let result = (|| {
+                let trust = controller
+                    .device_trust
+                    .as_ref()
+                    .context("no device allowlist trust file is configured")?;
+                let at = portstamp::release::now()?;
+                device_requests::import(
+                    &mut engine.ledger,
+                    trust,
+                    &request_id,
+                    &allowlist,
+                    &signature,
+                    uid,
+                    at,
+                )
+                .map(|record| Reply::DeviceAllowlistRecord(Box::new(record)))
+            })();
+            device_allowlist_reply(result)
+        }
+        Request::DeviceAllowlistShow { id } => {
+            let result = match role {
+                Role::Approver => read_device_for_approver(controller, &engine, &id, uid),
+                Role::Legacy => read_device(&engine, &id, uid),
+                Role::Operator => read_device_for_operator(controller, &engine, &id, uid),
+                Role::Uploader => Err(anyhow!(
+                    "the release uploader cannot read device allowlist requests"
+                )),
+                Role::Maintenance => Err(anyhow!(
+                    "the ST account cannot read device allowlist requests"
+                )),
+            };
+            device_allowlist_reply(result)
+        }
+        Request::DeviceAllowlistList { job, offset } => {
+            let result = (|| {
+                ensure!(
+                    engine.ledger.peer_uid(job)? == uid,
+                    "device allowlist requests are restricted to the job's submitting UID"
+                );
+                let (ids, more) = engine.ledger.device_allowlist_ids(job, offset)?;
+                Ok(Reply::DeviceAllowlistList { ids, more })
+            })();
+            device_allowlist_reply(result)
+        }
+        Request::DeviceAllowlistQueue { offset } => {
+            let result = (|| {
+                let trust = controller
+                    .device_trust
+                    .as_ref()
+                    .context("no device allowlist trust file is configured")?;
+                let at = portstamp::release::now()?;
+                // The self-capture rule belongs to the two-account workflow. In the single
+                // development account there is no second party, so the queue is that account's.
+                let approver_uid = match role {
+                    Role::Legacy => u32::MAX,
+                    _ => uid,
+                };
+                let (entries, more) = engine.ledger.device_allowlist_queue(
+                    &trust.policy_sha256,
+                    &trust.key_sha256,
+                    controller.access.operator(),
+                    approver_uid,
+                    at,
+                    offset,
+                )?;
+                Ok(Reply::DeviceAllowlistQueue { entries, more })
+            })();
+            device_allowlist_reply(result)
+        }
         Request::Audit => match crate::audit::status(&engine.config, &engine.ledger) {
             Ok(status) => Reply::Audit(status),
             Err(e) => Reply::Error(format!("audit status unavailable: {e:#}")),
@@ -1021,6 +1123,108 @@ fn waiver_reply(result: Result<WaiverRecord>) -> Reply {
         Ok(record) => Reply::WaiverRecord(Box::new(record)),
         Err(e) => Reply::Error(format!("waiver refused: {e:#}")),
     }
+}
+
+fn read_device(engine: &Engine, id: &str, uid: u32) -> Result<Reply> {
+    let record = engine
+        .ledger
+        .device_allowlist_request(id)?
+        .context("unknown device allowlist request")?;
+    device_requests::check_requester(&record, uid)?;
+    Ok(Reply::DeviceAllowlistRecord(Box::new(record)))
+}
+
+fn read_device_for_approver(
+    controller: &Controller,
+    engine: &Engine,
+    id: &str,
+    uid: u32,
+) -> Result<Reply> {
+    let trust = controller
+        .device_trust
+        .as_ref()
+        .context("no device allowlist trust file is configured")?;
+    let record = engine
+        .ledger
+        .device_allowlist_request(id)?
+        .context("unknown device allowlist request")?;
+    device_requests::check_scope(&record, trust, controller.access.operator(), uid)?;
+    Ok(Reply::DeviceAllowlistRecord(Box::new(record)))
+}
+
+/// The operator's read of its own request, under the same live scope the approver applies: a
+/// request captured under a retired policy, key or operator account is gone from both sides.
+fn read_device_for_operator(
+    controller: &Controller,
+    engine: &Engine,
+    id: &str,
+    uid: u32,
+) -> Result<Reply> {
+    let trust = controller
+        .device_trust
+        .as_ref()
+        .context("no device allowlist trust file is configured")?;
+    let record = engine
+        .ledger
+        .device_allowlist_request(id)?
+        .context("unknown device allowlist request")?;
+    device_requests::check_scope(&record, trust, controller.access.operator(), u32::MAX)?;
+    ensure!(
+        record.request.requested_by_uid == uid,
+        "device allowlist requests are restricted to the requesting UID"
+    );
+    Ok(Reply::DeviceAllowlistRecord(Box::new(record)))
+}
+
+/// Captures one request. The engine lock is dropped for the broker call, so a slow broker never
+/// blocks status reads, and the capture holds the same serialisation a grant request does.
+fn capture_device_request(
+    controller: &Controller,
+    job: i64,
+    uid: u32,
+) -> Result<DeviceAllowlistRecord> {
+    let trust = controller
+        .device_trust
+        .as_ref()
+        .context("no device allowlist trust file is configured")?;
+    let _operation = controller
+        .grants
+        .try_lock()
+        .map_err(|_| anyhow!("a media grant request is already in progress"))?;
+    let (client, job_request) = {
+        let engine = controller
+            .engine
+            .lock()
+            .map_err(|_| anyhow!("controller unavailable"))?;
+        ensure!(
+            engine.ledger.job(job)?.is_some(),
+            "device allowlist requests need an existing job"
+        );
+        ensure!(
+            engine.ledger.peer_uid(job)? == uid,
+            "device allowlist requests are restricted to the job's submitting UID"
+        );
+        (
+            crate::mediad::Client::new(&engine.config.mediad_socket),
+            engine.ledger.request_id(job)?,
+        )
+    };
+    let devices = client
+        .devices()
+        .context("the media broker could not report attached devices")?;
+    let evidence = device_requests::observation(devices, trust)?;
+    let at = portstamp::release::now()?;
+    let request = device_requests::request(job, job_request, uid, evidence, trust, at)?;
+    let mut engine = controller
+        .engine
+        .lock()
+        .map_err(|_| anyhow!("controller unavailable"))?;
+    device_requests::record(&mut engine.ledger, &request)
+}
+
+fn device_allowlist_reply(result: Result<Reply>) -> Reply {
+    result
+        .unwrap_or_else(|e: anyhow::Error| Reply::Error(format!("device allowlist refused: {e:#}")))
 }
 
 fn read_waiver(engine: &Engine, id: &str, uid: u32) -> Result<WaiverRecord> {
