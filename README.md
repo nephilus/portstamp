@@ -214,6 +214,87 @@ Basic credentials; Nexus user tokens are a licensed feature and their acceptance
 `/v2/` Bearer handshake remains a production-side prerequisite to confirm on the licensed
 installation before the first real release.
 
+## Root-folder intake and job-boundary capacity gate
+
+With `portstamp-jobd --intake-mode root-folders`, the intake root is a container of first-level
+subfolders instead of flat files. Each selected first-level subfolder becomes one child job and
+one delivery milestone in a durable root run; a loose first-level file, symlink or other
+non-directory makes jobd refuse startup rather than skipping it, and hidden dotfiles are ignored
+as in flat intake. Folders are ordered by sorted folder name, independent of token selection
+order. The operator console lists folders, reviews them (`review root folders`), asks
+`Start the root run for the selected folders? y/n`, and opens the first child on the active
+screen; `h` history follows the run as each child starts.
+
+Child sequencing is durable in the additive `root_runs` and `root_children` tables. A child is
+finished and the run advances on the next reaping pass after its delivery receipt is recorded;
+a child whose release request is denied, or that is resolved by an approved or denied waiver
+without delivery, is also terminal and the run advances, recording `delivered`, `denied`,
+`waived_approved`, `waived_denied`, `failed` or `cancelled` for that child. A reported child
+waiting for a release or waiver decision waits. A capacity hold is the only stop; there is no
+skip-to-next, forecasting or automatic retry. A child that reaches a terminal outcome has its
+own job state; the run completes when no child remains nonterminal.
+
+The job-boundary capacity gate uses one strict formula for both root child boundaries and the
+existing flat-intake `Start`: free space must be **strictly greater than**
+`original_size + expanded_limit + audit_reserve + margin`. `audit_reserve` is the existing
+64 MiB headroom (`AUDIT_RESERVE`) and `margin` is one scan scratch chunk (`chunk_size`, default
+`min(64 MiB, --scan-limit)`, `SCAN_SCRATCH_MARGIN_CHUNKS = 1`); both are named code constants,
+not new CLI options. The mapping equals the previously reported reserve, so `Intake.reserve_bytes`
+values are unchanged; flat `Start` was tightened from admitting `free >= need` to requiring
+`free > need`, and the TUI preview uses the same strict comparison. Root child admission runs
+before that child's bytes are staged.
+
+When the gate fails at a child boundary, jobd records a durable job with processing
+`capacity_held` and a detail holding the observed free bytes, the required bytes and the four
+formula components, and stops the root run at that child. The held job has no worker and no
+custody job directory, so no bytes were staged. It is operator-visible (the active screen shows
+`processing  capacity_held` and the reason) and operator-retryable with `t`/`Retry`, which
+rechecks the same strict formula; a still-insufficient retry updates the held reason and leaves
+it held. It needs no ST signature (the audit hold remains the only ST-signed hold). `c`/`Cancel`
+closes a held job and records its child outcome `cancelled`, after which the run can advance. A
+jobd restart keeps the run and any held child durable and never retries it automatically.
+
+After a job's delivery receipt is committed, only that job's expanded derived output files
+(`state/jobs/<id>/output`; the empty output directory remains) are deleted as derived artifacts;
+this applies to each delivered root child and to a delivered flat-intake job. The staged originals, frozen manifest, ledger object rows
+(hashes and ancestry) and receipt evidence are retained; the deletion is recorded in the additive
+`derived_cleanups` table (`job`, `run` naming the root run or NULL for a flat job, `request_id`,
+file count, bytes, `manifest_sha256` over the compact frozen manifest, detail, deletion time). A
+later receipt export for that job reports `derived.status = "deleted_after_delivery"` with the
+frozen files, manifest digest and deletion time, while its objects and originals are unchanged.
+Intermediates are not compressed, and no other job's expanded tree is deleted.
+
+Evidence (CI-run unless noted): `tests/root.py` runs the real jobd on root-folder fixtures and
+proves that a loose first-level file refuses startup (`prove_loose_file_refused`); flat `Start`
+reports the mapped reserve and refuses with the strict formula without creating a job
+(`prove_flat_gate_formula`); a child whose formula fails is a durable `capacity_held` job with no
+custody directory and stops the run, Retry rechecks and leaves it held while insufficient, Cancel
+closes it and the next sorted child then becomes held on its own gate, and cancelling that closes
+the run (`prove_capacity_hold_retry_cancel`); a held child stays held across a daemon restart with
+no automatic retry and an operator Retry moves it once the formula passes
+(`prove_capacity_retry_after_restart`); a denied release advances the run to the next child, records
+`denied`, and completes with no delivery or capability
+(`prove_release_denied_advances`); and an approved or denied waiver advances without delivery,
+recording `waived_approved` then `waived_denied` (`prove_waiver_resolved_advances`).
+`tests/oci.py` (`prove_flat_delivery_cleanup` and `prove_root_run_delivery_cleanup`) runs the
+real jobd, uploader and mock OCI registry and proves that delivering a flat job or the first root
+child deletes that job's expanded output tree, records the `derived_cleanups` row with the frozen
+manifest digest (`run` NULL for flat, the run id for a root child), keeps
+originals/frozen manifest/object rows, exports a later receipt with `deleted_after_delivery` and
+unchanged objects/originals, and leaves the next child's output tree intact after it starts; the
+root proof also shows no cleanup row exists for the undelivered child. `src/bin/jobd/intake.rs` unit tests cover strict equality refused,
+formula saturation, root intake loose-file refusal and recursive child file collection. The
+verify-portstamp `root-folders` feature recipe covers the operator TUI screens as an
+operator/verify-run check, not a CI gate.
+
+Deferrals (v1 does not do these): no capacity forecasting or reservation across future children,
+no background retry or skip-to-next, no automatic retry after restart, no partial resume of a
+boundary-held child other than operator Retry, no new CLI options for reserve or margin, no
+cleanup of expanded trees for jobs or children that were denied, waived, failed or cancelled
+without a delivery receipt, no deletion of originals, frozen manifests, ledger rows or receipts, no
+compression of intermediates, no nested folder grouping beyond first-level subfolders, and no
+dedicated root-run summary TUI screen beyond history and the active child screen.
+
 ## USB media broker (phase 2)
 
 `portstamp-mediad` is a separate, privileged media broker. It ships in the release archive

@@ -227,7 +227,7 @@ impl Engine {
         if abandoned > 0 {
             eprintln!("portstamp-jobd: marked {abandoned} interrupted delivery attempt(s) failed");
         }
-        let intake = Intake::scan(&config.intake, config.source_uid())?;
+        let intake = Intake::scan(&config.intake, config.source_uid(), config.intake_mode)?;
         reconcile(&custody, &mut ledger)?;
         reconcile_device_grants(&config, &mut ledger);
         // The gate is evaluated before any worker is spawned, so a restart under an open hold
@@ -291,7 +291,7 @@ impl Engine {
                 ));
             }
         }
-        Ok(Self {
+        let mut engine = Self {
             config,
             custody: Arc::new(custody),
             ledger,
@@ -301,7 +301,24 @@ impl Engine {
             release_trust,
             releases,
             deliveries: Vec::new(),
-        })
+        };
+        // A durable root run may have a completed child waiting for its cleanup or a pending
+        // next child. Reap/advance resumes only the gate-permitted next step; a capacity-held
+        // child stays held until an operator retries it.
+        engine.reap();
+        Ok(engine)
+    }
+
+    pub fn start_root(
+        &mut self,
+        peer_uid: u32,
+        folders: &[crate::intake::FolderSelection],
+    ) -> Result<i64> {
+        crate::root::start_run(self, peer_uid, folders)
+    }
+
+    pub fn retry_held(&mut self, job: i64) -> Result<()> {
+        crate::root::retry_held(self, job)
     }
 
     pub fn start(
@@ -356,6 +373,28 @@ impl Engine {
         {
             worker.request_cancel();
             return true;
+        }
+        // A root child held at its capacity boundary has no worker. Cancelling closes the held
+        // job and records it as the child's terminal outcome; the root run then advances only on
+        // the next reaping pass.
+        if self.ledger.processing(job).ok() == Some(Processing::CapacityHeld) {
+            let outcome = summary_outcome(
+                Processing::Cancelled,
+                "cancelled by operator while held at the job-boundary capacity gate",
+            );
+            if self.ledger.finish(job, &outcome).is_ok() {
+                if let Ok(Some((run, seq))) = self.ledger.root_run_for_job(job) {
+                    let _ = self.ledger.update_root_child(
+                        run,
+                        seq,
+                        Some(job),
+                        "cancelled",
+                        "cancelled by operator while capacity held",
+                    );
+                }
+                return true;
+            }
+            return false;
         }
         // A job paused at an audit hold has no live worker. Cancelling it is safe and does not
         // resume anything: the incomplete work stays recorded.
@@ -499,6 +538,12 @@ impl Engine {
                 true
             }
         });
+        if let Err(error) = crate::root::cleanup_pending_flat(self) {
+            eprintln!("portstamp-jobd: delivered flat-job cleanup is pending: {error:#}");
+        }
+        if let Err(error) = crate::root::advance(self) {
+            eprintln!("portstamp-jobd: root run advance failed: {error:#}");
+        }
     }
 }
 

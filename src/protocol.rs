@@ -32,6 +32,11 @@ pub enum Request {
     Cancel {
         job: i64,
     },
+    /// Retries one root child held at its job-boundary capacity gate after the operator frees
+    /// space. It re-checks the same strict formula; it never skips to the next child.
+    Retry {
+        job: i64,
+    },
     Export {
         job: i64,
     },
@@ -162,9 +167,14 @@ pub enum Reply {
         entries: Vec<IntakeEntry>,
         more: bool,
         free_bytes: u64,
-        /// Bytes admission reserves beyond the selected originals: the expansion allowance, one
-        /// scan-limit chunk and fixed headroom. The preview uses the daemon's configured value.
+        /// Bytes admission reserves beyond the selected originals: the expanded limit, one
+        /// scan-scratch chunk margin and the 64 MiB audit reserve. The preview uses the daemon's
+        /// configured value and the same strict comparison as admission.
         reserve_bytes: u64,
+        /// True when the intake root is in per-child-job mode: each entry is a first-level
+        /// folder and selecting it starts one child job in a root run.
+        #[serde(default)]
+        root_folders: bool,
     },
     Accepted {
         job: i64,
@@ -261,6 +271,9 @@ pub enum Processing {
     Frozen,
     Scanning,
     Reported,
+    /// A root-run child accepted after its capacity gate failed. It has no worker and moves
+    /// only when the operator retries it after freeing space, or cancels it.
+    CapacityHeld,
     Failed,
     Cancelled,
 }
@@ -271,9 +284,10 @@ impl Processing {
     }
 
     /// Whether a resume may still copy the selected source into custody. Only a job that never
-    /// left staging may; every later state has a published original that is verified in place.
+    /// left staging or was held before staging may; every later state has a published original
+    /// that is verified in place.
     pub fn restages_originals(self) -> bool {
-        matches!(self, Self::Selected | Self::Staging)
+        matches!(self, Self::Selected | Self::Staging | Self::CapacityHeld)
     }
 }
 

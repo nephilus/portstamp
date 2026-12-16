@@ -14,6 +14,7 @@ pub enum ReplyKind {
     History,
     Objects,
     Cancel,
+    Retry,
     Export,
     Waiver,
     Release,
@@ -97,6 +98,7 @@ fn classify(request: &Request) -> ReplyKind {
         Request::History { .. } => ReplyKind::History,
         Request::Objects { .. } => ReplyKind::Objects,
         Request::Cancel { .. } => ReplyKind::Cancel,
+        Request::Retry { .. } => ReplyKind::Retry,
         Request::Export { .. } => ReplyKind::Export,
         Request::WaiverRequest { .. }
         | Request::WaiverImport { .. }

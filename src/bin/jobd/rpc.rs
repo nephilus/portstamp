@@ -355,6 +355,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
         Ok(engine) => engine,
         Err(_) => return Reply::Error("controller unavailable".into()),
     };
+    engine.reap();
     match request {
         Request::Intake { offset } => {
             let (entries, more) = engine.intake.page(offset);
@@ -365,6 +366,21 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                 more,
                 free_bytes: crate::fsutil::free_bytes(&engine.config.state),
                 reserve_bytes: crate::intake::non_original_reserve(&engine.config),
+                root_folders: engine.intake.root_folders(),
+            }
+        }
+        Request::Retry { job } => {
+            let result = (|| {
+                ensure!(
+                    engine.ledger.peer_uid(job)? == uid,
+                    "retry is restricted to the job's submitting UID"
+                );
+                engine.retry_held(job)?;
+                engine.ledger.job(job)
+            })();
+            match result {
+                Ok(summary) => Reply::Status(summary),
+                Err(e) => Reply::Error(format!("{e:#}")),
             }
         }
         Request::Start { selected } => start(&mut engine, uid, selected),
@@ -388,6 +404,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
         }
         Request::Cancel { job } => {
             if engine.cancel(job) {
+                engine.reap();
                 Reply::Cancelled
             } else {
                 Reply::Error("no matching active job".into())
@@ -1592,6 +1609,21 @@ fn import_waiver(
 }
 
 fn start(engine: &mut Engine, uid: u32, selected: Vec<String>) -> Reply {
+    if engine.config.intake_mode == crate::options::IntakeMode::RootFolders {
+        let folders = match engine.intake.resolve_folders(&selected) {
+            Ok(folders) => folders,
+            Err(e) => return Reply::Error(format!("selection refused: {e}")),
+        };
+        match engine.start_root(uid, &folders) {
+            Ok(job) => {
+                eprintln!(
+                    "portstamp-jobd: root run accepted from local peer uid {uid}; first child job {job}"
+                );
+                return Reply::Accepted { job };
+            }
+            Err(e) => return Reply::Error(format!("selection refused: {e}")),
+        }
+    }
     let selections = match engine.intake.resolve(&selected) {
         Ok(selections) => selections,
         Err(e) => return Reply::Error(format!("selection refused: {e}")),

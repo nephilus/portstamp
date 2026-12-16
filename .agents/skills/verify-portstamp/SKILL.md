@@ -47,7 +47,9 @@ bash .agents/skills/verify-portstamp/teardown.sh --evidence <that evidence dir>
 ```
 
 The launch uses an isolated scratch workspace, private tmux socket and unique file paths. It never
-touches `~/Work/portstamp` or an already-running instance.
+touches `~/Work/portstamp` or an already-running instance. Pass `--root-folders` to launch the
+root-folder intake fixture (`batch-a`, `batch-b`), and add `--capacity-hold` to force the first
+child into the job-boundary `capacity_held` screen; see `features/root-folders.md`.
 
 ## Doctor
 

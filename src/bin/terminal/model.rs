@@ -80,6 +80,8 @@ pub struct Intake {
     pub free_bytes: u64,
     /// Non-original reserve reported by jobd, so the preview matches daemon admission.
     pub reserve_bytes: u64,
+    /// Root-folder mode: each intake entry is a first-level folder and one child job.
+    pub root_folders: bool,
     pub offset: u32,
     pub cursor: usize,
     pub selected: BTreeSet<String>,
@@ -146,6 +148,7 @@ impl App {
                 more: false,
                 free_bytes: 0,
                 reserve_bytes: 0,
+                root_folders: false,
                 offset: 0,
                 cursor: 0,
                 selected: BTreeSet::new(),
@@ -206,14 +209,16 @@ impl App {
     }
 
     /// The free space reported is the custody filesystem, which must hold the originals plus the
-    /// reserve jobd enforces (expansion allowance, one scan-limit chunk and fixed headroom), so
-    /// the preview uses the daemon's configured reserve rather than a local default.
+    /// reserve jobd enforces (expanded limit, one scan-scratch chunk margin and the 64 MiB audit
+    /// reserve), so the preview uses the daemon's configured reserve and strict comparison.
     pub fn intake_shortfall(&self) -> Option<u64> {
         let need = self
             .selected_bytes()
             .saturating_add(self.intake.reserve_bytes);
-        need.checked_sub(self.intake.free_bytes)
-            .filter(|gap| *gap > 0)
+        // The daemon's gate is strict: free space equal to the requirement is refused, so the
+        // smallest admitted value is requirement + 1.
+        let minimum = need.saturating_add(1);
+        (self.intake.free_bytes < minimum).then(|| minimum - self.intake.free_bytes)
     }
 
     pub fn open_active(&mut self, job: i64) {
@@ -349,6 +354,7 @@ pub fn processing_label(p: Processing) -> &'static str {
         Processing::Frozen => "frozen",
         Processing::Scanning => "scanning",
         Processing::Reported => "reported",
+        Processing::CapacityHeld => "capacity_held",
         Processing::Failed => "failed",
         Processing::Cancelled => "cancelled",
     }

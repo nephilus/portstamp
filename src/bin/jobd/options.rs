@@ -19,6 +19,14 @@ enum ScanBackend {
     Clamscan,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum IntakeMode {
+    /// Each first-level file under the intake root is one selectable original (the existing flow).
+    Files,
+    /// Each first-level subfolder is one selectable child job in a durable root run.
+    RootFolders,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "portstamp-jobd",
@@ -30,6 +38,9 @@ pub struct Options {
     pub socket: PathBuf,
     #[arg(long, value_name = "PATH")]
     pub intake: PathBuf,
+    /// Intake shape: flat files, or first-level folders each becoming one child job in a root run.
+    #[arg(long, value_enum, default_value = "files")]
+    pub intake_mode: IntakeMode,
     #[arg(long, value_name = "PATH")]
     pub state: PathBuf,
     /// Use a directory of unmanaged definitions, for local development.
@@ -164,6 +175,7 @@ pub struct Options {
 pub struct Config {
     pub socket: PathBuf,
     pub intake: PathBuf,
+    pub intake_mode: IntakeMode,
     pub state: PathBuf,
     pub definitions: PathBuf,
     pub definitions_managed: bool,
@@ -363,6 +375,7 @@ impl Options {
         Ok(Config {
             socket: self.socket,
             intake: self.intake,
+            intake_mode: self.intake_mode,
             state: self.state,
             definitions,
             definitions_managed,
@@ -438,6 +451,7 @@ mod tests {
         Options {
             socket: "/s".into(),
             intake: "/i".into(),
+            intake_mode: IntakeMode::Files,
             state: "/st".into(),
             definitions: Some("/d".into()),
             definitions_store: None,

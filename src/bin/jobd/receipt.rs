@@ -166,6 +166,10 @@ struct Derived {
     status: &'static str,
     files: Option<Vec<custody::FrozenFile>>,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted_unix: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -185,6 +189,7 @@ pub struct ExportSnapshot {
     release: Option<portstamp::release::ReleaseRecord>,
     grants: Vec<DeviceGrant>,
     allowlist: Vec<DeviceAllowlistRecord>,
+    cleanup: Option<crate::ledger::DerivedCleanup>,
     request: String,
     peer_uid: u32,
 }
@@ -221,6 +226,7 @@ impl ExportSnapshot {
             release: ledger.latest_release(job)?,
             grants: ledger.device_grants(job)?,
             allowlist: ledger.device_allowlist_requests(job)?,
+            cleanup: ledger.derived_cleanup(job)?,
             request: ledger.request_id(job)?,
             peer_uid: ledger.peer_uid(job)?,
         })
@@ -250,21 +256,55 @@ pub(crate) fn render(custody: &custody::Custody, snapshot: &ExportSnapshot) -> R
         release,
         grants,
         allowlist,
+        cleanup,
         request,
         peer_uid,
     } = snapshot;
     let job = summary.job;
-    let derived = match custody.validate_frozen(job) {
-        Ok(tree) => Derived {
-            status: "verified",
-            files: Some(tree.files),
-            detail: None,
-        },
-        Err(e) => Derived {
-            status: "missing_or_changed",
-            files: None,
-            detail: Some(format!("{e:#}")),
-        },
+    let derived = if let Some(cleanup) = cleanup {
+        // The delivered child's expanded output tree was deleted as a derived artifact. The
+        // hashes and ancestry remain in the frozen manifest and the receipt's objects; the
+        // deletion row supplies the time and the manifest digest.
+        let (files, detail) = match custody.frozen_manifest(job) {
+            Ok(files) => (
+                Some(files),
+                format!(
+                    "{}; recorded at unix {}; original files and object hashes/ancestry retained",
+                    cleanup.detail, cleanup.deleted_unix
+                ),
+            ),
+            Err(e) => (
+                None,
+                format!(
+                    "{}; recorded at unix {}; frozen manifest unavailable: {e:#}",
+                    cleanup.detail, cleanup.deleted_unix
+                ),
+            ),
+        };
+        Derived {
+            status: "deleted_after_delivery",
+            files,
+            detail: Some(detail),
+            deleted_unix: Some(cleanup.deleted_unix),
+            manifest_sha256: Some(cleanup.manifest_sha256.clone()),
+        }
+    } else {
+        match custody.validate_frozen(job) {
+            Ok(tree) => Derived {
+                status: "verified",
+                files: Some(tree.files),
+                detail: None,
+                deleted_unix: None,
+                manifest_sha256: None,
+            },
+            Err(e) => Derived {
+                status: "missing_or_changed",
+                files: None,
+                detail: Some(format!("{e:#}")),
+                deleted_unix: None,
+                manifest_sha256: None,
+            },
+        }
     };
     let release = release.as_ref().map(|record| Release {
         authorization_id: &record.request.id,

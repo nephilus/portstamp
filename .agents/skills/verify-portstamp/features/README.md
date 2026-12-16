@@ -63,3 +63,4 @@ commands, and observable proof.
 - [Receipt](./receipt.md) covers console export, receipt JSON, ledger rows and report-only claims.
 - [USB allowlist request and approve](./usb-allowlist.md) covers broker fixture classification, `w` capture, approver CLI sign/import and receipt evidence.
 - [Approver console](./approver-console.md) covers the approver TUI at 80x24, its single-account queue state and its limits.
+- [Root-folder intake and job-boundary capacity gate](./root-folders.md) covers `--intake-mode root-folders`, per-child root runs, capacity holds with retry/cancel, delivery cleanup and child advance outcomes.

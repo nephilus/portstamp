@@ -161,6 +161,28 @@ fn attempt(
             session
                 .acknowledge()
                 .context("acknowledging the recorded delivery")?;
+            // A delivered root child's expanded output tree is a derived artifact. Delete it
+            // only after the delivery receipt is committed; if this fails, the root advance
+            // pass retries the idempotent cleanup before starting the next child.
+            match ledger.release(request_id) {
+                Ok(Some(record)) => {
+                    if let Err(error) = crate::root::cleanup_delivered(
+                        custody,
+                        ledger,
+                        record.request.job,
+                        request_id,
+                    ) {
+                        eprintln!(
+                            "portstamp-jobd: expanded tree cleanup for delivered job {} is pending: {error:#}",
+                            record.request.job
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "portstamp-jobd: could not look up delivery {request_id} for cleanup: {error:#}"
+                ),
+            }
             Ok(())
         }
         Ok(crate::uploader::DeliveryResult::Failed { detail }) => {

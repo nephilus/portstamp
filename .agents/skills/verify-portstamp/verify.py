@@ -295,13 +295,16 @@ class Tmux:
 
 
 class Workspace:
-    def __init__(self, root, scratch, evidence, usb, pipeline, jobd_client):
+    def __init__(self, root, scratch, evidence, usb, pipeline, jobd_client,
+                 root_folders=False, capacity_hold=False):
         self.root = root
         self.scratch = scratch
         self.evidence = evidence
         self.usb = usb
         self.pipeline = pipeline
         self.jobd_client = jobd_client
+        self.root_folders = root_folders
+        self.capacity_hold = capacity_hold
         self.daemon = None
         self.mediad = None
         self.tmux = None
@@ -315,6 +318,14 @@ class Workspace:
         self.ws = self.scratch / "ws"
         self.ws.mkdir(mode=0o700)
         self.daemon = self.pipeline.Daemon(self.ws)
+        if self.root_folders:
+            intake = self.daemon.intake
+            notes = (intake / "notes.txt").read_bytes()
+            nested = (intake / "nested.zip").read_bytes()
+            self.pipeline.replace_intake(self.daemon, {
+                "batch-a": [("nested.zip", nested), ("notes.txt", notes)],
+                "batch-b": [("empty.txt", b""), ("notes.txt", notes)],
+            })
         keys_dir = self.scratch / "keys"
         keys_dir.mkdir(mode=0o700)
         self.keys_dir = keys_dir
@@ -342,10 +353,17 @@ class Workspace:
             self.scratch, sysfs=self.sysfs, dev=self.dev, usbguard=self.usbguard
         )
         self.usb.wait_socket(self.mediad, self.mediad_sock, self.mediad_log)
+        start_extra = ("--intake-mode", "root-folders") if self.root_folders else ()
+        expanded_limit = 262144
+        if self.capacity_hold:
+            stat = os.statvfs(self.ws)
+            expanded_limit = stat.f_bavail * stat.f_frsize
         self.daemon.start(
+            *start_extra,
             "--mediad-socket", str(self.mediad_sock),
             "--device-trust", str(self.device_trust),
             "--waiver-trust", str(self.waiver_trust),
+            expanded_limit=expanded_limit,
             clamd=self.pipeline.CLAMD,
             timeout=30,
             definitions_age=3600,
@@ -364,9 +382,10 @@ class Workspace:
         self.tmux.tmux("set-option", "-w", "-t", "verify", "remain-on-exit", "on")
         self.pane_rows = self.tmux.verify_panes_80x24()
         self.operator, self.approver = self.tmux.panes
+        first_entry = "[ ] batch-a" if self.root_folders else "[ ] nested.zip"
         self.tmux.wait(
             self.operator,
-            ["PORTSTAMP  DEVELOPMENT / REPORT-ONLY", "intake", "[ ] nested.zip"],
+            ["PORTSTAMP  DEVELOPMENT / REPORT-ONLY", "intake", first_entry],
             timeout=20,
             label="operator TUI",
         )
@@ -450,6 +469,8 @@ class Workspace:
             "tmux_session": "verify",
             "operator_pane": self.operator,
             "approver_pane": self.approver,
+            "root_folders": self.root_folders,
+            "capacity_hold": self.capacity_hold,
         }
 
 
@@ -1352,7 +1373,12 @@ def cmd_launch(args):
         scratch = Path(tempfile.mkdtemp(prefix="portstamp-launch-"))
     write_environment(evidence, root)
     usb, pipeline, jobd_client = load_helpers(root)
-    workspace = Workspace(root, scratch, evidence, usb, pipeline, jobd_client)
+    if args.capacity_hold and not args.root_folders:
+        raise SystemExit("--capacity-hold requires --root-folders")
+    workspace = Workspace(
+        root, scratch, evidence, usb, pipeline, jobd_client,
+        root_folders=args.root_folders, capacity_hold=args.capacity_hold,
+    )
     try:
         workspace.setup()
     except BaseException:
@@ -1454,6 +1480,10 @@ def main():
     launch = sub.add_parser("launch", help="launch jobd, mediad and both TUI panes for manual driving")
     launch.add_argument("--workspace", help="scratch workspace path (must be empty)")
     launch.add_argument("--artifacts-dir", help="evidence directory")
+    launch.add_argument("--root-folders", action="store_true",
+                        help="use root-folder intake fixtures and --intake-mode root-folders")
+    launch.add_argument("--capacity-hold", action="store_true",
+                        help="with --root-folders, force the first child held at the capacity gate")
     launch.set_defaults(func=cmd_launch)
     teardown = sub.add_parser("teardown", help="stop a launched instance and preserve evidence")
     teardown.add_argument("--evidence", required=True, help="evidence directory holding launch.json")
