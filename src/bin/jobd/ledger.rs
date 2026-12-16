@@ -867,10 +867,51 @@ impl Ledger {
     /// one transaction. The decision is stored, not recomputed at export, so a receipt cannot
     /// claim freshness the job never had.
     pub fn finish(&mut self, job: i64, outcome: &Outcome) -> Result<()> {
+        self.finish_inner(job, outcome, None)
+    }
+
+    /// Commits one root child's terminal cancellation outcome and its `root_children` outcome in
+    /// one transaction. A crash cannot leave the job terminal while the child still looks held.
+    pub fn finish_root_child(
+        &mut self,
+        job: i64,
+        outcome: &Outcome,
+        run: i64,
+        seq: i64,
+        child_outcome: &str,
+        child_detail: &str,
+    ) -> Result<()> {
+        self.finish_inner(job, outcome, Some((run, seq, child_outcome, child_detail)))
+    }
+
+    fn finish_inner(
+        &mut self,
+        job: i64,
+        outcome: &Outcome,
+        child: Option<(i64, i64, &str, &str)>,
+    ) -> Result<()> {
         let current = self.processing(job)?;
         // Recording a terminal state twice is not an error; the worker may report a failure after
         // the job already recorded its own outcome.
         if current == outcome.processing {
+            if let Some((run, seq, child_outcome, child_detail)) = child {
+                let changed = self.conn.execute(
+                    "UPDATE root_children SET outcome = ?4, detail = ?5, updated = ?6
+                     WHERE run = ?1 AND seq = ?2 AND job = ?3",
+                    params![
+                        run,
+                        seq,
+                        job,
+                        child_outcome,
+                        child_detail,
+                        fsutil::unix_now()
+                    ],
+                )?;
+                ensure!(
+                    changed == 1,
+                    "root child {run}:{seq} is not linked to job {job}"
+                );
+            }
             return Ok(());
         }
         if !transition_allowed(current, outcome.processing) {
@@ -905,6 +946,24 @@ impl Ledger {
                 serde_json::to_string(&outcome.reasons)?,
             ],
         )?;
+        if let Some((run, seq, child_outcome, child_detail)) = child {
+            let changed = tx.execute(
+                "UPDATE root_children SET outcome = ?4, detail = ?5, updated = ?6
+                 WHERE run = ?1 AND seq = ?2 AND job = ?3",
+                params![
+                    run,
+                    seq,
+                    job,
+                    child_outcome,
+                    child_detail,
+                    fsutil::unix_now()
+                ],
+            )?;
+            ensure!(
+                changed == 1,
+                "root child {run}:{seq} is not linked to job {job}"
+            );
+        }
         tx.commit()?;
         Ok(())
     }
@@ -4019,5 +4078,59 @@ mod tests {
             .next()
             .expect("one open grant");
         assert_eq!(open, "b".repeat(64));
+    }
+    #[test]
+    fn root_child_cancel_commits_job_and_child_together() {
+        let (_dir, mut ledger) = ledger();
+        let files = vec![JobFile {
+            seq: 0,
+            token: "t0".into(),
+            name: "alpha/f".into(),
+            bytes: 1,
+            sha256: String::new(),
+            dev: 1,
+            ino: 1,
+        }];
+        let run = ledger
+            .create_root_run("/intake", 1000, &[("alpha".into(), 1, "[]".into())])
+            .expect("creating root run");
+        let job = ledger
+            .create_root_child_job(run, 0, "req", 1000, &files, Some("capacity hold"))
+            .expect("creating held child");
+        let mut outcome = failed("cancelled by operator while capacity held");
+        outcome.processing = Processing::Cancelled;
+
+        // A mismatched child link fails the whole transaction, leaving the job held.
+        assert!(
+            ledger
+                .finish_root_child(job, &outcome, run, 1, "cancelled", "cancelled")
+                .is_err()
+        );
+        assert_eq!(
+            ledger.processing(job).expect("processing state"),
+            Processing::CapacityHeld
+        );
+        assert_eq!(
+            ledger
+                .root_child(run, 0)
+                .expect("reading child")
+                .expect("child exists")
+                .outcome,
+            "capacity_held"
+        );
+
+        ledger
+            .finish_root_child(job, &outcome, run, 0, "cancelled", "cancelled")
+            .expect("committing cancellation");
+        assert_eq!(
+            ledger.processing(job).expect("processing state"),
+            Processing::Cancelled
+        );
+        let child = ledger
+            .root_child(run, 0)
+            .expect("reading child")
+            .expect("child exists");
+        assert_eq!(child.job, Some(job));
+        assert_eq!(child.outcome, "cancelled");
     }
 }

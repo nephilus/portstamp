@@ -225,6 +225,59 @@ def prove_capacity_retry_after_restart():
           'operator Retry moves it after the formula passes', flush=True)
 
 
+def prove_cancel_split_state_reconciled():
+    with tempfile.TemporaryDirectory(prefix='pstamp-root-split-') as temp:
+        root = Path(temp)
+        daemon = Daemon(root)
+        try:
+            pipeline.replace_intake(daemon, {
+                'alpha': [('a.txt', b'alpha\n')],
+                'beta': [('b.txt', b'beta\n')],
+            })
+            big = 1 << 60
+            daemon.start('--intake-mode', 'root-folders', expanded_limit=big,
+                         definitions_age=3600)
+            first, _ = start_root(daemon)
+            assert refresh(daemon, first)['processing'] == 'capacity_held'
+            daemon.close()
+
+            # Simulate the crash window between recording the job's terminal cancellation and
+            # updating its root child row.
+            with sqlite3.connect(root / 'state' / 'ledger.sqlite3') as db:
+                db.execute(
+                    "UPDATE jobs SET processing = 'cancelled', detail = ? WHERE job = ?",
+                    ('cancelled by operator while held at the job-boundary capacity gate',
+                     first),
+                )
+            rows = root_children(daemon)
+            assert rows[0]['outcome'] == 'capacity_held' and rows[0]['job'] == first, rows
+            assert rows[1]['outcome'] == 'pending' and rows[1]['job'] is None, rows
+
+            daemon.start('--intake-mode', 'root-folders', expanded_limit=big,
+                         definitions_age=3600)
+            rows = root_children(daemon)
+            assert rows[0]['outcome'] == 'cancelled' and rows[0]['job'] == first, rows
+            second = rows[1]['job']
+            assert second is not None and second != first, rows
+            assert rows[1]['outcome'] == 'capacity_held', rows
+            assert refresh(daemon, second)['processing'] == 'capacity_held'
+
+            assert daemon.call('Cancel', job=second) == 'Cancelled'
+            poll(
+                lambda: (lambda current: current if current and current[0]['status'] == 'complete'
+                         else None)(root_runs(daemon)),
+                timeout=10,
+            )
+            rows = root_children(daemon)
+            assert [row['outcome'] for row in rows] == ['cancelled', 'cancelled'], rows
+            assert refresh(daemon, second)['processing'] == 'cancelled'
+        finally:
+            daemon.close()
+    print('PASS: a restart reconciles a capacity_held child whose job was already cancelled, '
+          'advances the root run, and a fresh held cancel commits the job and child atomically',
+          flush=True)
+
+
 def prove_release_denied_advances():
     with tempfile.TemporaryDirectory(prefix='pstamp-root-denied-') as temp:
         root = Path(temp)
@@ -354,6 +407,7 @@ def main():
         prove_flat_gate_formula,
         prove_capacity_hold_retry_cancel,
         prove_capacity_retry_after_restart,
+        prove_cancel_split_state_reconciled,
         prove_release_denied_advances,
         prove_waiver_resolved_advances,
     ]

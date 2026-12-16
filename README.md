@@ -272,8 +272,10 @@ custody directory and stops the run, Retry rechecks and leaves it held while ins
 closes it and the next sorted child then becomes held on its own gate, and cancelling that closes
 the run (`prove_capacity_hold_retry_cancel`); a held child stays held across a daemon restart with
 no automatic retry and an operator Retry moves it once the formula passes
-(`prove_capacity_retry_after_restart`); a denied release advances the run to the next child, records
-`denied`, and completes with no delivery or capability
+(`prove_capacity_retry_after_restart`); a restart reconciles a `capacity_held` child whose job
+was already cancelled in a simulated split commit, advances the run, and a fresh held Cancel
+updates both rows atomically (`prove_cancel_split_state_reconciled`); a denied release advances
+the run to the next child, records `denied`, and completes with no delivery or capability
 (`prove_release_denied_advances`); and an approved or denied waiver advances without delivery,
 recording `waived_approved` then `waived_denied` (`prove_waiver_resolved_advances`).
 `tests/oci.py` (`prove_flat_delivery_cleanup` and `prove_root_run_delivery_cleanup`) runs the
@@ -283,9 +285,11 @@ manifest digest (`run` NULL for flat, the run id for a root child), keeps
 originals/frozen manifest/object rows, exports a later receipt with `deleted_after_delivery` and
 unchanged objects/originals, and leaves the next child's output tree intact after it starts; the
 root proof also shows no cleanup row exists for the undelivered child. `src/bin/jobd/intake.rs` unit tests cover strict equality refused,
-formula saturation, root intake loose-file refusal and recursive child file collection. The
-verify-portstamp `root-folders` feature recipe covers the operator TUI screens as an
-operator/verify-run check, not a CI gate.
+formula saturation, root intake loose-file refusal and recursive child file collection, and
+`src/bin/jobd/ledger.rs` proves root-child cancellation rolls back on a mismatched child link
+and commits the job and child rows together on the valid link. The verify-portstamp
+`root-folders` feature recipe covers the operator TUI screens as an operator/verify-run check,
+not a CI gate.
 
 Deferrals (v1 does not do these): no capacity forecasting or reservation across future children,
 no background retry or skip-to-next, no automatic retry after restart, no partial resume of a

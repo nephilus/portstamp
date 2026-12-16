@@ -382,19 +382,19 @@ impl Engine {
                 Processing::Cancelled,
                 "cancelled by operator while held at the job-boundary capacity gate",
             );
-            if self.ledger.finish(job, &outcome).is_ok() {
-                if let Ok(Some((run, seq))) = self.ledger.root_run_for_job(job) {
-                    let _ = self.ledger.update_root_child(
-                        run,
-                        seq,
-                        Some(job),
-                        "cancelled",
-                        "cancelled by operator while capacity held",
-                    );
-                }
-                return true;
-            }
-            return false;
+            let result = match self.ledger.root_run_for_job(job) {
+                Ok(Some((run, seq))) => self.ledger.finish_root_child(
+                    job,
+                    &outcome,
+                    run,
+                    seq,
+                    "cancelled",
+                    "cancelled by operator while capacity held",
+                ),
+                Ok(None) => self.ledger.finish(job, &outcome),
+                Err(_) => return false,
+            };
+            return result.is_ok();
         }
         // A job paused at an audit hold has no live worker. Cancelling it is safe and does not
         // resume anything: the incomplete work stays recorded.

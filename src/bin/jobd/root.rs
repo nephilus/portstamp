@@ -71,14 +71,52 @@ pub fn advance(engine: &mut Engine) -> Result<()> {
                 }
                 return start_pending(engine, &run, &child);
             }
-            "capacity_held" | "waiting" => return Ok(()),
+            "waiting" => return Ok(()),
             "delivered" | "denied" | "waived_approved" | "waived_denied" | "failed"
             | "cancelled" => continue,
-            "active" => {
+            "capacity_held" | "active" => {
                 let Some(job) = child.job else {
                     return Ok(());
                 };
                 let processing = engine.ledger.processing(job)?;
+                // A capacity-held child row must agree with its job. If a crash from an older
+                // split commit left the job terminal or active while the row still says held,
+                // reconcile from the durable job state instead of stopping the run forever.
+                if child.outcome == "capacity_held" {
+                    match processing {
+                        Processing::CapacityHeld => return Ok(()),
+                        Processing::Cancelled | Processing::Failed => {
+                            let summary = engine.ledger.job(job)?.context("unknown child job")?;
+                            let (outcome_text, detail) = match processing {
+                                Processing::Cancelled => {
+                                    ("cancelled", "cancelled by operator while capacity held")
+                                }
+                                _ => ("failed", summary.detail.as_str()),
+                            };
+                            engine.ledger.update_root_child(
+                                run.id,
+                                child.seq,
+                                Some(job),
+                                outcome_text,
+                                detail,
+                            )?;
+                            continue;
+                        }
+                        _ => {
+                            // The job moved on (for example Retry committed job staging before
+                            // the child row flipped): normalize the child row and inspect it again
+                            // as an active child below.
+                            let summary = engine.ledger.job(job)?.context("unknown child job")?;
+                            engine.ledger.update_root_child(
+                                run.id,
+                                child.seq,
+                                Some(job),
+                                "active",
+                                &summary.detail,
+                            )?;
+                        }
+                    }
+                }
                 match processing {
                     Processing::CapacityHeld => {
                         let summary = engine.ledger.job(job)?.context("unknown child job")?;
