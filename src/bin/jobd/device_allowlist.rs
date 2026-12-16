@@ -21,11 +21,12 @@ use crate::device_trust::DeviceTrust;
 use crate::ledger::Ledger;
 use portstamp::mediad::DeviceView;
 
-/// The single attached device the broker reports as unlisted and not rejected. A hub, composite,
-/// network or non-storage device is refused here for the same reason the broker refuses it: a
-/// signed allowlist could never admit it, so no request is recorded for one. The device may have
-/// no block node yet — the USBGuard baseline blocks storage before authorization — and that is
-/// the state this captures; it is recorded as absent evidence, never authorized to enumerate.
+/// The single attached device the broker reports as unlisted and not rejected. A device the broker
+/// reports as rejected — a composite interface, a network interface, a non-storage class, or a
+/// device behind a hub — is refused here for the same reason the broker refuses it: a signed
+/// allowlist could never admit it, so no request is recorded for one. The device may have no block
+/// node yet — the USBGuard baseline blocks storage before authorization — and that is the state
+/// this captures; it is recorded as absent evidence, never authorized to enumerate.
 pub(crate) fn observation(
     devices: Vec<DeviceView>,
     trust: &DeviceTrust,

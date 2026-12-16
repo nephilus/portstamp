@@ -2,9 +2,10 @@
 
 The broker proofs run with a fake sysfs tree and a fake USBGuard CLI: no real USB device, no
 root, and no host policy is touched. They prove the signed allowlist is required and verified,
-that hubs, composites, network interfaces and non-storage interfaces are classified out, and
-that a selected device is authorized before a mount is attempted and re-blocked when the mount
-fails. The jobd proofs use a protocol-faithful fixture broker so the additive `device_grants`
+that a composite interface, a network interface, a non-storage interface and a device behind a hub
+are classified out, and that a selected device is authorized before a mount is attempted and
+re-blocked when the mount fails. The jobd proofs use a protocol-faithful fixture broker so the
+additive `device_grants`
 table, the operator RPCs and the receipt's intake evidence can be proved without a scanner or a
 privileged mount. The successful mount path itself is covered by the broker's Rust unit tests
 with an explicit fake mount backend; this file proves the refusals and the durable record.
@@ -276,8 +277,8 @@ def prove_broker(root):
         assert 'hub' in by_port['1-6.1']['rejected'], by_port['1-6.1']
         for rejected in ('1-3', '1-4', '1-5', '1-6.1'):
             assert by_port[rejected]['allowlisted'] is False, by_port[rejected]
-        print('PASS: direct storage is selected while hubs, composites, NICs and HID are refused',
-              flush=True)
+        print('PASS: direct storage is selected while a composite interface, a network interface, '
+              'HID and a device behind a hub are refused', flush=True)
 
         reply = jobd_client.call(sock, 'Grant', grant_id='a' * 64, job=1,
                                  request_id='req-fixture', reply_timeout=10)
@@ -592,7 +593,7 @@ def prove_device_allowlist_requests(root):
     try:
         job = daemon.submit('notes.txt')
 
-        # A capture needs exactly one attached, unlisted, mountable device on a permitted port.
+        # A capture needs exactly one attached, unlisted, not-rejected device on a permitted port.
         broker.devices = []
         refused = daemon.call('DeviceAllowlistRequest', job=job, reply_timeout=10)
         assert 'no unlisted mass-storage device' in refused['Error'], refused
@@ -761,9 +762,9 @@ def prove_blocked_device_capture(root):
     """A USBGuard-blocked stick has no block child; its first request must still be captured.
 
     The real broker answers `Devices` for a sysfs device with an 08/06/50 interface and no block
-    child, exactly the default-block deployment's state, and that answer is fed to a real jobd's
-    capture. The observation must record the absent block node as null, never authorize the device
-    to make it enumerate.
+    child — a simulation of the interface-visible blocked state the broker's code describes, not a
+    verified hardware state — and that answer is fed to a real jobd's capture. The observation must
+    record the absent block node as null, never authorize the device to make it enumerate.
     """
     keys = Keys(root)
     sysfs, dev = root / 'sys', root / 'dev'
