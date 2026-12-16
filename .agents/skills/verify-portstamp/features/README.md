@@ -27,7 +27,9 @@ index before driving the app, then use the matching feature file as the recipe.
   claims and preserves evidence under `artifacts/verify-portstamp/<UTC>-<pid>/`.
 - For one feature interactively, run `bash .agents/skills/verify-portstamp/launch.sh`, use the
   printed socket, tmux command and pane IDs, then run
-  `bash .agents/skills/verify-portstamp/teardown.sh --evidence <dir>`.
+  `bash .agents/skills/verify-portstamp/teardown.sh --evidence <dir>`. Teardown validates the
+  per-run nonce marker in scratch and refuses stale/mismatched records before touching processes
+  or paths; prove this with `bash .agents/skills/verify-portstamp/test_teardown.sh`.
 - Capture the action and resulting state, not only the final screen. Keep evidence after teardown.
 - Treat unexpected commands as failures: default `run.sh` must exit non-zero on the first missing
   README claim and write `failure.txt` with partial evidence.

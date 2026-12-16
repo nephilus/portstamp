@@ -124,7 +124,7 @@ Each run writes to `artifacts/verify-portstamp/<UTC>-<pid>/` (or `--artifacts-di
 - `exit-codes.json` / `exit-codes.txt`: build, CLI, TUI and TUI-quit exit codes, including expected
   non-zero refusals (impostor signature, different body).
 - `broker-devices.json`, `broker-status.json`, `usbguard-calls.log`, `jobd.log`, `mediad.log`,
-  `failure.txt` on failure, `environment.json`, `doctor.txt`.
+  `teardown-selftest.txt`, `failure.txt` on failure, `environment.json`, `doctor.txt`.
 
 Proof standards: capture the user action and resulting state, verify side effects in the receipt
 and ledger alongside the screen, and treat non-zero expected refusals as evidence only when the
@@ -136,15 +136,27 @@ the partial evidence.
 `run.sh` kills only the processes it started (`pipeline.Daemon.close`, the `mediad` handle, the
 private tmux server) and removes its `/tmp/portstamp-verify-*` scratch directory. It never kills
 by process name. Cleanup copies logs, the receipt and a SQLite snapshot into the evidence
-directory first, then removes scratch; evidence is never deleted. `launch.sh` leaves its workspace
-running until `teardown.sh --evidence <dir>` stops its exact recorded PIDs/tmux server, copies
-logs/ledger/receipts to evidence, and removes the scratch workspace.
+directory first, then removes scratch; evidence is never deleted.
+
+`launch.sh` leaves its workspace running until `teardown.sh --evidence <dir>` stops its exact
+recorded PIDs/tmux server, copies logs/ledger/receipts to evidence, and removes the scratch
+workspace. Launch creates a harness-owned marker directory child inside scratch containing a
+per-run 64-hex nonce and records the marker paths and nonce in `launch.json`. Teardown validates
+that marker (absolute fixed child paths, real directories/regular file, current-user ownership,
+exact nonce) before stopping any PID/tmux server, copying any file, or deleting anything. A stale
+or mismatched record exits non-zero and touches nothing, so a repeated teardown after the scratch
+path is reused leaves the replacement directory intact. The helper
+`bash .agents/skills/verify-portstamp/test_teardown.sh` proves the repeated-teardown
+replacement-sentinel case and the mismatched-nonce case.
 
 ## Helpers
 
 - `run.sh` - one-command full happy path and assertions; default entry point.
 - `doctor.sh` - read-only prerequisites and built-binary check.
-- `launch.sh` / `teardown.sh` - start/stop a kept isolated workspace with both 80x24 TUI panes.
+- `launch.sh` / `teardown.sh` - start/stop a kept isolated workspace with both 80x24 TUI panes;
+  teardown refuses stale or mismatched owner-marker records before killing or deleting anything.
+- `test_teardown.sh` - proves repeated teardown refuses a reused scratch path and preserves a
+  replacement sentinel; also proves a mismatched nonce is rejected before changes.
 - `verify.py` - the driver (`run`, `doctor`, `launch`, `teardown`).
 - `env.sh` - pinned ClamAV environment exports (`PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD`,
   `PORTSTAMP_LIB_DIR`).
