@@ -644,12 +644,15 @@ def prove_device_allowlist_requests(root):
                               allowlist=wrong_device.decode(),
                               signature=keys.sign(wrong_device).hex(), reply_timeout=10)
         assert 'does not name the requested port and device' in refused['Error'], refused
-        permitted_port = allowlist_body([entry(port='1-4')])
+        # Only the port differs from the request: the descriptor is the observed one, so this
+        # exercises the port binding and not the descriptor comparison.
+        observed = request['evidence']['descriptor_sha256']
+        permitted_port = allowlist_body([entry(port='1-4', descriptor=observed)])
         refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
                               allowlist=permitted_port.decode(),
                               signature=keys.sign(permitted_port).hex(), reply_timeout=10)
         assert 'does not name the requested port and device' in refused['Error'], refused
-        wrong_port = allowlist_body([entry(port='1-3')])
+        wrong_port = allowlist_body([entry(port='1-3', descriptor=observed)])
         refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
                               allowlist=wrong_port.decode(),
                               signature=keys.sign(wrong_port).hex(), reply_timeout=10)
