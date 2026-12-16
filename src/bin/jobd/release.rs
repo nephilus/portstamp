@@ -194,10 +194,11 @@ pub(crate) fn capture(
         preflight.scheme == portstamp::preflight::scheme_of(&prepared.input.destination)?,
         "the preflight scheme does not match the destination"
     );
-    ensure!(
-        preflight.fresh(prepared.requested_unix),
-        "the preflight is not fresh"
-    );
+    // Freshness is judged at capture time: prepare()'s timestamp precedes the profile
+    // advertisement and preflight RPCs, so a valid observation in the current or next second
+    // would otherwise look future-dated, and a response delayed past the lifetime could pass.
+    let captured_unix = contract::now()?;
+    ensure!(preflight.fresh(captured_unix), "the preflight is not fresh");
     let request = ReleaseRequest {
         format: contract::REQUEST_FORMAT.into(),
         id: contract::random_id()?,

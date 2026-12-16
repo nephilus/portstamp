@@ -64,6 +64,8 @@ class FakeUploader:
         self.destination = destination
         self.profile = profile
         self.refuse = set()
+        self.profile_delay = 0.0
+        self.preflight_lag = 0
         self.connections = 0
         self.requests = []
         self.nonces = set()
@@ -93,6 +95,8 @@ class FakeUploader:
 
     def answer(self, connection, frame):
         if frame == 'Profiles':
+            if self.profile_delay:
+                time.sleep(self.profile_delay)
             send(connection, {'ProfilesList': {'profiles': [self.summary()]}})
             return
         if isinstance(frame, dict) and 'Preflight' in frame:
@@ -108,6 +112,7 @@ class FakeUploader:
                 'scheme': 's3', 'destination': request['destination'],
                 'check': 'list_objects_v2', 'status': 200,
             }, separators=(',', ':'))
+            observed = max(0, now - self.preflight_lag)
             outcome = {
                 'nonce': request['nonce'],
                 'profile': request['profile'],
@@ -117,8 +122,8 @@ class FakeUploader:
                 'detail': 'fixture refused' if refused else '',
                 'evidence': evidence,
                 'evidence_sha256': hashlib.sha256(evidence.encode()).hexdigest(),
-                'observed_unix': now,
-                'expires_unix': now + 900,
+                'observed_unix': observed,
+                'expires_unix': observed + 900,
                 'uploader_uid': os.geteuid(),
             }
             send(connection, {'PreflightResult': outcome})
@@ -601,6 +606,36 @@ def prove_preflight_ordering_and_refusal(daemon):
           flush=True)
 
 
+def prove_preflight_capture_clock(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+
+    # The profile advertisement takes longer than a second, so the uploader observes the
+    # preflight after prepare()'s timestamp. Freshness must be judged at capture time.
+    daemon.uploader.profile_delay = 1.2
+    record = capture_or_fail(daemon, job)
+    preflight = record['request']['preflight']
+    assert preflight['verdict'] == 'pass', preflight
+    assert preflight['observed_unix'] > record['request']['requested_unix'], \
+        (preflight, record['request']['requested_unix'])
+    print('PASS: a preflight observed after the profile RPC is accepted at capture',
+          flush=True)
+
+    # A pass that comes back past its 15-minute lifetime is refused at capture and no second
+    # request is recorded.
+    daemon.uploader.profile_delay = 0.0
+    daemon.uploader.preflight_lag = 901
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'preflight is not fresh' in reply['Error'], reply
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        count = db.execute('SELECT COUNT(*) FROM release_requests').fetchone()[0]
+    assert count == 1, count
+    print('PASS: a delayed preflight returned past its lifetime is refused at capture',
+          flush=True)
+
+
 def prove_roles(root):
     """The real two-account rule: only the approver account may import a release decision."""
     import approval
@@ -698,6 +733,7 @@ def main():
     proofs = [
         prove_disabled,
         prove_preflight_ordering_and_refusal,
+        prove_preflight_capture_clock,
         prove_capture_and_import,
         prove_custody_drift,
         prove_derived_drift,

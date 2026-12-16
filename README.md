@@ -139,8 +139,10 @@ capability and delivery rules are unchanged, and the preflight cannot prove writ
 Evidence: `tests/release.py` proves an out-of-policy destination and an unsupported scheme are
 refused without contacting the uploader; a profile not advertising the requested destination is
 refused before a preflight is sent; a refused preflight is recorded as an attempt and never
-captured or queued; a passing preflight is embedded in the request digest and its nonce claimed
-once; a profile/destination change hides the request from the approver queue; and in the
+captured or queued; a passing preflight observed after a delayed profile advertisement is
+accepted at capture, while a delayed pass returned past its lifetime is refused at capture and
+records no second request; a passing preflight is embedded in the request digest and its nonce
+claimed once; a profile/destination change hides the request from the approver queue; and in the
 two-account proof only the operator captures/preflights while the approver sees scheme, profile,
 destination and evidence digest and imports the decision without supplying credentials. The
 ledger unit tests cover a stale preflight hidden from the queue and nonce reuse refused at

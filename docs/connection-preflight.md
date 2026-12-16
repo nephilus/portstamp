@@ -171,10 +171,13 @@ proof requires a user namespace mapping three uids and is run as described in th
 - **Nonsecret boundary (`tests/oci.py::prove_preflight_read_only` and `prove_bad_token`):** the
   request carries the profile name only; the jobd/uploader process arguments, logs, ledger and
   receipt provenance contain neither fixture secret, and the profile file is 0600.
-- **Nonce and queue (`tests/release.py` and `src/bin/jobd/ledger.rs` unit tests):** a refused
-  preflight is recorded as an attempt and never captured or queued; a passing preflight is
-  embedded in the request digest, its nonce claimed once, reuse refused, a stale preflight hidden
-  from the queue, and a changed live profile/destination hidden from the queue.
+- **Nonce, clock and queue (`tests/release.py` and `src/bin/jobd/ledger.rs` unit tests):** a
+  refused preflight is recorded as an attempt and never captured or queued; a passing preflight
+  observed after a 1.2-second delayed profile advertisement is accepted at capture, while a pass
+  returned 901 seconds after observation is refused as not fresh and records no second request;
+  a passing preflight is embedded in the request digest, its nonce claimed once, reuse refused, a
+  stale preflight hidden from the queue, and a changed live profile/destination hidden from the
+  queue.
 - **Roles (`tests/release.py` two-account proof and `tests/approval.py --roles`):** only the
   operator captures and triggers the preflight; the approver account is refused capture, sees
   scheme, destination, profile name and evidence digest in the queue, and imports the decision
