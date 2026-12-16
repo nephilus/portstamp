@@ -136,10 +136,13 @@ writes `device-allowlist.json` and `device-allowlist.sig` (0644) for the ST to i
 broker's trust file. jobd verifies the detached signature with `--device-trust` (the same trust file
 the broker loads), requires the body to name the pinned policy and carry an entry for the requested
 port and descriptor hash, requires it to be active now, and records the exact signed bytes, their
-digest, the signer and the importing uid. Re-importing identical bytes is idempotent; a different
-body is refused. Nothing in jobd or the console signs or holds a private key: signing is
-operator-run off this host, and installing the allowlist is ST provisioning. The broker still
-verifies the installed body itself before it authorizes or mounts anything.
+digest, the pinned approver label and the importing uid. Re-importing identical bytes is
+idempotent; a different body is refused. A body may carry further entries beyond the requested
+one: the decision stores the exact signed bytes and records their digest and entry count, not the
+entries themselves. Neither capability signs or holds a private key: jobd only verifies, signing an
+allowlist body is operator-run off this host (unlike the waiver and release flows, which sign in
+the approver console), and installing the allowlist is ST provisioning. The broker still verifies
+the installed body itself before it authorizes or mounts anything.
 
 A decision admits that port and descriptor hash deployment-wide, not only for the observing job;
 the request keeps the observing job and its request id as evidence. A captured request expires
@@ -149,13 +152,16 @@ captured again. The signed body's own `issued_unix`/`expires_unix` window belong
 and the broker enforces it.
 
 Evidence: `tests/usb.py` proves the capture refusals (no attached device, two unlisted devices, a
-device classified out as a hub, composite or NIC, and a port the pinned policy does not permit),
-that a capture records no grant and asks the broker for no mount, that a wrong-device, wrong-port,
-impostor-signed, port-not-permitted or stale body is refused and nothing is recorded, idempotent
-re-import and the refusal of a different body, the receipt's `intake.device_allowlist_requests`
-evidence, the refusal of both capabilities without `--device-trust`, that a signed body built from
-the broker's own device view admits that device, and the operator console's `w` key in an 80×24
-tmux pane. `tests/approval.py --roles` proves with three numeric UIDs that the operator captures,
+device the broker reports as rejected, and a port the pinned policy does not permit), that a
+capture records no grant and asks the broker for no mount, that a body naming the wrong device, a
+different port the policy permits (1-4), a port it does not permit (1-3), an impostor key or an
+expired window is refused and nothing is recorded, idempotent re-import and the refusal of a
+different body, the receipt's `intake.device_allowlist_requests` evidence with the request's
+`policy_sha256` and `approver_key_sha256`, the refusal of both capabilities without
+`--device-trust`, that a signed body built from the broker's own device view admits that device,
+that the broker's device view classifies out hubs, composites, NICs and HID, and the operator
+console's `w` key in an 80×24 tmux pane. `tests/approval.py --roles` proves with three numeric
+UIDs that the operator captures,
 the approver sees the queue, the operator cannot import a valid signed body and the approver cannot
 capture one, and that the approver's CLI import records the exact bytes with `imported_by_uid` the
 approver, while no mount is requested. It also restarts the daemon with the two accounts swapped

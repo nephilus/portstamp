@@ -525,6 +525,11 @@ pub struct DeviceAllowlistEvidence {
     pub observed_unix: u64,
     pub expires_unix: u64,
     pub policy_id: String,
+    /// The digest of the trust bytes the capture was bound to (the request's own binding).
+    pub policy_sha256: String,
+    /// The pinned approver key digest at capture; the decision carries the digest in force at
+    /// import, which the import requires to be the same key.
+    pub approver_key_sha256: String,
     pub evidence: DeviceObservation,
     pub state: RequestState,
     pub decision: Option<DeviceAllowlistDecisionEvidence>,
@@ -554,6 +559,8 @@ impl DeviceAllowlistRecord {
             observed_unix: self.request.observed_unix,
             expires_unix: self.request.expires_unix,
             policy_id: self.request.policy_id.clone(),
+            policy_sha256: self.request.policy_sha256.clone(),
+            approver_key_sha256: self.request.approver_key_sha256.clone(),
             evidence: self.request.evidence.clone(),
             state: self.state,
             decision: self

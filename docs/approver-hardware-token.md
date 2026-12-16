@@ -13,8 +13,12 @@ one identity.
   `waiver_trust`, `release_trust` and `device_trust` in jobd, and by the broker's own allowlist
   trust. Those files name `policy_id`, a free-text `approver` label and `public_key_pem`; waiver
   also lists file classes, release also lists destinations, and the device trust also lists ports.
-  jobd records the SHA-256 of the trust bytes and of the DER SubjectPublicKeyInfo as
-  `policy_sha256` and `key_sha256` on every imported decision.
+  The digests are split across two records: the request holds the SHA-256 of the trust bytes as
+  `policy_sha256` and the pinned key digest as `approver_key_sha256`; the decision holds the
+  `policy_id` and the DER SubjectPublicKeyInfo digest as `key_sha256`, which the import requires to
+  be the same key; waiver and release keep the same split. The device receipt carries the
+  request's `policy_sha256` and `approver_key_sha256` beside the decision's digest, label and
+  importing uid.
 - **ST audit clearances** use `audit_trust`, which pins only the `st` account name and
   `public_key_pem` — no policy id and no approver label. The role matrix reserves
   `AuditClearanceImport` for the configured ST account, which must differ from the operator,

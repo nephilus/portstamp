@@ -582,7 +582,8 @@ def allowlist_decision_rows(daemon):
 
 def prove_device_allowlist_requests(root):
     keys = Keys(root)
-    trust = trust_file(root, keys)
+    # Two permitted ports, so a body can name a different real port than the request observed.
+    trust = trust_file(root, keys, ports=('1-2', '1-4'))
     broker = FakeMediad(root)
     broker.start()
     daemon = Daemon(root)
@@ -643,6 +644,11 @@ def prove_device_allowlist_requests(root):
                               allowlist=wrong_device.decode(),
                               signature=keys.sign(wrong_device).hex(), reply_timeout=10)
         assert 'does not name the requested port and device' in refused['Error'], refused
+        permitted_port = allowlist_body([entry(port='1-4')])
+        refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
+                              allowlist=permitted_port.decode(),
+                              signature=keys.sign(permitted_port).hex(), reply_timeout=10)
+        assert 'does not name the requested port and device' in refused['Error'], refused
         wrong_port = allowlist_body([entry(port='1-3')])
         refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
                               allowlist=wrong_port.decode(),
@@ -662,8 +668,8 @@ def prove_device_allowlist_requests(root):
                               signature=keys.sign(stale).hex(), reply_timeout=10)
         assert 'has expired' in refused['Error'], refused
         assert allowlist_decision_rows(daemon) == [], 'a refused import was recorded'
-        print('PASS: a wrong-device, wrong-port, impostor-signed or stale body is refused and '
-              'nothing is recorded', flush=True)
+        print('PASS: a wrong-device, permitted-other-port, unpermitted-port, impostor-signed or '
+              'stale body is refused and nothing is recorded', flush=True)
 
         body = allowlist_body([entry(descriptor='d' * 64)])
         signature = keys.sign(body)
@@ -702,6 +708,8 @@ def prove_device_allowlist_requests(root):
         assert evidence[0]['id'] == request['id'], evidence
         assert evidence[0]['state'] == 'imported', evidence
         assert evidence[0]['evidence']['via_port'] == '1-2', evidence
+        assert evidence[0]['policy_sha256'] == request['policy_sha256'], evidence
+        assert evidence[0]['approver_key_sha256'] == request['approver_key_sha256'], evidence
         assert evidence[0]['decision']['allowlist_sha256'] == decision['allowlist_sha256'], evidence
         assert evidence[0]['decision']['imported_by_uid'] == os.geteuid(), evidence
         print('PASS: the receipt carries the request, the device evidence and the decision',
