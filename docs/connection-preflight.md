@@ -21,8 +21,8 @@ the approver decision, the issued capability and delivery are unchanged.
 ## Nonsecret references and where the secret lives
 
 - **Profile file** (uploader account, mode 0600, never root-owned or world-readable): scheme,
-  exact destination or destination prefix, credential material for OCI/S3 (NFS needs none), and
-  the endpoint/region it was written for.
+  exact destination or destination prefix, credential material for OCI/S3 (NFS needs none), the
+  endpoint/region it was written for, and for NFS the expected export as `server:/path`.
 - **Profile name** is the only thing that crosses a process boundary. The console displays it,
   jobd relays it, the uploader resolves it.
 - **Advertisement**: the uploader answers a list of `{name, scheme, destination}` over the
@@ -88,10 +88,21 @@ authentication already exercised by delivery. None writes, creates, uploads or c
 - **S3 (`s3://bucket/prefix`)** — SigV4 `ListObjectsV2` on the bucket/prefix (`s3.rs`),
   `HeadBucket` as the fallback when listing is denied but the bucket is readable. Never
   `CreateMultipartUpload`, `UploadPart` or `PutObject`.
-- **NFS (`nfs:///absolute/path`)** — `stat` and a directory read of the export root the deployment
-  mounted (`nfs.rs` mounts nothing; the mount is deployment). Never a write probe, a file
-  creation or a rename. This deliberately does not satisfy the handoff's "mount+stat": the
-  uploader has no mount privilege and gaining one is a larger change than this slice.
+- **NFS (`nfs:///absolute/path`)** — the deployment provides a mount or automount at that path and
+  the uploader verifies the mount it actually opened, then stats and reads it. The uploader mounts
+  nothing itself and needs no privilege:
+  1. Open the destination directory read-only, `O_DIRECTORY` (which triggers a deployment
+     automount if one is configured), and keep the descriptor.
+  2. Ask that descriptor for its mount id (`statx` with `STATX_MNT_ID`), so the check follows the
+     inode's own mount rather than re-resolving a path that could be swapped.
+  3. Read `/proc/self/mountinfo` and require an entry with that exact id whose filesystem type is
+     `nfs` or `nfs4`, whose source server and root compose to the profile's expected export, and
+     whose mount point is the destination or its ancestor.
+  4. Only then `stat` and read the directory entries.
+  Fail closed when the id has no mountinfo entry, the type is anything else, the server or export
+  differs, or the destination is outside the mount. A readable local directory in the mount's
+  place therefore fails — the readable-fallback case is a refusal, not a pass. Never a write
+  probe, a file creation or a rename.
 
 An unknown scheme is refused before any credential is used, as `destination.rs` refuses one today.
 
@@ -133,8 +144,13 @@ not perform the delivery, and the README must say exactly that.
   is wrong fails, and the fixture log shows no `PUT`/`POST` and no blob upload.
 - **S3:** fixture endpoint from `tests/s3.py` — pass and failure, with no multipart init, part
   upload or put in the endpoint log.
-- **NFS:** a local directory — pass when readable, failure when missing or unreadable, and the
-  entries and mtimes unchanged afterwards.
+- **NFS mount verification:** unit tests over a fixture mountinfo table — an `nfs4` entry whose id
+  matches the opened descriptor passes; a local filesystem, a missing id, a wrong server, a wrong
+  export and a destination outside the mount point all fail closed. Integration: a readable
+  temporary directory against the real `/proc/self/mountinfo` is refused as a local fallback even
+  though it is readable, and the entries and mtimes are unchanged afterwards. The fixture table is
+  injected through an uploader option that defaults to `/proc/self/mountinfo`; a real NFS server is
+  not exercised by the tests and its reachability stays an appliance check, not an automated gate.
 - **Ordering:** with a destination outside the pinned trust, jobd refuses before the uploader is
   contacted (the fixture uploader records no connection).
 - **Nonsecret boundary:** the request, the ledger and the jobd log contain the profile name and
@@ -150,7 +166,9 @@ including that a destination is reachable.
 
 - No background or periodic re-preflight, no caching across requests, no retry loop.
 - No secret ingress socket (Option B) unless profiles are rejected.
-- No mount-based NFS probe and no new mount privilege.
+- No mount privilege and no mounting by the uploader: the mount or automount is deployment config,
+  visible in the uploader's mount namespace; configuring it is out of this repository.
+- No network probe of an export over port 2049, and no real-NFS proof in CI.
 - No OCI push dry-run and no S3 write or multipart dry-run: a pass proves reachable and
   authenticated now, not "write allowed".
 - No preflight for waiver or device-allowlist flows.
