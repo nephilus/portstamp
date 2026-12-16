@@ -7,9 +7,10 @@
 //! descriptors in `SCM_RIGHTS` alongside the first byte of the frame, so the receiver can read
 //! the four-byte length, collect the descriptors, and then read the body.
 //!
-//! The registry username and its password or access token travel in the header in memory only,
-//! packed as `username:secret`. They are never an argument, an environment value, a file or a log
-//! line, and no type in this module derives `Debug`.
+//! Destination credentials live only in the uploader's 0600 profile files. A delivery header and a
+//! preflight carry only the nonsecret profile name, the destination, and (for a preflight) a
+//! fresh single-use nonce. No type in this module derives `Debug`, so a profile name or a
+//! credential cannot reach a formatted log line through it.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,17 @@ pub enum DeliveryMessage {
     Refused {
         detail: String,
     },
+    /// The first frame of a connection that asks for a read-only preflight rather than a
+    /// delivery. It carries the approved destination, the profile name and a fresh nonce.
+    Preflight(Box<crate::preflight::PreflightRequest>),
+    /// The uploader's verdict and bounded evidence for one preflight; the connection closes.
+    PreflightResult(Box<crate::preflight::PreflightOutcome>),
+    /// The first frame of a connection that asks which nonsecret profiles exist.
+    Profiles,
+    /// The uploader's nonsecret profile advertisement; the connection closes.
+    ProfilesList {
+        profiles: Vec<crate::preflight::ProfileSummary>,
+    },
 }
 
 /// Everything needed to push one authorized release. The capability is a bearer value jobd
@@ -85,9 +97,9 @@ pub struct DeliveryHeader {
     pub receipt_bytes: u64,
     pub policy_id: String,
     pub approver_key_sha256: String,
-    /// The registry credential packed as `username:secret`, in memory only. Never formatted or
-    /// stored.
-    pub token: String,
+    /// The nonsecret uploader profile whose stored credential performs this delivery. The
+    /// uploader refuses a profile it does not hold or whose destination differs.
+    pub profile: String,
     pub original_count: u32,
 }
 
@@ -139,8 +151,8 @@ impl DeliveryHeader {
             "delivery header carries no capability expiry"
         );
         ensure!(
-            token_is_bounded(&self.token),
-            "delivery credential must be nonempty, trimmed, at most {MAX_TOKEN_BYTES} bytes, and contain no control characters"
+            crate::preflight::valid_profile_name(&self.profile),
+            "delivery header profile is not a valid profile name"
         );
         ensure!(
             self.original_count > 0,
@@ -170,10 +182,6 @@ impl DeliveryFile {
         );
         Ok(())
     }
-}
-
-pub fn token_is_bounded(token: &str) -> bool {
-    crate::release::bounded(token, MAX_TOKEN_BYTES)
 }
 
 /// Removes raw request URLs from operator-facing failure text. Upload locations and token
@@ -438,7 +446,7 @@ mod tests {
             receipt_bytes: 13,
             policy_id: "policy".into(),
             approver_key_sha256: "e".repeat(64),
-            token: "secret-token".into(),
+            profile: "lab-oci".into(),
             original_count: 1,
         };
         send_frame(&sender, &DeliveryMessage::Header(Box::new(header)), &[]).expect("header");
@@ -486,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn header_bounds_are_enforced_without_echoing_the_token() {
+    fn header_bounds_are_enforced_without_echoing_a_credential() {
         let header = DeliveryHeader {
             job: 1,
             request_id: "a".repeat(64),
@@ -499,13 +507,12 @@ mod tests {
             receipt_bytes: 10,
             policy_id: "policy".into(),
             approver_key_sha256: "e".repeat(64),
-            token: "secret-token".into(),
+            profile: "lab-oci".into(),
             original_count: 1,
         };
         header.validate().expect("valid header");
-        assert!(token_is_bounded("secret-token"));
-        assert!(!token_is_bounded(""));
-        assert!(!token_is_bounded(" has space"));
-        assert!(!token_is_bounded("line\nbreak"));
+        let mut bad = header;
+        bad.profile = "Not a profile".into();
+        assert!(bad.validate().is_err());
     }
 }

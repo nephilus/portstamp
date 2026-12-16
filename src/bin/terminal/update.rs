@@ -1,11 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use portstamp::protocol::{PAGE_SIZE, Processing, Request, terminal_text};
 use portstamp::release::{MAX_DESTINATION_BYTES, MAX_JUSTIFICATION_BYTES};
-use portstamp::uploader::{MAX_TOKEN_BYTES, token_is_bounded};
 
-use super::model::{
-    App, Confirm, CredentialField, ReleaseField, ReleaseStage, Screen, processing_active,
-};
+use super::model::{App, Confirm, ReleaseField, ReleaseStage, Screen, processing_active};
 use super::rpc::{Client, ReplyKind};
 
 pub fn handle(app: &mut App, client: &mut Client, key: KeyEvent) {
@@ -160,6 +157,7 @@ fn active(app: &mut App, client: &mut Client, key: KeyEvent) {
         {
             let job = app.active.job;
             app.open_release(job);
+            client.send(Request::ReleaseProfiles);
             app.release.notice = None;
             client.send(Request::ReleaseStatus { job });
         }
@@ -289,6 +287,7 @@ fn results(app: &mut App, client: &mut Client, key: KeyEvent) {
         KeyCode::Char('l') => {
             let job = app.results.job;
             app.open_release(job);
+            client.send(Request::ReleaseProfiles);
             app.release.notice = None;
             client.send(Request::ReleaseStatus { job });
         }
@@ -312,17 +311,37 @@ fn release(app: &mut App, client: &mut Client, key: KeyEvent) {
                 ReleaseField::Destination => {
                     app.release.destination.pop();
                 }
+                ReleaseField::Profile => {
+                    app.release.profile.pop();
+                }
                 ReleaseField::Justification => {
                     app.release.justification.pop();
                 }
             },
-            KeyCode::Tab => app.release.field = ReleaseField::Justification,
+            KeyCode::Tab => {
+                app.release.field = match app.release.field {
+                    ReleaseField::Destination => ReleaseField::Profile,
+                    ReleaseField::Profile => ReleaseField::Justification,
+                    ReleaseField::Justification => ReleaseField::Destination,
+                };
+            }
             KeyCode::Enter => match app.release.field {
                 ReleaseField::Destination if !app.release.destination.is_empty() => {
-                    app.release.field = ReleaseField::Justification;
+                    app.release.field = ReleaseField::Profile;
                 }
                 ReleaseField::Destination => {
                     app.release.notice = Some("enter a destination".into());
+                }
+                ReleaseField::Profile => {
+                    let profile = app.release.profile.trim().to_owned();
+                    if !portstamp::preflight::valid_profile_name(&profile) {
+                        app.release.notice =
+                            Some("enter the name of a configured uploader profile".into());
+                    } else {
+                        app.release.profile = profile;
+                        app.release.field = ReleaseField::Justification;
+                        app.release.notice = None;
+                    }
                 }
                 ReleaseField::Justification => submit_release(app, client),
             },
@@ -359,60 +378,13 @@ fn release(app: &mut App, client: &mut Client, key: KeyEvent) {
                     job: app.release.job,
                 });
             }
-            KeyCode::Char('d') => begin_delivery_credential(app),
+            KeyCode::Char('d') => begin_delivery(app, client),
             KeyCode::Char('n') => {
                 app.release.stage = ReleaseStage::Form;
                 app.release.destination.clear();
                 app.release.justification.clear();
                 app.release.field = ReleaseField::Destination;
                 app.release.notice = Some("enter a new release request".into());
-            }
-            _ => {}
-        },
-        ReleaseStage::Credential => match key.code {
-            KeyCode::Esc => {
-                app.release.wipe_credential();
-                app.release.stage = ReleaseStage::Status;
-                app.release.notice = Some("delivery cancelled".into());
-                client.send(Request::ReleaseStatus {
-                    job: app.release.job,
-                });
-            }
-            KeyCode::Backspace => match app.release.credential_field {
-                CredentialField::Username => {
-                    app.release.username.pop();
-                }
-                CredentialField::Secret => {
-                    app.release.secret.pop();
-                }
-            },
-            KeyCode::Tab => {
-                app.release.credential_field = match app.release.credential_field {
-                    CredentialField::Username => CredentialField::Secret,
-                    CredentialField::Secret => CredentialField::Username,
-                };
-            }
-            KeyCode::Enter => match app.release.credential_field {
-                CredentialField::Username => advance_to_secret(app),
-                CredentialField::Secret => submit_delivery(app, client),
-            },
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                let field = match app.release.credential_field {
-                    CredentialField::Username => &mut app.release.username,
-                    CredentialField::Secret => &mut app.release.secret,
-                };
-                if field.len() + c.len_utf8() <= MAX_TOKEN_BYTES {
-                    field.push(c);
-                    app.release.notice = None;
-                } else {
-                    app.release.notice = Some(format!(
-                        "each credential field is limited to {MAX_TOKEN_BYTES} bytes"
-                    ));
-                }
             }
             _ => {}
         },
@@ -427,20 +399,28 @@ fn release(app: &mut App, client: &mut Client, key: KeyEvent) {
     }
 }
 
-/// Starts the credential entry only when an issued capability is actually deliverable. A
-/// delivered authorization is idempotent at jobd, but the console does not ask for a credential
-/// again.
-fn begin_delivery_credential(app: &mut App) {
-    let Some((state, delivery, request_id)) = app.release.status.as_ref().map(|status| {
-        (
-            status.state,
-            status.delivery.as_ref().map(|delivery| delivery.state),
-            status.request_id.clone(),
-        )
-    }) else {
+/// Starts the delivery with the nonsecret uploader profile the request was preflighted under.
+/// The console never holds a destination credential; the uploader resolves the profile itself.
+fn begin_delivery(app: &mut App, client: &mut Client) {
+    if let Some(reason) = app.audit_refusal() {
+        app.release.notice = Some(format!("delivery withheld: {reason}"));
+        app.release.stage = ReleaseStage::Status;
+        return;
+    }
+    let Some(status) = app.release.status.as_ref() else {
         app.release.notice = Some("no release authorization is recorded for this job".into());
         return;
     };
+    let state = status.state;
+    let delivery = status.delivery.as_ref().map(|delivery| delivery.state);
+    let request_id = status.request_id.clone();
+    let profile = status.profile.clone().or_else(|| {
+        if app.release.profile.is_empty() {
+            None
+        } else {
+            Some(app.release.profile.clone())
+        }
+    });
     if state != portstamp::release::ReleaseState::Issued {
         app.release.notice = Some("delivery requires an issued capability".into());
         return;
@@ -456,73 +436,19 @@ fn begin_delivery_credential(app: &mut App) {
         }
         _ => {}
     }
-    if app.release.request_id.is_none() {
-        app.release.request_id = Some(request_id);
-    }
-    app.release.wipe_credential();
-    app.release.stage = ReleaseStage::Credential;
-    app.release.notice = Some(
-        "enter the registry username, then its password or access token; both stay in memory only"
-            .into(),
-    );
-}
-
-/// Moves from the username to the secret once the username is usable.
-fn advance_to_secret(app: &mut App) {
-    let username = app.release.username.trim().to_owned();
-    if username.is_empty() {
-        app.release.notice = Some("enter the registry username first".into());
-        return;
-    }
-    if username.contains(':') {
-        app.release.notice = Some("the username cannot contain a colon".into());
-        return;
-    }
-    app.release.username = username;
-    app.release.credential_field = CredentialField::Secret;
-    app.release.notice = None;
-}
-
-fn submit_delivery(app: &mut App, client: &mut Client) {
-    if let Some(reason) = app.audit_refusal() {
-        app.release.notice = Some(format!("delivery withheld: {reason}"));
-        app.release.stage = ReleaseStage::Status;
-        return;
-    }
-    let username = app.release.username.trim().to_owned();
-    if username.is_empty() {
-        app.release.credential_field = CredentialField::Username;
-        app.release.notice = Some("enter the registry username first".into());
-        return;
-    }
-    if username.contains(':') {
-        app.release.credential_field = CredentialField::Username;
-        app.release.notice = Some("the username cannot contain a colon".into());
-        return;
-    }
-    if app.release.secret.is_empty() {
-        app.release.credential_field = CredentialField::Secret;
-        app.release.notice = Some("enter the registry password or access token".into());
-        return;
-    }
-    let token = format!("{username}:{}", app.release.secret);
-    if !token_is_bounded(&token) {
-        app.release.notice = Some(format!(
-            "the username and password or access token must be trimmed and at most {MAX_TOKEN_BYTES} bytes together"
-        ));
-        return;
-    }
-    let Some(request_id) = app.release.request_id.clone() else {
-        app.release.notice = Some("the release request id is missing; refresh the status".into());
+    let Some(profile) = profile else {
+        app.release.notice =
+            Some("the request records no uploader profile; capture a new request".into());
         return;
     };
-    app.release.wipe_credential();
-    app.release.notice = Some("starting the delivery...".into());
+    app.release.request_id = Some(request_id.clone());
+    app.release.profile = profile.clone();
+    app.release.notice = Some(format!("starting the delivery with profile {profile}..."));
     app.release.stage = ReleaseStage::DeliveryWaiting;
     client.send(Request::ReleaseDeliver {
         job: app.release.job,
         request_id,
-        token,
+        profile,
     });
 }
 
@@ -532,16 +458,27 @@ fn push_masked(app: &mut App, text: &str) {
     }
     let (field, limit) = match app.release.field {
         ReleaseField::Destination => (&mut app.release.destination, MAX_DESTINATION_BYTES),
+        ReleaseField::Profile => (
+            &mut app.release.profile,
+            portstamp::preflight::MAX_PROFILE_NAME_BYTES,
+        ),
         ReleaseField::Justification => (&mut app.release.justification, MAX_JUSTIFICATION_BYTES),
     };
     if field.len() + text.len() <= limit {
         field.push_str(text);
         app.release.notice = None;
     } else {
-        app.release.notice = Some(if limit == MAX_DESTINATION_BYTES {
-            format!("destination is limited to {MAX_DESTINATION_BYTES} bytes")
-        } else {
-            format!("justification is limited to {MAX_JUSTIFICATION_BYTES} bytes")
+        app.release.notice = Some(match app.release.field {
+            ReleaseField::Destination => {
+                format!("destination is limited to {MAX_DESTINATION_BYTES} bytes")
+            }
+            ReleaseField::Profile => format!(
+                "profile is limited to {} bytes",
+                portstamp::preflight::MAX_PROFILE_NAME_BYTES
+            ),
+            ReleaseField::Justification => {
+                format!("justification is limited to {MAX_JUSTIFICATION_BYTES} bytes")
+            }
         });
     }
 }
@@ -552,8 +489,17 @@ fn submit_release(app: &mut App, client: &mut Client) {
         app.release.stage = ReleaseStage::Form;
         return;
     }
-    if app.release.destination.trim().is_empty() || app.release.justification.trim().is_empty() {
-        app.release.notice = Some("a destination and justification are required".into());
+    if app.release.destination.trim().is_empty()
+        || app.release.profile.trim().is_empty()
+        || app.release.justification.trim().is_empty()
+    {
+        app.release.notice =
+            Some("a destination, an uploader profile and a justification are required".into());
+        return;
+    }
+    let profile = app.release.profile.trim().to_owned();
+    if !portstamp::preflight::valid_profile_name(&profile) {
+        app.release.notice = Some("the profile name is not a lowercase identifier".into());
         return;
     }
     let input = portstamp::release::ReleaseInput {
@@ -569,6 +515,7 @@ fn submit_release(app: &mut App, client: &mut Client) {
     client.send(Request::ReleaseRequest {
         job: app.release.job,
         input,
+        profile,
     });
 }
 
@@ -712,6 +659,9 @@ pub fn apply(
         (ReplyKind::Release, Reply::ReleaseRecord(record)) => {
             if app.screen == Screen::Release && record.request.job == app.release.job {
                 app.release.request_id = Some(record.request.id.clone());
+                if let Some(preflight) = record.request.preflight.as_ref() {
+                    app.release.profile = preflight.profile.clone();
+                }
                 app.release.status = Some(record.status.clone());
                 app.release.stage = ReleaseStage::Status;
                 app.release.notice = Some(format!(
@@ -720,9 +670,13 @@ pub fn apply(
                 ));
             }
         }
+        (ReplyKind::Release, Reply::ReleaseProfiles { profiles }) => {
+            if app.screen == Screen::Release {
+                app.release.profiles = profiles;
+            }
+        }
         (ReplyKind::Release, Reply::DeliveryStarted { job, request_id }) => {
             if app.screen == Screen::Release && job == app.release.job {
-                app.release.wipe_credential();
                 app.release.request_id = Some(request_id);
                 app.release.stage = ReleaseStage::Status;
                 app.release.notice = Some(
@@ -744,6 +698,9 @@ pub fn apply(
                         {
                             app.release.stage = ReleaseStage::Status;
                             app.release.request_id = Some(status.request_id.clone());
+                        }
+                        if let Some(profile) = status.profile.clone() {
+                            app.release.profile = profile;
                         }
                         app.release.status = Some(status);
                     }
@@ -768,7 +725,6 @@ pub fn apply(
                 if app.release.stage == ReleaseStage::DeliveryWaiting {
                     app.release.stage = ReleaseStage::Status;
                 }
-                app.release.wipe_credential();
                 app.release.notice = Some(terminal_text(&message));
             } else {
                 app.notice = Some(format!("release failed: {}", terminal_text(&message)));

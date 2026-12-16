@@ -5,10 +5,12 @@
 //! the authorization binds; the uploader never opens a custody path itself.
 
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use portstamp::uploader::{
@@ -28,6 +30,8 @@ pub fn serve(config: Config) -> Result<()> {
         config.socket.display()
     );
     let config = std::sync::Arc::new(config);
+    let seen_nonces: std::sync::Arc<Mutex<HashSet<String>>> =
+        std::sync::Arc::new(Mutex::new(HashSet::new()));
     loop {
         let stream = match socket.accept() {
             Ok(stream) => stream,
@@ -41,6 +45,7 @@ pub fn serve(config: Config) -> Result<()> {
             Err(_) => continue,
         };
         let config = std::sync::Arc::clone(&config);
+        let seen = std::sync::Arc::clone(&seen_nonces);
         std::thread::Builder::new()
             .name("uploader-handoff".into())
             .spawn(move || {
@@ -55,29 +60,78 @@ pub fn serve(config: Config) -> Result<()> {
                     );
                     return;
                 }
-                let handoff = match receive(&config, &stream) {
-                    Ok(handoff) => handoff,
-                    Err(error) => {
-                        eprintln!("portstamp-uploader: refused a handoff: {error:#}");
-                        let _ = send_frame(
-                            &stream,
-                            &DeliveryMessage::Refused {
-                                detail: refusal_detail(&error),
-                            },
-                            &[],
-                        );
-                        return;
-                    }
-                };
-                // The connection stays live through the push, the terminal result and jobd's
-                // acknowledgement, so jobd can only record this attempt.
-                if let Err(error) = handoff.run(&config, &stream) {
-                    eprintln!(
-                        "portstamp-uploader: an accepted delivery ended with an error: {}",
-                        crate::deliver::failure_detail(&error)
+                if let Err(error) = handle(&config, &stream, &seen) {
+                    eprintln!("portstamp-uploader: refused a connection: {error:#}");
+                    let _ = send_frame(
+                        &stream,
+                        &DeliveryMessage::Refused {
+                            detail: refusal_detail(&error),
+                        },
+                        &[],
                     );
                 }
             })?;
+    }
+}
+
+/// Dispatches the first frame of one connection: a nonsecret profile listing, a read-only
+/// preflight, or a delivery handoff. Every other first frame is refused.
+fn handle(config: &Config, stream: &UnixStream, seen: &Mutex<HashSet<String>>) -> Result<()> {
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let (message, descriptors) = receive_frame(stream)?;
+    ensure!(
+        descriptors.is_empty(),
+        "the first frame carried descriptors"
+    );
+    match message {
+        DeliveryMessage::Profiles => {
+            let profiles = config.profiles.summaries()?;
+            send_frame(stream, &DeliveryMessage::ProfilesList { profiles }, &[])?;
+            Ok(())
+        }
+        DeliveryMessage::Preflight(request) => {
+            let outcome = if request.validate().is_err() {
+                crate::preflight::refused(&request, "the preflight request is invalid")
+            } else {
+                let duplicate = {
+                    let mut set = seen
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("the preflight nonce table is poisoned"))?;
+                    !set.insert(request.nonce.clone())
+                };
+                if duplicate {
+                    crate::preflight::refused(&request, "preflight nonce was already used")
+                } else {
+                    crate::preflight::run(config, &request)
+                }
+            };
+            send_frame(
+                stream,
+                &DeliveryMessage::PreflightResult(Box::new(outcome)),
+                &[],
+            )?;
+            Ok(())
+        }
+        DeliveryMessage::Header(header) => {
+            header.validate()?;
+            ensure!(
+                header.original_count as usize <= MAX_ORIGINALS,
+                "the delivery binds {} originals; this uploader supports at most {MAX_ORIGINALS} layers",
+                header.original_count
+            );
+            let handoff = receive(config, stream, *header)?;
+            // The connection stays live through the push, the terminal result and jobd's
+            // acknowledgement, so jobd can only record this attempt.
+            if let Err(error) = handoff.run(config, stream) {
+                eprintln!(
+                    "portstamp-uploader: an accepted delivery ended with an error: {}",
+                    crate::deliver::failure_detail(&error)
+                );
+            }
+            Ok(())
+        }
+        _ => bail!("the connection does not begin with a header, profiles or preflight"),
     }
 }
 
@@ -111,24 +165,7 @@ impl Handoff {
     }
 }
 
-fn receive(config: &Config, stream: &UnixStream) -> Result<Handoff> {
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let (message, descriptors) = receive_frame(stream)?;
-    ensure!(
-        descriptors.is_empty(),
-        "the delivery header carried descriptors"
-    );
-    let DeliveryMessage::Header(header) = message else {
-        bail!("the delivery does not begin with a header");
-    };
-    header.validate()?;
-    ensure!(
-        header.original_count as usize <= MAX_ORIGINALS,
-        "the delivery binds {} originals; this uploader supports at most {MAX_ORIGINALS} layers",
-        header.original_count
-    );
-
+fn receive(config: &Config, stream: &UnixStream, header: DeliveryHeader) -> Result<Handoff> {
     let (message, mut descriptors) = receive_frame(stream)?;
     let DeliveryMessage::Receipt { bytes, sha256 } = message else {
         bail!("the delivery does not carry its receipt");
@@ -186,16 +223,10 @@ fn receive(config: &Config, stream: &UnixStream) -> Result<Handoff> {
         files.len() == header.original_count as usize,
         "the delivery did not carry every bound original"
     );
-    let mut header = *header;
     // The checkpoint opens before the handoff is accepted. A second attempt for the same
     // authorization is refused here, and this lock is held until jobd records the result.
-    let checkpoint = match Checkpoint::open(&config.state_dir, &header) {
-        Ok(checkpoint) => checkpoint,
-        Err(error) => {
-            wipe(&mut header.token);
-            return Err(error).context("opening the delivery checkpoint");
-        }
-    };
+    let checkpoint =
+        Checkpoint::open(&config.state_dir, &header).context("opening the delivery checkpoint")?;
     Ok(Handoff {
         header,
         receipt,
@@ -217,17 +248,6 @@ fn refusal_detail(error: &anyhow::Error) -> String {
     } else {
         text
     }
-}
-
-/// The header carries the credential. Overwrite it when the handoff is refused before the push owns
-/// it; the delivery path wipes its own copy.
-fn wipe(token: &mut String) {
-    // SAFETY: NUL bytes keep the buffer valid UTF-8, and the string is cleared before it is read
-    // again. This does not make the buffer unreadable to a privileged memory reader.
-    unsafe {
-        token.as_bytes_mut().fill(0);
-    }
-    token.clear();
 }
 
 struct Socket {

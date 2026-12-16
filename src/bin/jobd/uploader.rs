@@ -173,8 +173,8 @@ pub fn handoff(
     }
 }
 
-/// The header carries the packed registry credential; cloning it for the wire keeps the original
-/// available for the caller's wipe. No constructor or formatter is derived for the type.
+/// The header carries only the nonsecret profile name and authorization metadata; no credential
+/// is present in it. No constructor or formatter is derived for the type.
 fn copy_header(header: &DeliveryHeader) -> DeliveryHeader {
     DeliveryHeader {
         job: header.job,
@@ -188,8 +188,63 @@ fn copy_header(header: &DeliveryHeader) -> DeliveryHeader {
         receipt_bytes: header.receipt_bytes,
         policy_id: header.policy_id.clone(),
         approver_key_sha256: header.approver_key_sha256.clone(),
-        token: header.token.clone(),
+        profile: header.profile.clone(),
         original_count: header.original_count,
+    }
+}
+
+/// Lists the uploader's nonsecret destination profiles. Only names, schemes and destinations
+/// cross the socket.
+pub fn profiles(socket: &Path) -> Result<Vec<portstamp::preflight::ProfileSummary>> {
+    let stream = connect(socket)?;
+    send_frame(&stream, &DeliveryMessage::Profiles, &[])?;
+    let (reply, descriptors) =
+        receive_frame(&stream).context("reading the uploader profile list")?;
+    ensure!(
+        descriptors.is_empty(),
+        "the uploader profile list carried descriptors"
+    );
+    match reply {
+        DeliveryMessage::ProfilesList { profiles } => {
+            for profile in &profiles {
+                profile.validate()?;
+            }
+            Ok(profiles)
+        }
+        DeliveryMessage::Refused { detail } => {
+            bail!("the release uploader refused the profile list: {detail}")
+        }
+        _ => bail!("the release uploader sent an unexpected profile reply"),
+    }
+}
+
+/// Runs one read-only preflight through the uploader. The request carries no credential: only the
+/// approved destination, the profile name and a fresh nonce.
+pub fn preflight(
+    socket: &Path,
+    request: &portstamp::preflight::PreflightRequest,
+) -> Result<portstamp::preflight::PreflightOutcome> {
+    request.validate()?;
+    let stream = connect(socket)?;
+    send_frame(
+        &stream,
+        &DeliveryMessage::Preflight(Box::new(request.clone())),
+        &[],
+    )?;
+    let (reply, descriptors) = receive_frame(&stream).context("reading the preflight result")?;
+    ensure!(
+        descriptors.is_empty(),
+        "the preflight result carried descriptors"
+    );
+    match reply {
+        DeliveryMessage::PreflightResult(outcome) => {
+            outcome.validate(request)?;
+            Ok(*outcome)
+        }
+        DeliveryMessage::Refused { detail } => {
+            bail!("the release uploader refused the preflight: {detail}")
+        }
+        _ => bail!("the release uploader sent an unexpected preflight reply"),
     }
 }
 

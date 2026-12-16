@@ -21,10 +21,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -35,10 +38,147 @@ from pipeline import Daemon, poll
 
 POLICY = 'release-policy-1'
 APPROVER = 'release-approver-fixture'
-DESTINATION = 's3://approved-release-fixture'
+DESTINATION = 's3://approved-release-fixture/releases'
 REQUEST_FORMAT = 'portstamp-release-request/1'
 DECISION_FORMAT = 'portstamp-release-decision/1'
 DEFINITIONS_MAX_AGE = 3600
+PROFILE = 'lab-s3'
+
+
+class FakeUploader:
+    """A test-only uploader socket: advertises one profile and answers preflights.
+
+    It is not the product and never ships. It proves jobd's ordering, the recorded attempt and
+    the queue rules; the real uploader's own scheme checks are proved in tests/oci.py and
+    tests/s3.py and the NFS mount-verification unit tests.
+    """
+
+    def __init__(self, root, *, gid=None, profile=PROFILE, destination=DESTINATION):
+        self.root = root
+        self.dir = root / 'uploader'
+        self.dir.mkdir(exist_ok=True)
+        self.dir.chmod(0o2750)
+        if gid is not None:
+            os.chown(self.dir, os.geteuid(), gid)
+        self.socket = self.dir / 'uploader.sock'
+        self.destination = destination
+        self.profile = profile
+        self.refuse = set()
+        self.refuse_profiles = False
+        self.refuse_preflight = False
+        self.profile_delay = 0.0
+        self.preflight_lag = 0
+        self.connections = 0
+        self.requests = []
+        self.nonces = set()
+        self.closed = False
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(os.fspath(self.socket))
+        self.listener.listen(8)
+        self.socket.chmod(0o660)
+        if gid is not None:
+            os.chown(self.socket, os.geteuid(), gid)
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.closed:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            with connection:
+                self.connections += 1
+                try:
+                    frame = receive(connection)
+                    self.answer(connection, frame)
+                except (OSError, EOFError, ValueError):
+                    pass
+
+    def answer(self, connection, frame):
+        if frame == 'Profiles':
+            if self.profile_delay:
+                time.sleep(self.profile_delay)
+            if self.refuse_profiles:
+                send(connection, {'Refused': {'detail': 'fixture profile list unavailable'}})
+                return
+            send(connection, {'ProfilesList': {'profiles': [self.summary()]}})
+            return
+        if isinstance(frame, dict) and 'Preflight' in frame:
+            if self.refuse_preflight:
+                send(connection, {'Refused': {'detail': 'fixture preflight unavailable'}})
+                return
+            request = frame['Preflight']
+            self.requests.append(request)
+            now = int(time.time())
+            refused = (request['destination'] in self.refuse
+                       or request['profile'] != self.profile
+                       or request['destination'] != self.destination
+                       or request['nonce'] in self.nonces)
+            self.nonces.add(request['nonce'])
+            evidence = json.dumps({
+                'scheme': 's3', 'destination': request['destination'],
+                'check': 'list_objects_v2', 'status': 200,
+            }, separators=(',', ':'))
+            observed = max(0, now - self.preflight_lag)
+            outcome = {
+                'nonce': request['nonce'],
+                'profile': request['profile'],
+                'scheme': 's3',
+                'destination': request['destination'],
+                'verdict': 'refused' if refused else 'pass',
+                'detail': 'fixture refused' if refused else '',
+                'evidence': evidence,
+                'evidence_sha256': hashlib.sha256(evidence.encode()).hexdigest(),
+                'observed_unix': observed,
+                'expires_unix': observed + 900,
+                'uploader_uid': os.geteuid(),
+            }
+            send(connection, {'PreflightResult': outcome})
+            return
+        send(connection, {'Refused': {'detail': 'fixture uploader answers profiles and preflight only'}})
+
+    def summary(self):
+        return {'name': self.profile, 'scheme': 's3', 'destination': self.destination}
+
+    def close(self):
+        self.closed = True
+        try:
+            self.socket.unlink()
+        except OSError:
+            pass
+        self.listener.close()
+
+
+def send(connection, message):
+    body = json.dumps(message).encode()
+    connection.sendall(struct.pack('>I', len(body)) + body)
+
+
+def receive(connection):
+    length = struct.unpack('>I', read_exact(connection, 4))[0]
+    return json.loads(read_exact(connection, length))
+
+
+def read_exact(connection, size):
+    data = b''
+    while len(data) < size:
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            raise EOFError('short frame')
+        data += chunk
+    return data
+
+
+class ReleaseDaemon(Daemon):
+    """pipeline.Daemon that always points jobd at this root's fake uploader."""
+
+    def __init__(self, root, uploader):
+        super().__init__(root)
+        self.uploader = uploader
+
+    def start(self, *extra, **options):
+        return super().start('--uploader-socket', str(self.uploader.socket), *extra, **options)
 
 
 class Keys:
@@ -82,12 +222,12 @@ def trust_file(root, keys, destinations=(DESTINATION,)):
     return path
 
 
-def capture(daemon, job, *, destination=DESTINATION,
+def capture(daemon, job, *, destination=DESTINATION, profile=PROFILE,
             justification='Synthetic release authorization proof'):
     return daemon.call('ReleaseRequest', job=job, input={
         'destination': destination,
         'justification': justification,
-    })
+    }, profile=profile, reply_timeout=30)
 
 
 def capture_or_fail(daemon, job, **options):
@@ -409,6 +549,145 @@ def prove_restart_reconciliation(daemon):
     print('PASS: a durable verifying intent resumes after a restart and issues once', flush=True)
 
 
+def prove_preflight_ordering_and_refusal(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys,
+                           destinations=(DESTINATION, 'ftp://not-supported')))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+    assert daemon.status(job)['processing'] == 'reported'
+
+    # Ordering: a destination the pinned policy does not list is refused before the uploader is
+    # contacted at all.
+    before = daemon.uploader.connections
+    reply = capture(daemon, job, destination='s3://not-approved')
+    assert 'Error' in reply and 'olicy' in reply['Error'], reply
+    assert daemon.uploader.connections == before, 'the uploader was contacted before the policy check'
+    assert daemon.uploader.requests == [], daemon.uploader.requests
+    # A destination the policy lists but whose scheme has no transport is refused by jobd
+    # before the uploader is contacted as well.
+    reply = capture(daemon, job, destination='ftp://not-supported')
+    assert 'Error' in reply and 'scheme' in reply['Error'], reply
+    assert daemon.uploader.connections == before, 'the uploader was contacted for an unknown scheme'
+    print('PASS: an out-of-policy or unsupported-scheme destination is refused without '
+          'contacting the uploader', flush=True)
+
+    # A profile whose advertisement names another destination is refused by jobd after the
+    # policy check and before any preflight request is sent to the uploader.
+    daemon.uploader.destination = 's3://changed-destination/releases'
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'does not advertise' in reply['Error'], reply
+    assert daemon.uploader.requests == [], daemon.uploader.requests
+    daemon.uploader.destination = DESTINATION
+    print('PASS: a profile that does not advertise the requested destination is refused before '
+          'a preflight is sent', flush=True)
+
+    # A refused preflight is recorded for audit and never captured or queued.
+    daemon.uploader.refuse.add(DESTINATION)
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'preflight refused' in reply['Error'], reply
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        rows = db.execute(
+            'SELECT verdict, destination, profile, request_id FROM release_preflights'
+        ).fetchall()
+        requests = db.execute('SELECT COUNT(*) FROM release_requests').fetchone()[0]
+    assert len(rows) == 2, rows
+    assert all(row[0] == 'refused' and row[1] == DESTINATION and row[2] == PROFILE
+               and row[3] is None for row in rows), rows
+    assert requests == 0, requests
+    queue = daemon.call('ReleaseQueue', offset=0)
+    assert 'ReleaseQueue' in queue and queue['ReleaseQueue']['entries'] == [], queue
+    print('PASS: a failed preflight is recorded as an attempt and is never captured or queued',
+          flush=True)
+
+    # The same destination passes once the uploader accepts it; the request carries the block.
+    daemon.uploader.refuse.clear()
+    record = capture_or_fail(daemon, job)
+    preflight = record['request']['preflight']
+    assert preflight['verdict'] == 'pass' and preflight['profile'] == PROFILE, preflight
+    assert preflight['destination'] == DESTINATION, preflight
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        claimed = db.execute(
+            'SELECT request_id, evidence_sha256 FROM release_preflights WHERE nonce = ?',
+            (preflight['nonce'],)).fetchone()
+    assert claimed == (record['request']['id'], preflight['evidence_sha256']), claimed
+    print('PASS: a passing preflight is embedded in the request digest and claimed once',
+          flush=True)
+
+
+def prove_preflight_transport_failure_recorded(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+
+    daemon.uploader.refuse_profiles = True
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'preflight refused' in reply['Error'], reply
+    assert 'uploader profile list failed' in reply['Error'], reply
+    daemon.uploader.refuse_profiles = False
+    daemon.uploader.refuse_preflight = True
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'preflight refused' in reply['Error'], reply
+    assert 'uploader preflight failed' in reply['Error'], reply
+    daemon.uploader.refuse_preflight = False
+    daemon.uploader.close()
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'preflight refused' in reply['Error'], reply
+    assert 'uploader profile list failed' in reply['Error'], reply
+
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        rows = db.execute(
+            'SELECT nonce, verdict, profile, scheme, destination, detail, evidence, '
+            'uploader_uid, observed_unix, expires_unix, request_id '
+            'FROM release_preflights ORDER BY rowid'
+        ).fetchall()
+        requests = db.execute('SELECT COUNT(*) FROM release_requests').fetchone()[0]
+    assert len(rows) == 3, rows
+    assert len({row[0] for row in rows}) == 3, rows
+    for row, reason in zip(rows, ('profile list failed', 'preflight failed', 'profile list failed')):
+        nonce, verdict, profile, scheme, destination, detail, evidence, uid, observed, expires, request_id = row
+        assert verdict == 'refused' and profile == PROFILE and scheme == 's3', row
+        assert destination == DESTINATION, row
+        assert reason in detail, row
+        assert '"source":"jobd"' in evidence, row
+        assert uid == 0 and request_id is None, row
+        assert expires - observed == 900, row
+    assert requests == 0, requests
+    print('PASS: uploader transport failures are recorded as refused jobd-side attempts '
+          'and never captured', flush=True)
+
+
+def prove_preflight_capture_clock(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+
+    # The profile advertisement takes longer than a second, so the uploader observes the
+    # preflight after prepare()'s timestamp. Freshness must be judged at capture time.
+    daemon.uploader.profile_delay = 1.2
+    record = capture_or_fail(daemon, job)
+    preflight = record['request']['preflight']
+    assert preflight['verdict'] == 'pass', preflight
+    assert preflight['observed_unix'] > record['request']['requested_unix'], \
+        (preflight, record['request']['requested_unix'])
+    print('PASS: a preflight observed after the profile RPC is accepted at capture',
+          flush=True)
+
+    # A pass that comes back past its 15-minute lifetime is refused at capture and no second
+    # request is recorded.
+    daemon.uploader.profile_delay = 0.0
+    daemon.uploader.preflight_lag = 901
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'preflight is not fresh' in reply['Error'], reply
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        count = db.execute('SELECT COUNT(*) FROM release_requests').fetchone()[0]
+    assert count == 1, count
+    print('PASS: a delayed preflight returned past its lifetime is refused at capture',
+          flush=True)
+
+
 def prove_roles(root):
     """The real two-account rule: only the approver account may import a release decision."""
     import approval
@@ -429,10 +708,12 @@ def prove_roles(root):
     release_trust.chmod(0o644)
     waiver_trust = waiver.trust_file(root, keys)
     waiver_trust.chmod(0o644)
+    uploader = FakeUploader(root, gid=service)
     daemon = approval.RoleDaemon(root, service, gid, operator, binaries)
     try:
         daemon.start('--waiver-trust', str(waiver_trust),
                      '--release-trust', str(release_trust),
+                     '--uploader-socket', str(uploader.socket),
                      '--operator-uid', str(operator),
                      '--approver-uid', str(approver), timeout=30)
         path = daemon.socket
@@ -447,18 +728,39 @@ def prove_roles(root):
 
         scanned = poll(reported, timeout=180)
         assert scanned['processing'] == 'reported', scanned
+        # Only the operator account may capture a request and trigger its preflight.
+        before_preflights = len(uploader.requests)
+        refused = approval.call_as(
+            path, approver, gid, 'ReleaseRequest', job=job,
+            input={'destination': DESTINATION,
+                   'justification': 'Synthetic two-account release proof'},
+            profile=PROFILE, reply_timeout=30)
+        assert 'Error' in refused and 'not permitted' in refused['Error'], refused
+        assert len(uploader.requests) == before_preflights, uploader.requests
         captured = approval.call_as(
             path, operator, gid, 'ReleaseRequest', job=job,
             input={'destination': DESTINATION,
-                   'justification': 'Synthetic two-account release proof'})['ReleaseRecord']
+                   'justification': 'Synthetic two-account release proof'},
+            profile=PROFILE, reply_timeout=30)['ReleaseRecord']
         request = captured['request']
         body = decision_body(captured)
         signature = keys.sign(body)
         refused = approval.call_as(path, operator, gid, 'ReleaseImport',
                                    decision=body.decode(), signature=signature.hex())
         assert 'only the approver' in refused.get('Error', ''), refused
+        # A request is not presented while its profile or destination no longer matches the
+        # uploader's live advertisement.
+        uploader.destination = 's3://changed-destination/releases'
+        hidden = approval.call_as(path, approver, gid, 'ReleaseQueue', offset=0)['ReleaseQueue']
+        assert hidden['entries'] == [], hidden
+        uploader.destination = DESTINATION
         queue = approval.call_as(path, approver, gid, 'ReleaseQueue', offset=0)['ReleaseQueue']
         assert [entry['id'] for entry in queue['entries']] == [request['id']], queue
+        assert queue['entries'][0]['profile'] == PROFILE, queue
+        assert queue['entries'][0]['scheme'] == 's3', queue
+        assert queue['entries'][0]['destination'] == DESTINATION, queue
+        assert queue['entries'][0]['evidence_sha256'] == request['preflight']['evidence_sha256'], \
+            queue
         shown = approval.call_as(path, approver, gid, 'ReleaseShow',
                                  id=request['id'])['ReleaseRecord']
         assert shown['request'] == request, shown
@@ -476,11 +778,15 @@ def prove_roles(root):
               'observes the issued capability', flush=True)
     finally:
         daemon.close()
+        uploader.close()
 
 
 def main():
     proofs = [
         prove_disabled,
+        prove_preflight_ordering_and_refusal,
+        prove_preflight_transport_failure_recorded,
+        prove_preflight_capture_clock,
         prove_capture_and_import,
         prove_custody_drift,
         prove_derived_drift,
@@ -491,7 +797,9 @@ def main():
     ]
     for proof in proofs:
         with tempfile.TemporaryDirectory(prefix='pstamp-release-') as temp:
-            daemon = Daemon(Path(temp))
+            root = Path(temp)
+            uploader = FakeUploader(root)
+            daemon = ReleaseDaemon(root, uploader)
             try:
                 proof(daemon)
             except Exception:
@@ -500,6 +808,7 @@ def main():
                 raise
             finally:
                 daemon.close()
+                uploader.close()
     if '--roles' in sys.argv:
         import approval
         if not approval.namespace_root():

@@ -124,14 +124,60 @@ pub struct ReleaseRequest {
     pub disposition: crate::protocol::Disposition,
     pub scan_decision: String,
     pub input: ReleaseInput,
+    /// The passing, fresh connection preflight this request was captured under. Present on every
+    /// request captured since the preflight existed; optional so records written before it still
+    /// load, and the queue admits only records that carry a fresh passing one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<crate::preflight::PreflightBlock>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+impl ReleaseRequest {
+    /// Whether this request carries a preflight the approver queue may present: present, bound to
+    /// the same destination, and still inside its lifetime. This governs queue admission only;
+    /// delivery keeps the profile match below and does not re-check the preflight lifetime.
+    pub fn presents_preflight(&self, now: u64) -> bool {
+        self.preflight.as_ref().is_some_and(|preflight| {
+            preflight.destination == self.input.destination && preflight.fresh(now)
+        })
+    }
+
+    /// The preflight block a delivery by `profile` must match: present, the same profile, bound
+    /// to this request's destination. Deliberately does not check the preflight lifetime: an
+    /// approved request with a valid issued capability remains deliverable after 15 minutes.
+    pub fn delivery_profile(&self, profile: &str) -> Result<&crate::preflight::PreflightBlock> {
+        let preflight = self
+            .preflight
+            .as_ref()
+            .context("the request carries no preflight")?;
+        ensure!(
+            preflight.profile == profile,
+            "the delivery profile differs from the request's preflight profile"
+        );
+        ensure!(
+            preflight.destination == self.input.destination,
+            "the request preflight names another destination"
+        );
+        Ok(preflight)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ReleaseQueueEntry {
     pub id: String,
     pub job: i64,
     pub requested_by_uid: u32,
     pub destination: String,
+    /// The preflight evidence the approver is shown beside the request.
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub scheme: String,
+    #[serde(default)]
+    pub evidence_sha256: String,
+    #[serde(default)]
+    pub observed_unix: u64,
+    #[serde(default)]
+    pub expires_unix: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -210,6 +256,9 @@ pub struct ReleaseStatus {
     pub detail: String,
     pub manifest_sha256: String,
     pub destination: String,
+    /// The uploader profile named by the request's preflight; present once a request carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// The signed authorization window, absent until a decision is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_unix: Option<u64>,
@@ -561,5 +610,51 @@ mod tests {
         assert_eq!(ReleaseState::parse("unknown"), None);
         assert!(!ReleaseState::Verifying.concluded());
         assert!(ReleaseState::Issued.concluded());
+    }
+
+    #[test]
+    fn delivery_profile_matches_profile_without_rechecking_preflight_lifetime() {
+        let block = crate::preflight::PreflightBlock {
+            format: crate::preflight::PREFLIGHT_FORMAT.into(),
+            nonce: "a".repeat(32),
+            profile: "lab-s3".into(),
+            scheme: "s3".into(),
+            destination: "s3://approved/prefix".into(),
+            verdict: crate::preflight::PreflightVerdict::Pass,
+            evidence_sha256: "b".repeat(64),
+            observed_unix: 100,
+            expires_unix: 100 + crate::preflight::PREFLIGHT_TTL_SECS,
+        };
+        let request = ReleaseRequest {
+            format: REQUEST_FORMAT.into(),
+            id: "r".repeat(64),
+            job: 1,
+            job_request: "req".into(),
+            requested_by_uid: 1000,
+            requested_unix: 100,
+            policy_id: "release-policy-1".into(),
+            policy_sha256: "c".repeat(64),
+            approver_key_sha256: "b".repeat(64),
+            manifest_sha256: "d".repeat(64),
+            scan_sha256: "e".repeat(64),
+            definitions_digest: "f".repeat(64),
+            original_count: 1,
+            derived_count: 0,
+            coverage: crate::protocol::Coverage::CompleteConfiguredInspection,
+            disposition: crate::protocol::Disposition::Held,
+            scan_decision: "fresh".into(),
+            input: ReleaseInput {
+                destination: "s3://approved/prefix".into(),
+                justification: "approved migration".into(),
+            },
+            preflight: Some(block),
+        };
+        let after_lifetime = 100 + crate::preflight::PREFLIGHT_TTL_SECS + 1;
+        assert!(!request.presents_preflight(after_lifetime));
+        assert!(request.delivery_profile("lab-s3").is_ok());
+        assert!(request.delivery_profile("other").is_err());
+        let mut without = request;
+        without.preflight = None;
+        assert!(without.delivery_profile("lab-s3").is_err());
     }
 }

@@ -2,6 +2,7 @@ pub mod audit;
 pub mod definitions;
 pub mod device_allowlist;
 pub mod mediad;
+pub mod preflight;
 pub mod protocol;
 pub mod release;
 pub mod uploader;

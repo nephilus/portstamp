@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use portstamp::device_allowlist::{DeviceAllowlistRecord, DeviceGrant, GrantState};
 use portstamp::release::{DeliveryState, ReleaseOutcome, ReleaseRecord, ReleaseState};
-use portstamp::uploader::token_is_bounded;
 use portstamp::waiver::{WaiverInput, WaiverRecord};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
@@ -295,6 +294,55 @@ pub fn serve(config: crate::options::Config) -> Result<()> {
     }
 }
 
+/// Keeps only approver-queue entries whose exact scheme, destination and profile name are still
+/// advertised by the uploader's live configuration.
+fn filter_live_profiles(
+    entries: Vec<portstamp::release::ReleaseQueueEntry>,
+    live: &[portstamp::preflight::ProfileSummary],
+) -> Vec<portstamp::release::ReleaseQueueEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            live.iter().any(|profile| {
+                profile.name == entry.profile
+                    && profile.destination == entry.destination
+                    && profile.scheme == entry.scheme
+            })
+        })
+        .collect()
+}
+
+/// Records a refused jobd-side attempt for a transport or uploader failure, then returns the
+/// refusal error. `uploader_uid` 0 in the row marks that no uploader verdict exists.
+fn record_jobd_preflight_refusal(
+    controller: &Controller,
+    job: i64,
+    nonce: &str,
+    profile: &str,
+    scheme: &str,
+    destination: &str,
+    detail: &str,
+) -> Result<()> {
+    let observed = portstamp::release::now()?;
+    let row = portstamp::preflight::PreflightRow::jobd_refusal(
+        job,
+        nonce,
+        profile,
+        scheme,
+        destination,
+        detail,
+        observed,
+    );
+    {
+        let mut engine = controller
+            .engine
+            .lock()
+            .map_err(|_| anyhow::anyhow!("controller unavailable"))?;
+        engine.ledger.insert_release_preflight(&row)?;
+    }
+    bail!("preflight refused: {}", row.detail)
+}
+
 fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
     let role = match controller.access.admit(uid, &request) {
         Ok(role) => role,
@@ -419,25 +467,119 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
             })();
             result.unwrap_or_else(|e: anyhow::Error| Reply::Error(format!("waiver refused: {e:#}")))
         }
-        Request::ReleaseRequest { job, input } => {
+        Request::ReleaseProfiles => {
+            let socket = engine.config.uploader_socket.clone();
+            drop(engine);
+            match crate::uploader::profiles(&socket) {
+                Ok(profiles) => Reply::ReleaseProfiles { profiles },
+                Err(error) => Reply::Error(format!("release profiles refused: {error:#}")),
+            }
+        }
+        Request::ReleaseRequest {
+            job,
+            input,
+            profile,
+        } => {
             let result = (|| {
-                require_audit_clear(&mut engine)
-                    .context("release requests are withheld during an audit hold")?;
-                let trust = engine
-                    .release_trust
-                    .clone()
-                    .context("no release trust file is configured")?;
-                let definitions_max_age = engine.config.definitions_max_age.as_secs();
-                let engine = &mut *engine;
-                release_auth::capture(
-                    &mut engine.ledger,
-                    &engine.custody,
-                    job,
-                    uid,
-                    input,
-                    &trust,
-                    definitions_max_age,
-                )
+                // Everything up to and including the pinned-policy destination check runs
+                // before the uploader is contacted at all.
+                let (prepared, socket) = {
+                    require_audit_clear(&mut engine)
+                        .context("release requests are withheld during an audit hold")?;
+                    let trust = engine
+                        .release_trust
+                        .clone()
+                        .context("no release trust file is configured")?;
+                    let definitions_max_age = engine.config.definitions_max_age.as_secs();
+                    ensure!(
+                        portstamp::preflight::valid_profile_name(&profile),
+                        "the release request names an invalid uploader profile"
+                    );
+                    let prepared = release_auth::prepare(
+                        &engine.ledger,
+                        &engine.custody,
+                        job,
+                        uid,
+                        input,
+                        &trust,
+                        definitions_max_age,
+                    )?;
+                    (prepared, engine.config.uploader_socket.clone())
+                };
+                // The read-only preflight runs without the engine lock held. A concurrent job
+                // or custody change in this window is caught later by check_binding at import
+                // and by the worker's verification before any capability issues; the request
+                // record can survive for the prepared manifest and a new request is captured
+                // for a changed one.
+                drop(engine);
+                let destination = prepared.destination().to_owned();
+                let scheme = portstamp::preflight::scheme_of(&destination)?;
+                let nonce = crate::fsutil::random_hex(16);
+                let live = match crate::uploader::profiles(&socket) {
+                    Ok(live) => live,
+                    Err(error) => {
+                        record_jobd_preflight_refusal(
+                            controller,
+                            prepared.job,
+                            &nonce,
+                            &profile,
+                            scheme,
+                            &destination,
+                            &format!("uploader profile list failed: {error:#}"),
+                        )?;
+                        unreachable!("record_jobd_preflight_refusal returns an error")
+                    }
+                };
+                if !live.iter().any(|advertised| {
+                    advertised.name == profile
+                        && advertised.destination == destination
+                        && advertised.scheme == scheme
+                }) {
+                    let detail = format!(
+                        "the uploader does not advertise profile {profile} for {destination}"
+                    );
+                    record_jobd_preflight_refusal(
+                        controller,
+                        prepared.job,
+                        &nonce,
+                        &profile,
+                        scheme,
+                        &destination,
+                        &detail,
+                    )?;
+                    unreachable!("record_jobd_preflight_refusal returns an error")
+                }
+                let request = portstamp::preflight::PreflightRequest {
+                    nonce: nonce.clone(),
+                    profile: profile.clone(),
+                    destination: destination.clone(),
+                };
+                let outcome = match crate::uploader::preflight(&socket, &request) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        record_jobd_preflight_refusal(
+                            controller,
+                            prepared.job,
+                            &nonce,
+                            &profile,
+                            scheme,
+                            &destination,
+                            &format!("uploader preflight failed: {error:#}"),
+                        )?;
+                        unreachable!("record_jobd_preflight_refusal returns an error")
+                    }
+                };
+                let row = portstamp::preflight::PreflightRow::from_outcome(prepared.job, &outcome);
+                let mut engine = controller
+                    .engine
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("controller unavailable"))?;
+                engine.ledger.insert_release_preflight(&row)?;
+                if outcome.verdict != portstamp::preflight::PreflightVerdict::Pass {
+                    bail!("preflight refused: {}", outcome.detail);
+                }
+                let block = portstamp::preflight::PreflightBlock::from_outcome(&outcome);
+                release_auth::capture(&mut engine.ledger, prepared, block)
             })();
             release_reply(result)
         }
@@ -478,13 +620,21 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     .release_trust
                     .as_ref()
                     .context("no release trust file is configured")?;
+                let now = portstamp::release::now()?;
                 let (entries, more) = engine.ledger.release_queue(
                     &trust.policy_sha256,
                     &trust.key_sha256,
                     controller.access.operator(),
                     uid,
+                    now,
                     offset,
                 )?;
+                let socket = engine.config.uploader_socket.clone();
+                drop(engine);
+                // A request is executable only while its exact destination and profile still
+                // match the uploader's live configuration.
+                let live = crate::uploader::profiles(&socket)?;
+                let entries = filter_live_profiles(entries, &live);
                 Ok(Reply::ReleaseQueue { entries, more })
             })();
             result
@@ -537,7 +687,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
         Request::ReleaseDeliver {
             job,
             request_id,
-            token,
+            profile,
         } => {
             let result = (|| {
                 require_audit_clear(&mut engine)
@@ -547,9 +697,8 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     .clone()
                     .context("no release trust file is configured")?;
                 ensure!(
-                    token_is_bounded(&token),
-                    "the delivery credential must be nonempty, trimmed, at most {} bytes, and contain no control characters",
-                    portstamp::uploader::MAX_TOKEN_BYTES
+                    portstamp::preflight::valid_profile_name(&profile),
+                    "the delivery names an invalid uploader profile"
                 );
                 let record = engine
                     .ledger
@@ -576,6 +725,9 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     Role::Uploader => bail!("the release uploader may not start a delivery"),
                     Role::Maintenance => bail!("the ST account may not start a delivery"),
                 }
+                // Profile match only: the preflight lifetime governs queue admission, not a
+                // delivery whose issued capability is still valid.
+                record.request.delivery_profile(&profile)?;
                 match record.status.state {
                     ReleaseState::Issued => {}
                     ReleaseState::Expired => {
@@ -616,7 +768,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                 {
                     return Ok(Reply::DeliveryStarted { job, request_id });
                 }
-                if let Err(error) = engine.start_delivery(&request_id, &capability.id, token) {
+                if let Err(error) = engine.start_delivery(&request_id, &capability.id, profile) {
                     let detail = format!("the delivery handoff could not start: {error:#}");
                     let _ = engine.ledger.record_delivery(
                         &capability.id,
@@ -1510,6 +1662,7 @@ mod tests {
             Request::ReleaseRequest {
                 job: 1,
                 input: release_input(),
+                profile: "lab-s3".into(),
             },
             Request::DeviceMount { job: 1 },
             Request::DeviceRelease {
@@ -1548,7 +1701,7 @@ mod tests {
             Request::ReleaseDeliver {
                 job: 1,
                 request_id: "a".repeat(64),
-                token: "token".into(),
+                profile: "lab-s3".into(),
             },
         ]
     }
@@ -1720,7 +1873,8 @@ mod tests {
                     APPROVER,
                     &Request::ReleaseRequest {
                         job: 1,
-                        input: release_input()
+                        input: release_input(),
+                        profile: "lab-s3".into()
                     }
                 )
                 .is_err(),
@@ -1757,7 +1911,7 @@ mod tests {
         let deliver = Request::ReleaseDeliver {
             job: 1,
             request_id: "a".repeat(64),
-            token: "token".into(),
+            profile: "lab-s3".into(),
         };
         assert_eq!(
             access.admit(OPERATOR, &deliver).expect("operator delivery"),
@@ -1784,7 +1938,7 @@ mod tests {
             Request::ReleaseDeliver {
                 job: 1,
                 request_id: "a".repeat(64),
-                token: "token".into(),
+                profile: "lab-s3".into(),
             },
         ] {
             assert!(access.admit(UPLOADER, &request).is_err());
@@ -1967,5 +2121,67 @@ mod tests {
         let record = record(OPERATOR, POLICY, KEY);
         waiver::check_requester(&record, OPERATOR).expect("requester");
         assert!(waiver::check_requester(&record, APPROVER).is_err());
+    }
+    #[test]
+    fn queue_entries_hide_when_the_live_profile_changes() {
+        let entries = vec![
+            portstamp::release::ReleaseQueueEntry {
+                id: "release-a".into(),
+                job: 1,
+                requested_by_uid: OPERATOR,
+                destination: "s3://bucket/prefix".into(),
+                profile: "lab-s3".into(),
+                scheme: "s3".into(),
+                evidence_sha256: "a".repeat(64),
+                observed_unix: 100,
+                expires_unix: 1000,
+            },
+            portstamp::release::ReleaseQueueEntry {
+                id: "release-b".into(),
+                job: 2,
+                requested_by_uid: OPERATOR,
+                destination: "s3://bucket/prefix".into(),
+                profile: "lab-s3".into(),
+                scheme: "s3".into(),
+                evidence_sha256: "b".repeat(64),
+                observed_unix: 100,
+                expires_unix: 1000,
+            },
+            portstamp::release::ReleaseQueueEntry {
+                id: "release-c".into(),
+                job: 3,
+                requested_by_uid: OPERATOR,
+                destination: "s3://bucket/prefix".into(),
+                profile: "lab-s3".into(),
+                scheme: "s3".into(),
+                evidence_sha256: "c".repeat(64),
+                observed_unix: 100,
+                expires_unix: 1000,
+            },
+        ];
+        let live = vec![portstamp::preflight::ProfileSummary {
+            name: "lab-s3".into(),
+            scheme: "s3".into(),
+            destination: "s3://bucket/prefix".into(),
+        }];
+        assert_eq!(filter_live_profiles(entries.clone(), &live).len(), 3);
+        let changed_destination = vec![portstamp::preflight::ProfileSummary {
+            name: "lab-s3".into(),
+            scheme: "s3".into(),
+            destination: "s3://changed-destination/prefix".into(),
+        }];
+        assert!(filter_live_profiles(entries.clone(), &changed_destination).is_empty());
+        let changed_scheme = vec![portstamp::preflight::ProfileSummary {
+            name: "lab-s3".into(),
+            scheme: "oci".into(),
+            destination: "s3://bucket/prefix".into(),
+        }];
+        assert!(filter_live_profiles(entries.clone(), &changed_scheme).is_empty());
+        let renamed = vec![portstamp::preflight::ProfileSummary {
+            name: "renamed".into(),
+            scheme: "s3".into(),
+            destination: "s3://bucket/prefix".into(),
+        }];
+        assert!(filter_live_profiles(entries, &renamed).is_empty());
     }
 }

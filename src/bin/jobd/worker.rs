@@ -442,7 +442,7 @@ impl Engine {
         &mut self,
         request_id: &str,
         capability_id: &str,
-        token: String,
+        profile: String,
     ) -> Result<()> {
         let worker_custody = custody::Custody::reopen(&self.config)?;
         let worker_ledger = Ledger::open(&worker_custody.ledger_path(&self.config))?;
@@ -452,7 +452,7 @@ impl Engine {
             worker_ledger,
             request_id.to_owned(),
             capability_id.to_owned(),
-            token,
+            profile,
             Arc::clone(&self.audit),
         ));
         Ok(())

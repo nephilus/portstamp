@@ -89,19 +89,48 @@ fn derived_from_frozen(files: &[FrozenFile]) -> Vec<ReleaseDerived> {
         .collect()
 }
 
-/// Captures one release request. The job must have finished reporting, belong to the requesting
-/// account, and its recorded scan must still satisfy the freshness policy. The manifest digest
-/// binds the exact originals and frozen derived files without rehashing them; execution rehashes.
-pub(crate) fn capture(
-    ledger: &mut Ledger,
+/// Everything a release capture needs after the checks that must run before the uploader is
+/// contacted: the pinned policy permits the exact destination, the job is reported and owned by
+/// the requester, and the manifest is capturable and fresh.
+pub(crate) struct Prepared {
+    pub job: i64,
+    pub input: contract::ReleaseInput,
+    pub job_request: String,
+    pub uid: u32,
+    pub requested_unix: u64,
+    pub policy_id: String,
+    pub policy_sha256: String,
+    pub approver_key_sha256: String,
+    pub manifest_sha256: String,
+    pub scan_sha256: String,
+    pub definitions_digest: String,
+    pub original_count: u32,
+    pub derived_count: u32,
+    pub coverage: crate::protocol::Coverage,
+    pub disposition: crate::protocol::Disposition,
+    pub scan_decision: String,
+}
+
+impl Prepared {
+    pub fn destination(&self) -> &str {
+        &self.input.destination
+    }
+}
+
+/// Runs every capture check that does not need the network and can be done before any preflight.
+/// Nothing here contacts the uploader: the pinned policy destination check comes first, so an
+/// out-of-policy destination never reaches the process with egress.
+pub(crate) fn prepare(
+    ledger: &Ledger,
     custody: &Custody,
     job: i64,
     uid: u32,
     input: contract::ReleaseInput,
     trust: &ReleaseTrust,
     definitions_max_age: u64,
-) -> Result<ReleaseRecord> {
+) -> Result<Prepared> {
     input.validate()?;
+    // The pinned policy is checked before anything else touches the network.
     ensure!(
         trust
             .destinations
@@ -109,6 +138,7 @@ pub(crate) fn capture(
             .any(|destination| destination == &input.destination),
         "destination is not allowed by the release policy"
     );
+    portstamp::preflight::scheme_of(&input.destination)?;
     let summary = ledger.job(job)?.context("unknown job")?;
     ensure!(
         summary.processing == Processing::Reported,
@@ -125,12 +155,11 @@ pub(crate) fn capture(
     let evidence = Evidence::capture(ledger, job, derived)?;
     let requested_unix = contract::now()?;
     check_fresh(&record, definitions_max_age, requested_unix)?;
-    let request = ReleaseRequest {
-        format: contract::REQUEST_FORMAT.into(),
-        id: contract::random_id()?,
+    Ok(Prepared {
         job,
+        input,
         job_request: ledger.request_id(job)?,
-        requested_by_uid: uid,
+        uid,
         requested_unix,
         policy_id: trust.policy_id.clone(),
         policy_sha256: trust.policy_sha256.clone(),
@@ -145,7 +174,51 @@ pub(crate) fn capture(
         coverage: summary.coverage,
         disposition: summary.disposition,
         scan_decision: record.decision,
-        input,
+    })
+}
+
+/// Captures one release request under a passing, fresh preflight bound to the same destination.
+/// The preflight block is part of the request text and therefore of the digest the approver
+/// signs, and claiming its nonce here is single-use.
+pub(crate) fn capture(
+    ledger: &mut Ledger,
+    prepared: Prepared,
+    preflight: portstamp::preflight::PreflightBlock,
+) -> Result<ReleaseRecord> {
+    preflight.validate()?;
+    ensure!(
+        preflight.destination == prepared.input.destination,
+        "the preflight names another destination"
+    );
+    ensure!(
+        preflight.scheme == portstamp::preflight::scheme_of(&prepared.input.destination)?,
+        "the preflight scheme does not match the destination"
+    );
+    // Freshness is judged at capture time: prepare()'s timestamp precedes the profile
+    // advertisement and preflight RPCs, so a valid observation in the current or next second
+    // would otherwise look future-dated, and a response delayed past the lifetime could pass.
+    let captured_unix = contract::now()?;
+    ensure!(preflight.fresh(captured_unix), "the preflight is not fresh");
+    let request = ReleaseRequest {
+        format: contract::REQUEST_FORMAT.into(),
+        id: contract::random_id()?,
+        job: prepared.job,
+        job_request: prepared.job_request,
+        requested_by_uid: prepared.uid,
+        requested_unix: prepared.requested_unix,
+        policy_id: prepared.policy_id,
+        policy_sha256: prepared.policy_sha256,
+        approver_key_sha256: prepared.approver_key_sha256,
+        manifest_sha256: prepared.manifest_sha256,
+        scan_sha256: prepared.scan_sha256,
+        definitions_digest: prepared.definitions_digest,
+        original_count: prepared.original_count,
+        derived_count: prepared.derived_count,
+        coverage: prepared.coverage,
+        disposition: prepared.disposition,
+        scan_decision: prepared.scan_decision,
+        input: prepared.input,
+        preflight: Some(preflight),
     };
     ledger.insert_release_request(&request)
 }
@@ -499,6 +572,7 @@ mod tests {
                 destination: "s3://approved".into(),
                 justification: "approved migration".into(),
             },
+            preflight: None,
         };
         let request_json = serde_json::to_string(&request).expect("request body");
         let request_sha256 = hex::encode(sha2::Sha256::digest(request_json.as_bytes()));
@@ -510,6 +584,7 @@ mod tests {
                 detail: String::new(),
                 manifest_sha256: request.manifest_sha256.clone(),
                 destination: request.input.destination.clone(),
+                profile: None,
                 expires_unix: None,
                 capability_expires_unix: None,
                 delivery: None,

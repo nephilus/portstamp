@@ -171,6 +171,21 @@ CREATE TABLE IF NOT EXISTS release_deliveries (
     started_unix INTEGER NOT NULL,
     updated_unix INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS release_preflights (
+    nonce TEXT PRIMARY KEY,
+    job INTEGER NOT NULL,
+    profile TEXT NOT NULL,
+    scheme TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    evidence_sha256 TEXT NOT NULL,
+    uploader_uid INTEGER NOT NULL,
+    observed_unix INTEGER NOT NULL,
+    expires_unix INTEGER NOT NULL,
+    request_id TEXT
+);
 ";
 
 /// Additive media-grant table. One row records the durable intent before the broker is called and
@@ -952,6 +967,75 @@ impl Ledger {
                 );
             }
         }
+        if let Some(preflight) = &request.preflight {
+            preflight.validate()?;
+            ensure!(
+                preflight.destination == request.input.destination,
+                "the preflight names another destination"
+            );
+            let stored = tx
+                .query_row(
+                    "SELECT job, profile, scheme, destination, verdict, evidence_sha256,
+                            observed_unix, expires_unix, request_id
+                     FROM release_preflights WHERE nonce = ?1",
+                    params![preflight.nonce],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
+                            row.get::<_, Option<String>>(8)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                job,
+                profile,
+                scheme,
+                destination,
+                verdict,
+                evidence_sha256,
+                observed_unix,
+                expires_unix,
+                request_id,
+            )) = stored
+            else {
+                bail!("the preflight nonce is unknown");
+            };
+            ensure!(
+                verdict == "pass",
+                "the recorded preflight attempt is not a passing verdict"
+            );
+            ensure!(
+                request_id.is_none(),
+                "the preflight nonce was already claimed by another request"
+            );
+            ensure!(
+                job == request.job
+                    && profile == preflight.profile
+                    && scheme == preflight.scheme
+                    && destination == preflight.destination
+                    && evidence_sha256 == preflight.evidence_sha256
+                    && observed_unix == preflight.observed_unix as i64
+                    && expires_unix == preflight.expires_unix as i64,
+                "the preflight block does not match the recorded attempt"
+            );
+            let claimed = tx.execute(
+                "UPDATE release_preflights SET request_id = ?1
+                 WHERE nonce = ?2 AND request_id IS NULL AND verdict = 'pass'",
+                params![request.id, preflight.nonce],
+            )?;
+            ensure!(
+                claimed == 1,
+                "the preflight nonce was already claimed by another request"
+            );
+        }
         tx.execute(
             "INSERT OR IGNORE INTO release_attempts
                  (request_id, job, state, detail, manifest_sha256, destination, started_unix, updated_unix)
@@ -1076,6 +1160,10 @@ impl Ledger {
             detail: detail.unwrap_or_default(),
             manifest_sha256: manifest.unwrap_or_else(|| request.manifest_sha256.clone()),
             destination: destination.unwrap_or_else(|| request.input.destination.clone()),
+            profile: request
+                .preflight
+                .as_ref()
+                .map(|preflight| preflight.profile.clone()),
             expires_unix: decision.as_ref().map(|record| record.decision.expires_unix),
             capability_expires_unix: capability_expires.map(|value| value.max(0) as u64),
             delivery: delivery.clone(),
@@ -1113,8 +1201,12 @@ impl Ledger {
         approver_key_sha256: &str,
         operator_uid: u32,
         approver_uid: u32,
+        now: u64,
         offset: u32,
     ) -> Result<(Vec<ReleaseQueueEntry>, bool)> {
+        // Only a request carrying a passing preflight inside its lifetime is presented: a
+        // refused or stale preflight is never shown as executable. Profile liveness is checked
+        // by the caller against the uploader's current advertisement.
         let mut stmt = self.conn.prepare(
             "SELECT r.id, r.job, r.request_bytes FROM release_requests r
              LEFT JOIN release_decisions d ON d.request_id = r.id
@@ -1123,7 +1215,10 @@ impl Ledger {
                AND json_extract(r.request_bytes, '$.approver_key_sha256') = ?2
                AND json_extract(r.request_bytes, '$.requested_by_uid') = ?3
                AND json_extract(r.request_bytes, '$.requested_by_uid') <> ?4
-             ORDER BY r.created DESC, r.id DESC LIMIT ?5 OFFSET ?6",
+               AND json_extract(r.request_bytes, '$.preflight.verdict') = 'pass'
+               AND json_extract(r.request_bytes, '$.preflight.expires_unix') > ?5
+               AND json_extract(r.request_bytes, '$.preflight.observed_unix') <= ?5
+             ORDER BY r.created DESC, r.id DESC LIMIT ?6 OFFSET ?7",
         )?;
         let rows = stmt.query_map(
             params![
@@ -1131,6 +1226,7 @@ impl Ledger {
                 approver_key_sha256,
                 i64::from(operator_uid),
                 i64::from(approver_uid),
+                i64::try_from(now).context("clock does not fit")?,
                 crate::protocol::PAGE_SIZE as i64 + 1,
                 i64::from(offset)
             ],
@@ -1152,14 +1248,137 @@ impl Ledger {
             let (id, job, body) = row?;
             let request: ReleaseRequest =
                 serde_json::from_str(&body).context("reading stored release request")?;
+            let Some(preflight) = request.preflight.as_ref() else {
+                continue;
+            };
+            if !request.presents_preflight(now) {
+                continue;
+            }
             entries.push(ReleaseQueueEntry {
                 id,
                 job,
                 requested_by_uid: request.requested_by_uid,
                 destination: request.input.destination,
+                profile: preflight.profile.clone(),
+                scheme: preflight.scheme.clone(),
+                evidence_sha256: preflight.evidence_sha256.clone(),
+                observed_unix: preflight.observed_unix,
+                expires_unix: preflight.expires_unix,
             });
         }
         Ok((entries, more))
+    }
+
+    /// Records one preflight attempt, passing or refused. The nonce is the primary key, so a
+    /// second attempt with the same nonce is refused here as well as by the uploader.
+    pub fn insert_release_preflight(
+        &mut self,
+        row: &portstamp::preflight::PreflightRow,
+    ) -> Result<()> {
+        let verdict = row.verdict.as_str();
+        ensure!(
+            portstamp::preflight::valid_nonce(&row.nonce),
+            "preflight nonce is invalid"
+        );
+        ensure!(
+            row.evidence.len() <= portstamp::preflight::MAX_EVIDENCE_BYTES,
+            "preflight evidence is not bounded"
+        );
+        ensure!(
+            sha256_hex(row.evidence.as_bytes()) == row.evidence_sha256,
+            "preflight evidence digest does not match its bytes"
+        );
+        self.conn
+            .execute(
+                "INSERT INTO release_preflights
+                     (nonce, job, profile, scheme, destination, verdict, detail, evidence,
+                      evidence_sha256, uploader_uid, observed_unix, expires_unix, request_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
+                params![
+                    row.nonce,
+                    row.job,
+                    row.profile,
+                    row.scheme,
+                    row.destination,
+                    verdict,
+                    row.detail,
+                    row.evidence,
+                    row.evidence_sha256,
+                    i64::from(row.uploader_uid),
+                    i64::try_from(row.observed_unix).context("clock does not fit")?,
+                    i64::try_from(row.expires_unix).context("clock does not fit")?,
+                ],
+            )
+            .context("recording the preflight attempt")?;
+        Ok(())
+    }
+
+    /// One recorded preflight attempt by nonce. Read by the proof; kept as the ledger's read
+    /// path for stored preflight evidence.
+    #[allow(dead_code)]
+    pub fn release_preflight(
+        &self,
+        nonce: &str,
+    ) -> Result<Option<portstamp::preflight::PreflightRow>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT nonce, job, profile, scheme, destination, verdict, detail, evidence,
+                        evidence_sha256, uploader_uid, observed_unix, expires_unix, request_id
+                 FROM release_preflights WHERE nonce = ?1",
+                params![nonce],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, i64>(10)?,
+                        row.get::<_, i64>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            nonce,
+            job,
+            profile,
+            scheme,
+            destination,
+            verdict,
+            detail,
+            evidence,
+            evidence_sha256,
+            uploader_uid,
+            observed_unix,
+            expires_unix,
+            request_id,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(portstamp::preflight::PreflightRow {
+            nonce,
+            job,
+            profile,
+            scheme,
+            destination,
+            verdict: portstamp::preflight::PreflightVerdict::parse(&verdict)?,
+            detail,
+            evidence,
+            evidence_sha256,
+            uploader_uid: uploader_uid.max(0) as u32,
+            observed_unix: observed_unix.max(0) as u64,
+            expires_unix: expires_unix.max(0) as u64,
+            request_id,
+        }))
     }
 
     /// The approver's review read. The caller still checks the policy and key scope against the
@@ -2780,7 +2999,58 @@ mod tests {
                 destination: "s3://approved".into(),
                 justification: "approved migration".into(),
             },
+            preflight: None,
         }
+    }
+
+    fn passing_preflight(
+        nonce: &str,
+    ) -> (
+        portstamp::preflight::PreflightRow,
+        portstamp::preflight::PreflightBlock,
+    ) {
+        let evidence = "{\"scheme\":\"s3\",\"status\":200}".to_string();
+        let evidence_sha256 = hex::encode(sha2::Sha256::digest(evidence.as_bytes()));
+        let row = portstamp::preflight::PreflightRow {
+            nonce: nonce.into(),
+            job: 1,
+            profile: "lab-s3".into(),
+            scheme: "s3".into(),
+            destination: "s3://approved".into(),
+            verdict: portstamp::preflight::PreflightVerdict::Pass,
+            detail: String::new(),
+            evidence,
+            evidence_sha256: evidence_sha256.clone(),
+            uploader_uid: 2000,
+            observed_unix: 2,
+            expires_unix: 2 + portstamp::preflight::PREFLIGHT_TTL_SECS,
+            request_id: None,
+        };
+        let block = portstamp::preflight::PreflightBlock {
+            format: portstamp::preflight::PREFLIGHT_FORMAT.into(),
+            nonce: nonce.into(),
+            profile: "lab-s3".into(),
+            scheme: "s3".into(),
+            destination: "s3://approved".into(),
+            verdict: portstamp::preflight::PreflightVerdict::Pass,
+            evidence_sha256,
+            observed_unix: 2,
+            expires_unix: 2 + portstamp::preflight::PREFLIGHT_TTL_SECS,
+        };
+        (row, block)
+    }
+
+    fn with_preflight(
+        ledger: &mut Ledger,
+        mut request: crate::lib_contract::release::ReleaseRequest,
+        nonce: &str,
+    ) -> crate::lib_contract::release::ReleaseRequest {
+        let (row, block) = passing_preflight(nonce);
+        ledger
+            .insert_release_preflight(&row)
+            .expect("recording preflight");
+        request.preflight = Some(block);
+        request
     }
 
     fn release_decision(
@@ -3043,11 +3313,18 @@ mod tests {
             .expect("capturing request");
         let mut theirs = release_request("release-theirs", job);
         theirs.requested_by_uid = 2000;
+        let theirs = with_preflight(&mut ledger, theirs, &"1".repeat(32));
         ledger
             .insert_release_request(&theirs)
             .expect("capturing request");
+        let claimed = ledger
+            .release_preflight(&"1".repeat(32))
+            .expect("reading preflight")
+            .expect("preflight row");
+        assert_eq!(claimed.request_id.as_deref(), Some("release-theirs"));
         let mut decided = release_request("release-decided", job);
         decided.requested_by_uid = 2000;
+        let decided = with_preflight(&mut ledger, decided, &"2".repeat(32));
         let record = ledger
             .insert_release_request(&decided)
             .expect("capturing request");
@@ -3059,17 +3336,89 @@ mod tests {
             )))
             .expect("importing decision");
         let (queue, more) = ledger
-            .release_queue(&policy, &key, 2000, 3000, 0)
+            .release_queue(&policy, &key, 2000, 3000, 100, 0)
             .expect("approver queue");
         assert!(!more);
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].id, "release-theirs");
         assert_eq!(queue[0].job, job);
         assert_eq!(queue[0].destination, "s3://approved");
+        assert_eq!(queue[0].profile, "lab-s3");
+        assert_eq!(queue[0].scheme, "s3");
         let (none, _) = ledger
-            .release_queue(&policy, &key, 3000, 3000, 0)
+            .release_queue(&policy, &key, 3000, 3000, 100, 0)
             .expect("approver queue");
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_stale_preflight_is_not_queued_and_a_nonce_is_single_use() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let policy = "c".repeat(64);
+        let key = "b".repeat(64);
+        let (row, block) = passing_preflight(&"3".repeat(32));
+        ledger.insert_release_preflight(&row).expect("preflight");
+        let mut request = release_request("release-stale", job);
+        request.requested_by_uid = 2000;
+        request.preflight = Some(block.clone());
+        ledger
+            .insert_release_request(&request)
+            .expect("capturing request");
+        let (fresh, _) = ledger
+            .release_queue(&policy, &key, 2000, 3000, 100, 0)
+            .expect("approver queue");
+        assert_eq!(fresh.len(), 1);
+        let (stale, _) = ledger
+            .release_queue(&policy, &key, 2000, 3000, 1000, 0)
+            .expect("approver queue");
+        assert!(stale.is_empty(), "{stale:?}");
+        let mut again = release_request("release-replay", job);
+        again.requested_by_uid = 2000;
+        again.preflight = Some(block);
+        let error = ledger
+            .insert_release_request(&again)
+            .expect_err("reused a preflight nonce");
+        assert!(
+            format!("{error:#}").contains("already claimed")
+                || format!("{error:#}").contains("already recorded"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn claiming_a_preflight_requires_a_matching_passing_row() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let (mut refused_row, refused_block) = passing_preflight(&"4".repeat(32));
+        refused_row.verdict = portstamp::preflight::PreflightVerdict::Refused;
+        ledger
+            .insert_release_preflight(&refused_row)
+            .expect("recording refused preflight");
+        let mut refused_request = release_request("release-refused-preflight", job);
+        refused_request.preflight = Some(refused_block);
+        let error = ledger
+            .insert_release_request(&refused_request)
+            .expect_err("claiming a refused preflight row");
+        assert!(
+            format!("{error:#}").contains("not a passing verdict"),
+            "{error:#}"
+        );
+
+        let (passing_row, mut tampered_block) = passing_preflight(&"5".repeat(32));
+        ledger
+            .insert_release_preflight(&passing_row)
+            .expect("recording passing preflight");
+        tampered_block.evidence_sha256 = "f".repeat(64);
+        let mut tampered_request = release_request("release-tampered-preflight", job);
+        tampered_request.preflight = Some(tampered_block);
+        let error = ledger
+            .insert_release_request(&tampered_request)
+            .expect_err("claiming with a mismatched block");
+        assert!(
+            format!("{error:#}").contains("does not match the recorded attempt"),
+            "{error:#}"
+        );
     }
 
     #[test]
