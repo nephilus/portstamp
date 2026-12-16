@@ -702,14 +702,25 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     .as_ref()
                     .context("no device allowlist trust file is configured")?;
                 let at = portstamp::release::now()?;
+                // The two-account scope is re-checked here, before the import can return an
+                // existing decision: an account whose role changed since the capture cannot
+                // decide its own request by ID. The single development account has no second
+                // party, so it keeps the legacy shape.
+                let scope = match role {
+                    Role::Legacy => None,
+                    _ => Some(controller.access.operator()),
+                };
                 device_requests::import(
                     &mut engine.ledger,
                     trust,
                     &request_id,
                     &allowlist,
                     &signature,
-                    uid,
-                    at,
+                    device_requests::Caller {
+                        uid,
+                        now: at,
+                        operator: scope,
+                    },
                 )
                 .map(|record| Reply::DeviceAllowlistRecord(Box::new(record)))
             })();

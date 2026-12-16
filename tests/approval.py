@@ -658,6 +658,35 @@ def prove_roles(root):
         assert_held(after)
         print('PASS: the exact signed decision is recorded with imported_by_uid the approver, '
               'and the job stays partial and held', flush=True)
+
+        # Role rotation with the same trust: the account that captured a request must not be able
+        # to decide it by ID after it moves to the approver seat, and the check must precede any
+        # already-recorded decision.
+        rotation = call_as(path, operator, gid, 'DeviceAllowlistRequest', job=job)
+        assert 'DeviceAllowlistRecord' in rotation, rotation
+        rotation_id = rotation['DeviceAllowlistRecord']['request']['id']
+        daemon.close()
+        # The intake root follows the operator seat, as provisioning would.
+        os.chown(daemon.intake, approver, service)
+        daemon.start('--waiver-trust', str(trust), '--operator-uid', str(approver),
+                     '--approver-uid', str(operator), '--device-trust', str(device_trust),
+                     '--mediad-socket', str(broker.socket), timeout=30)
+        rotated_at = int(time.time())
+        rotated = usb.allowlist_body([usb.entry(descriptor='d' * 64)],
+                                     issued=rotated_at - 60)
+        rotated_signature = keys.sign(rotated)
+        reply = call_as(path, operator, gid, 'DeviceAllowlistImport', request_id=rotation_id,
+                        allowlist=rotated.decode(), signature=rotated_signature.hex())
+        assert 'not the current operator' in reply.get('Error', ''), reply
+        reply = call_as(path, approver, gid, 'DeviceAllowlistImport', request_id=rotation_id,
+                        allowlist=rotated.decode(), signature=rotated_signature.hex())
+        assert 'only the approver' in reply.get('Error', ''), reply
+        with sqlite3.connect(root / 'state' / 'ledger.sqlite3') as db:
+            recorded = db.execute(
+                'SELECT COUNT(*) FROM device_allowlist_decisions').fetchone()[0]
+        assert recorded == 1, recorded
+        print('PASS: after a role rotation the former operator cannot decide its own request by '
+              'ID, and the new operator cannot import either', flush=True)
     finally:
         daemon.close()
         broker.close()

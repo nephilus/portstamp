@@ -156,8 +156,11 @@ the broker's own device view admits that device, and the operator console's `w` 
 tmux pane. `tests/approval.py --roles` proves with three numeric UIDs that the operator captures,
 the approver sees the queue, the operator cannot import a valid signed body and the approver cannot
 capture one, and that the approver's CLI import records the exact bytes with `imported_by_uid` the
-approver, while no mount is requested. Whether a real approver holds and uses the pinned key, and
-the installation of the allowlist, are operational steps on the appliance, not automated gates.
+approver, while no mount is requested. It also restarts the daemon with the two accounts swapped
+and proves the former operator — now in the approver seat — cannot decide its own request by ID,
+and that the new operator still cannot import, so the two-party scope is re-checked at import and
+not only in the queue. Whether a real approver holds and uses the pinned key, and the installation
+of the allowlist, are operational steps on the appliance, not automated gates.
 
 ## Linux release
 

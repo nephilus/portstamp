@@ -100,17 +100,31 @@ pub(crate) fn record(
     ledger.insert_device_allowlist_request(request)
 }
 
+/// Who is importing, when, and the live operator account the two-account workflow binds the
+/// request to. `operator` is `None` in the single development account, where there is no second
+/// party.
+pub(crate) struct Caller {
+    pub uid: u32,
+    pub now: u64,
+    pub operator: Option<u32>,
+}
+
 /// Imports the approver's signed body as the decision for one captured request. The body must
 /// verify under the pinned key, name the pinned policy, be active now, and contain an entry that
 /// names the requested port and device. The request must still be open.
+///
+/// `scope` is the live operator account in the two-account workflow, or `None` in the single
+/// development account. When it is present the request must have been captured by that account
+/// and not by the importer: the check runs before the idempotent return, so an account whose role
+/// has changed since the capture cannot decide its own request by ID even though the queue and
+/// the review read already hide it.
 pub(crate) fn import(
     ledger: &mut Ledger,
     trust: &DeviceTrust,
     request_id: &str,
     body: &str,
     signature_hex: &str,
-    uid: u32,
-    now: u64,
+    caller: Caller,
 ) -> Result<DeviceAllowlistRecord> {
     let record = ledger
         .device_allowlist_request(request_id)?
@@ -122,6 +136,9 @@ pub(crate) fn import(
             && request.approver_key_sha256 == trust.key_sha256,
         "the request was captured under another policy or pinned approver key"
     );
+    if let Some(operator) = caller.operator {
+        check_scope(&record, trust, operator, caller.uid)?;
+    }
     let body_sha256 = hex::encode(Sha256::digest(body.as_bytes()));
     if let Some(decision) = &record.decision {
         // A repeated import of the same signed bytes is the same recorded decision: the caller
@@ -135,7 +152,7 @@ pub(crate) fn import(
     // The request window is checked before the signature: an expired request is refused whatever
     // the body carries, and the caller is the authenticated approver that may already read it.
     ensure!(
-        request.state(false, now) == RequestState::Pending,
+        request.state(false, caller.now) == RequestState::Pending,
         "the request expired; capture the device again"
     );
     let (allowlist, verified_sha256) = trust.verify(body, signature_hex)?;
@@ -143,7 +160,7 @@ pub(crate) fn import(
         verified_sha256 == body_sha256,
         "the verified allowlist digest changed while it was checked"
     );
-    allowlist.active(now)?;
+    allowlist.active(caller.now)?;
     ensure!(
         trust.covers(&allowlist, &request.evidence),
         "the signed allowlist does not name the requested port and device"
@@ -158,8 +175,8 @@ pub(crate) fn import(
         entries: allowlist.entries.len(),
         issued_unix: allowlist.issued_unix,
         expires_unix: allowlist.expires_unix,
-        imported_by_uid: uid,
-        imported_unix: now,
+        imported_by_uid: caller.uid,
+        imported_unix: caller.now,
     };
     ledger.insert_device_allowlist_decision(&record.request_sha256, &decision)?;
     ledger
@@ -282,8 +299,11 @@ mod tests {
             &request.id,
             "{}",
             &"a".repeat(128),
-            APPROVER,
-            30,
+            Caller {
+                uid: APPROVER,
+                now: 30,
+                operator: None,
+            },
         )
         .expect_err("expired request accepted");
         assert!(format!("{error:#}").contains("expired"), "{error:#}");
@@ -302,12 +322,99 @@ mod tests {
             &request.id,
             "{}",
             &"a".repeat(128),
-            APPROVER,
-            50,
+            Caller {
+                uid: APPROVER,
+                now: 50,
+                operator: None,
+            },
         )
         .expect_err("unsigned body accepted");
         assert!(
             format!("{error:#}").contains("verification failed"),
+            "{error:#}"
+        );
+    }
+
+    fn decision() -> AllowlistDecision {
+        AllowlistDecision {
+            allowlist_sha256: "e".repeat(64),
+            allowlist_bytes: "{}".into(),
+            signature_hex: "f".repeat(128),
+            policy_id: POLICY.into(),
+            approver: "approver".into(),
+            key_sha256: "d".repeat(64),
+            entries: 1,
+            issued_unix: 1,
+            expires_unix: 200,
+            imported_by_uid: APPROVER,
+            imported_unix: 20,
+        }
+    }
+
+    #[test]
+    fn the_two_party_scope_is_checked_before_the_idempotent_return() {
+        let (_directory, mut ledger, job) = ledger_with_job();
+        let request = request(job, 10, 100);
+        let record = ledger
+            .insert_device_allowlist_request(&request)
+            .expect("capture");
+        // The live operator account no longer matches the capture: a rotated daemon refuses,
+        // whether or not the signature would have verified.
+        let error = import(
+            &mut ledger,
+            &trust(),
+            &request.id,
+            "{}",
+            &"a".repeat(128),
+            Caller {
+                uid: APPROVER,
+                now: 50,
+                operator: Some(4000),
+            },
+        )
+        .expect_err("stale operator scope accepted");
+        assert!(
+            format!("{error:#}").contains("not the current operator"),
+            "{error:#}"
+        );
+        // The capturing account, now in the approver seat, cannot decide its own request.
+        let error = import(
+            &mut ledger,
+            &trust(),
+            &request.id,
+            "{}",
+            &"a".repeat(128),
+            Caller {
+                uid: OPERATOR,
+                now: 50,
+                operator: Some(OPERATOR),
+            },
+        )
+        .expect_err("self decision accepted");
+        assert!(
+            format!("{error:#}").contains("captured itself"),
+            "{error:#}"
+        );
+        // Even with a decision already recorded, the scope check comes first: an existing
+        // decision can never be returned to an account that may not decide the request.
+        ledger
+            .insert_device_allowlist_decision(&record.request_sha256, &decision())
+            .expect("decision");
+        let error = import(
+            &mut ledger,
+            &trust(),
+            &request.id,
+            "{}",
+            &"a".repeat(128),
+            Caller {
+                uid: OPERATOR,
+                now: 50,
+                operator: Some(OPERATOR),
+            },
+        )
+        .expect_err("existing decision returned across a scope change");
+        assert!(
+            format!("{error:#}").contains("captured itself"),
             "{error:#}"
         );
     }
@@ -343,19 +450,7 @@ mod tests {
         let record = ledger
             .insert_device_allowlist_request(&request)
             .expect("capture");
-        let decision = AllowlistDecision {
-            allowlist_sha256: "e".repeat(64),
-            allowlist_bytes: "{}".into(),
-            signature_hex: "f".repeat(128),
-            policy_id: POLICY.into(),
-            approver: "approver".into(),
-            key_sha256: "d".repeat(64),
-            entries: 1,
-            issued_unix: 1,
-            expires_unix: 200,
-            imported_by_uid: APPROVER,
-            imported_unix: 20,
-        };
+        let decision = decision();
         ledger
             .insert_device_allowlist_decision(&record.request_sha256, &decision)
             .expect("first decision");
