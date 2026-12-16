@@ -1715,6 +1715,67 @@ fn url_encode(value: &str) -> String {
     encoded
 }
 
+impl Registry<'_> {
+    /// A HEAD of the repository's manifest reference, authenticated with the credential the
+    /// handshake produced. Some registries answer `/v2/` 200 and then challenge the protected
+    /// repository; that challenge is answered once with the same bounded scope the delivery
+    /// uses. No body, no upload session, no mutation.
+    fn head_manifest_status(&mut self, reference: &str) -> Result<u16> {
+        let url = format!("{}/v2/{}/manifests/{reference}", self.base, self.repository);
+        for attempt in 0..2 {
+            let authorization = self.auth.header().to_owned();
+            let response = match self
+                .agent
+                .head(&url)
+                .header("Authorization", &authorization)
+                .call()
+            {
+                Ok(response) => response,
+                Err(error) => bail!(
+                    "probing the registry manifest: the registry request {}",
+                    transport_kind(&error)
+                ),
+            };
+            let status = response.status().as_u16();
+            if status == 401
+                && attempt == 0
+                && let Some(challenge) = response_challenge(&response)?
+            {
+                self.apply_challenge(challenge)?;
+                continue;
+            }
+            return Ok(status);
+        }
+        unreachable!("the manifest probe loop returns on its second attempt")
+    }
+}
+
+/// The OCI preflight: authenticate against the destination (the challenge handshake obtains a
+/// token for this repository's pull and push scope) and HEAD a manifest reference. A 200 or 404
+/// answer is a pass (a repository with no such manifest answers 404); 401, 403 and transport
+/// errors fail. Nothing is written, uploaded or deleted.
+pub fn preflight(
+    text: &str,
+    credential: &str,
+    trusted_issuers: &[String],
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    let destination = Destination::parse(text)?;
+    let guard = || Ok(());
+    let mut registry =
+        Registry::connect(&destination, credential, trusted_issuers, timeout, &guard)?;
+    let status = registry.head_manifest_status("portstamp-preflight")?;
+    match status {
+        200 | 404 => Ok(serde_json::json!({
+            "scheme": "oci",
+            "destination": text,
+            "token_obtained": true,
+            "manifest_head_status": status,
+        })),
+        other => bail!("registry manifest HEAD answered status {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

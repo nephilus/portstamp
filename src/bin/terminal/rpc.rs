@@ -103,7 +103,8 @@ fn classify(request: &Request) -> ReplyKind {
         | Request::WaiverShow { .. }
         | Request::WaiverList { .. }
         | Request::WaiverQueue { .. } => ReplyKind::Waiver,
-        Request::ReleaseRequest { .. }
+        Request::ReleaseProfiles
+        | Request::ReleaseRequest { .. }
         | Request::ReleaseImport { .. }
         | Request::ReleaseShow { .. }
         | Request::ReleaseQueue { .. }

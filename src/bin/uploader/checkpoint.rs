@@ -970,7 +970,7 @@ mod tests {
             receipt_bytes: 1,
             policy_id: "policy".into(),
             approver_key_sha256: "f".repeat(64),
-            token: "user:pass".into(),
+            profile: "lab-oci".into(),
             original_count: 1,
         }
     }

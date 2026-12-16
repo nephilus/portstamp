@@ -124,6 +124,21 @@ pub struct ReleaseRequest {
     pub disposition: crate::protocol::Disposition,
     pub scan_decision: String,
     pub input: ReleaseInput,
+    /// The passing, fresh connection preflight this request was captured under. Present on every
+    /// request captured since the preflight existed; optional so records written before it still
+    /// load, and the queue admits only records that carry a fresh passing one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<crate::preflight::PreflightBlock>,
+}
+
+impl ReleaseRequest {
+    /// Whether this request carries a preflight the approver queue may present: present, bound to
+    /// the same destination, and still inside its lifetime.
+    pub fn presents_preflight(&self, now: u64) -> bool {
+        self.preflight.as_ref().is_some_and(|preflight| {
+            preflight.destination == self.input.destination && preflight.fresh(now)
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -132,6 +147,17 @@ pub struct ReleaseQueueEntry {
     pub job: i64,
     pub requested_by_uid: u32,
     pub destination: String,
+    /// The preflight evidence the approver is shown beside the request.
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub scheme: String,
+    #[serde(default)]
+    pub evidence_sha256: String,
+    #[serde(default)]
+    pub observed_unix: u64,
+    #[serde(default)]
+    pub expires_unix: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -210,6 +236,9 @@ pub struct ReleaseStatus {
     pub detail: String,
     pub manifest_sha256: String,
     pub destination: String,
+    /// The uploader profile named by the request's preflight; present once a request carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// The signed authorization window, absent until a decision is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_unix: Option<u64>,

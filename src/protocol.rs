@@ -58,12 +58,16 @@ pub enum Request {
     WaiverQueue {
         offset: u32,
     },
+    /// The nonsecret uploader profiles the operator can select for a release request.
+    ReleaseProfiles,
     /// Captures a release authorization request for the whole reported job. The operator names
-    /// the destination and why; the request binds the canonical manifest digest. It delivers
-    /// nothing.
+    /// the destination, the uploader profile and why; jobd checks the pinned release policy,
+    /// runs the read-only preflight through the uploader, records the attempt, and captures the
+    /// request with the passing preflight inside its digest. It delivers nothing.
     ReleaseRequest {
         job: i64,
         input: crate::release::ReleaseInput,
+        profile: String,
     },
     /// Imports a detached Ed25519-signed release decision. The signed format is separate from a
     /// waiver decision, so a waiver signature can never authorize a release.
@@ -83,15 +87,14 @@ pub enum Request {
     ReleaseStatus {
         job: i64,
     },
-    /// Starts one delivery for an issued capability. The token field carries the registry
-    /// username and its password or access token packed as `username:secret`; it is held in
-    /// memory only and handed to the uploader over its restricted socket, never written to a
-    /// file, an argument, an environment value or a log. The request returns before any payload
-    /// is pushed; the operator polls `ReleaseStatus` for the delivery record.
+    /// Starts one delivery for an issued capability using the uploader profile its preflight was
+    /// run under. No credential travels: the uploader resolves the profile in its own process.
+    /// The request returns before any payload is pushed; the operator polls `ReleaseStatus` for
+    /// the delivery record.
     ReleaseDeliver {
         job: i64,
         request_id: String,
-        token: String,
+        profile: String,
     },
     /// The uploader presents the capability back to jobd before reading or pushing a blob. jobd
     /// answers only while the capability is issued, the delivery is in progress, and it has not
@@ -190,6 +193,9 @@ pub enum Reply {
     WaiverQueue {
         entries: Vec<crate::waiver::WaiverQueueEntry>,
         more: bool,
+    },
+    ReleaseProfiles {
+        profiles: Vec<crate::preflight::ProfileSummary>,
     },
     /// Boxed: a captured release request carries its recorded status and digests.
     ReleaseRecord(Box<crate::release::ReleaseRecord>),
@@ -408,6 +414,8 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Reply> {
         | Request::WaiverRequest { .. }
         | Request::WaiverImport { .. }
         | Request::ReleaseImport { .. } => Duration::from_secs(120),
+        // A capture runs the bounded read-only preflight before it records anything.
+        Request::ReleaseRequest { .. } | Request::ReleaseProfiles => Duration::from_secs(120),
         // An import verifies a detached signature with OpenSSL before answering.
         Request::DeviceAllowlistImport { .. } => Duration::from_secs(30),
         // A grant authorizes the device, waits for its block node and mounts a filesystem; a

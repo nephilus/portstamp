@@ -7,8 +7,8 @@ use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph};
 
 use super::model::{
-    App, Confirm, CredentialField, ReleaseField, ReleaseStage, Row, Screen, coverage_label,
-    coverage_short, display_width, disposition_label, human_bytes, processing_label,
+    App, Confirm, ReleaseField, ReleaseStage, Row, Screen, coverage_label, coverage_short,
+    display_width, disposition_label, human_bytes, processing_label,
 };
 
 const ACCENT: Style = Style::new().add_modifier(Modifier::BOLD);
@@ -183,12 +183,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             " arrows move/page  enter expand  d detail  l release  e export  esc back  q quit"
         }
         Screen::Release => match app.release.stage {
-            ReleaseStage::Form => " type masked text  tab/enter next  enter submit  esc back",
+            ReleaseStage::Form => {
+                " type text  tab/enter next  enter on justification submits  esc back"
+            }
             ReleaseStage::Waiting => " waiting for jobd to record the request  esc status",
             ReleaseStage::Status => {
                 " d deliver when issued  r refresh  n new request  esc back  q quit"
             }
-            ReleaseStage::Credential => " username  tab/enter next  enter start delivery  esc back",
             ReleaseStage::DeliveryWaiting => " starting the delivery  esc status",
         },
     };
@@ -587,6 +588,11 @@ fn draw_release(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 " "
             };
+            let profile_mark = if release.field == ReleaseField::Profile {
+                ">"
+            } else {
+                " "
+            };
             let justification_mark = if release.field == ReleaseField::Justification {
                 ">"
             } else {
@@ -609,6 +615,20 @@ fn draw_release(frame: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::styled(
                 fit(
                     &format!(
+                        " {profile_mark} profile      [{}] (nonsecret name; the uploader holds the credential)",
+                        terminal_text(&release.profile)
+                    ),
+                    area.width,
+                ),
+                if release.field == ReleaseField::Profile {
+                    ALERT
+                } else {
+                    Style::new()
+                },
+            ));
+            lines.push(Line::styled(
+                fit(
+                    &format!(
                         " {justification_mark} justification [{justification}] ({} bytes)",
                         release.justification.len()
                     ),
@@ -620,59 +640,29 @@ fn draw_release(frame: &mut Frame, area: Rect, app: &App) {
                     Style::new()
                 },
             ));
+            if !release.profiles.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(fit(" uploader profiles:", area.width)));
+                for profile in &release.profiles {
+                    lines.push(Line::from(fit(
+                        &format!(
+                            "  {}  {}  {}",
+                            terminal_text(&profile.name),
+                            terminal_text(&profile.scheme),
+                            terminal_text(&profile.destination)
+                        ),
+                        area.width,
+                    )));
+                }
+            }
             lines.push(Line::from(""));
             lines.push(Line::from(fit(
-                " enter continues from destination to justification, then records the request",
+                " enter continues destination, profile, justification; the last enter captures with a preflight",
                 area.width,
             )));
         }
         ReleaseStage::Waiting => {
             lines.push(Line::styled(" recording the release request...", ACCENT));
-        }
-        ReleaseStage::Credential => {
-            lines.push(Line::from(fit(
-                " the username and password or access token are held in memory only",
-                area.width,
-            )));
-            lines.push(Line::from(fit(
-                " neither is stored, logged or passed as an argument",
-                area.width,
-            )));
-            lines.push(Line::styled(
-                fit(
-                    &format!(" > username        [{}]", terminal_text(&release.username)),
-                    area.width,
-                ),
-                if release.credential_field == CredentialField::Username {
-                    ALERT
-                } else {
-                    Style::new()
-                },
-            ));
-            lines.push(Line::styled(
-                fit(
-                    &format!(
-                        "   password/token  [{}] ({} bytes)",
-                        mask(&release.secret),
-                        release.secret.len()
-                    ),
-                    area.width,
-                ),
-                if release.credential_field == CredentialField::Secret {
-                    ALERT
-                } else {
-                    Style::new()
-                },
-            ));
-            lines.push(Line::from(""));
-            lines.push(Line::from(fit(
-                " enter or tab moves between the fields; enter on the secret starts the handoff",
-                area.width,
-            )));
-            lines.push(Line::from(fit(
-                " esc cancels and wipes both typed values",
-                area.width,
-            )));
         }
         ReleaseStage::DeliveryWaiting => {
             lines.push(Line::styled(" starting the delivery handoff...", ACCENT));
@@ -694,6 +684,12 @@ fn draw_release(frame: &mut Frame, area: Rect, app: &App) {
                     &format!(" destination      {}", terminal_text(&status.destination)),
                     area.width,
                 )));
+                if let Some(profile) = &status.profile {
+                    lines.push(Line::from(fit(
+                        &format!(" profile          {}", terminal_text(profile)),
+                        area.width,
+                    )));
+                }
                 lines.push(Line::from(fit(
                     &format!(
                         " manifest digest  {}",
@@ -750,7 +746,7 @@ fn draw_release(frame: &mut Frame, area: Rect, app: &App) {
                     ));
                 } else if status.state == portstamp::release::ReleaseState::Issued {
                     lines.push(Line::styled(
-                        " an issued capability authorizes delivery; press d to enter the registry credential",
+                        " an issued capability authorizes delivery; press d to deliver with the request's profile",
                         ACCENT,
                     ));
                 } else {

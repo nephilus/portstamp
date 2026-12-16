@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use portstamp::release::{self as contract, DeliveryState, ReleaseOutcome, ReleaseState};
-use portstamp::uploader::{DeliveryFile, DeliveryHeader, MAX_TITLE_BYTES, token_is_bounded};
+use portstamp::uploader::{DeliveryFile, DeliveryHeader, MAX_TITLE_BYTES};
 use sha2::{Digest, Sha256};
 
 use crate::custody::Custody;
@@ -38,7 +38,7 @@ impl DeliveryWorker {
         mut ledger: Ledger,
         request_id: String,
         capability_id: String,
-        token: String,
+        profile: String,
         audit: std::sync::Arc<crate::audit::Monitor>,
     ) -> Self {
         let control = Arc::new(DeliveryControl {
@@ -55,7 +55,7 @@ impl DeliveryWorker {
                     &mut ledger,
                     &request_id,
                     &capability_id,
-                    token,
+                    &profile,
                     &audit,
                 ) {
                     // The attempt may have failed before it could record its own outcome. A
@@ -106,25 +106,22 @@ fn run(
     ledger: &mut Ledger,
     request_id: &str,
     capability_id: &str,
-    token: String,
+    profile: &str,
     audit: &crate::audit::Monitor,
 ) -> Result<()> {
     ensure!(
-        token_is_bounded(&token),
-        "the delivery credential is not bounded"
+        portstamp::preflight::valid_profile_name(profile),
+        "the delivery profile name is not valid"
     );
-    let mut token = token;
-    let result = attempt(
+    attempt(
         config,
         custody,
         ledger,
         request_id,
         capability_id,
-        &mut token,
+        profile,
         audit,
-    );
-    wipe(&mut token);
-    result
+    )
 }
 
 /// Preflight, the live handoff, and the one durable result. A result reaches the ledger only
@@ -136,7 +133,7 @@ fn attempt(
     ledger: &mut Ledger,
     request_id: &str,
     capability_id: &str,
-    token: &mut String,
+    profile: &str,
     audit: &crate::audit::Monitor,
 ) -> Result<()> {
     let mut session = match prepare(
@@ -145,7 +142,7 @@ fn attempt(
         ledger,
         request_id,
         capability_id,
-        token,
+        profile,
         audit,
     ) {
         Ok(session) => session,
@@ -234,7 +231,7 @@ fn prepare(
     ledger: &mut Ledger,
     request_id: &str,
     capability_id: &str,
-    token: &mut String,
+    profile: &str,
     audit: &crate::audit::Monitor,
 ) -> Result<crate::uploader::Handoff> {
     crate::audit::require_clear(config, ledger, Some(audit))?;
@@ -271,6 +268,23 @@ fn prepare(
             .iter()
             .any(|destination| destination == &record.request.input.destination),
         "release destination is no longer permitted by the release policy"
+    );
+    ensure!(
+        record.request.presents_preflight(contract::now()?),
+        "the request has no fresh passing preflight"
+    );
+    let preflight = record
+        .request
+        .preflight
+        .as_ref()
+        .context("the request carries no preflight")?;
+    ensure!(
+        preflight.profile == profile,
+        "the delivery profile differs from the request's preflight profile"
+    );
+    ensure!(
+        preflight.destination == record.request.input.destination,
+        "the request preflight names another destination"
     );
     let at = contract::now()?;
     ensure!(
@@ -336,7 +350,7 @@ fn prepare(
         .seek(SeekFrom::Start(0))
         .context("rewinding the receipt descriptor")?;
 
-    let mut header = DeliveryHeader {
+    let header = DeliveryHeader {
         job: record.request.job,
         request_id: record.request.id.clone(),
         job_request: record.request.job_request.clone(),
@@ -348,7 +362,7 @@ fn prepare(
         receipt_bytes: receipt_bytes.len() as u64,
         policy_id: record.request.policy_id.clone(),
         approver_key_sha256: record.request.approver_key_sha256.clone(),
-        token: std::mem::take(token),
+        profile: profile.to_owned(),
         original_count: u32::try_from(files.len()).context("too many originals for delivery")?,
     };
     header.validate()?;
@@ -372,16 +386,14 @@ fn prepare(
     // The receipt is rendered and the descriptors prepared, but no handoff may expose the
     // manifest after an audit hold began during preflight.
     crate::audit::require_clear(config, ledger, Some(audit))?;
-    let result = crate::uploader::handoff(
+    crate::uploader::handoff(
         &config.uploader_socket,
         &header,
         &receipt,
         header.receipt_bytes,
         &receipt_sha256,
         &mut next,
-    );
-    wipe(&mut header.token);
-    result
+    )
 }
 
 /// OCI annotation values are bounded and control-free. The original is retained unchanged; only
@@ -403,15 +415,4 @@ fn title(name: &str) -> String {
     } else {
         out
     }
-}
-
-/// Overwrites the token bytes before the allocation is released. The value is never formatted,
-/// persisted or passed as an argument; this only shortens its lifetime in jobd memory.
-fn wipe(token: &mut String) {
-    // SAFETY: NUL bytes keep the buffer valid UTF-8, and the string is cleared before it is read
-    // again. This does not make the buffer unreadable to a privileged memory reader.
-    unsafe {
-        token.as_bytes_mut().fill(0);
-    }
-    token.clear();
 }

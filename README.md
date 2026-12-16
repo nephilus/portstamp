@@ -12,14 +12,24 @@ issued capability, the destination, the expiry and the receipt, plus read-only d
 exactly the originals the authorization binds. The uploader cannot open a path in the quarantine
 tree. It rechecks the capability with jobd before each registry request.
 
-There is no login command and no credential store. When an issued capability is deliverable, the
-release screen asks for a registry username and its password or access token. The username shows
-as typed; the secret is masked. Both live only in the console's memory and the RPC message that
-starts the delivery, never on disk, in an argument, an environment value or a log line, and jobd
-does not store them. Entering both starts one delivery for the current capability and nothing
-else.
+Destination credentials live only in the uploader's own profile files: one 0600 JSON file
+`<name>.json` per destination under `--profile-dir`, owned by the uploader account, in the
+`portstamp-destination-profile/1` format (destination, OCI username/secret, S3 access key
+id/secret access key, or NFS expected export `server:/path` with no credential). The uploader
+refuses a profile directory or file it does not own, a symlink, a group/world-readable file, or a
+profile whose scheme does not match its fields. The profile name is the only thing crossing a
+process boundary: the uploader advertises `{name, scheme, destination}` to jobd, and the console
+selects a profile name from that nonsecret list. There is no login prompt, no credential in the
+console, jobd, an RPC message, an argument, an environment value, a log line or a ledger row, and
+no credential store other than those files. The owner approved this Option A decision on
+2026-12-16.
 
-The uploader sends the two values packed as `username:secret` for Basic authentication on the
+Delivery uses the same profile: `ReleaseDeliver` names the profile and the uploader resolves its
+own stored credential. `ReleaseDeliver` without a matching profile is refused, and the delivery
+profile must equal the request's preflight profile. A retry after a dropped response needs no
+re-entered credential; the profile must still exist and match the request.
+
+For OCI, the uploader uses the profile's username and secret for Basic authentication on the
 registry's protected repository request. If the registry answers that request with a Bearer
 challenge, the uploader fetches a token scoped to exactly `repository:<name>:pull,push` from the
 issuer the challenge names and pushes with that token; a registry that accepts Basic directly gets
@@ -27,7 +37,8 @@ no token exchange. The issuer must share the destination's origin. Repeat
 `--token-issuer <ORIGIN>` only to allow an approved separate token service; a challenge naming any
 other origin is refused before the Basic credential is sent. Nexus's OCI `/v2/` handshake and
 ordinary registry Basic auth both fit this path, including a registry whose `/v2/` answers 200 and
-challenges only the protected repository.
+challenges only the protected repository. S3 uses the profile's SigV4 key pair; NFS uses the
+deployment's mounted export and the profile's expected `server:/path` as a mount-identity check.
 
 Each original remains one uncompressed OCI layer. The uploader streams one transport chunk at a
 time, up to 128 MiB, using `POST`, `PATCH` with `Content-Range`, and a final digest `PUT`. These
@@ -38,8 +49,8 @@ blobs are verified.
 After a dropped response, the uploader asks the registry for the confirmed offset before sending
 more bytes. Its private `--state-dir` holds opaque session URLs, offsets and pending manifest
 metadata. It never holds original bytes or registry credentials. Retrying requires a still-valid
-authorization and re-entering the credential. Already stored blobs are reused by digest. If the
-registry has discarded an upload session, only that unfinished blob starts again.
+authorization and the same profile. Already stored blobs are reused by digest. If the registry has
+discarded an upload session, only that unfinished blob starts again.
 
 The manifest still allows at most 4096 originals. Chunking bounds request size; it does not
 raise the registry's maximum blob size.
@@ -84,6 +95,75 @@ still gated on the unqualified items above: the 400 GiB run repeated against the
 production pilot registry, batch-scale evidence, and the pilot's actual pull client
 tested against a multi-hundred-GB blob (the ranged readback lives in the qualification
 harness, not the shipped uploader — the uploader only pushes; no shipped code pulls).
+
+### Non-mutating connection preflight
+
+Before an approval request is presented, jobd runs a read-only connection preflight and embeds
+the result in the request digest. The owner approved the four item 1 decisions on 2026-12-16:
+uploader-owned 0600 profiles selected by nonsecret name (Option A); delivery names the same
+profile; preflight lifetime is 15 minutes; failed attempts are recorded in the additive
+`release_preflights` table for audit and are never queued.
+
+Ordering: jobd first checks the pinned release trust's destination policy (and the scheme has a
+transport), so an out-of-policy or unknown-scheme destination never contacts the uploader. It then
+checks the uploader's live nonsecret advertisement for a profile naming that exact destination and
+scheme, generates a fresh single-use nonce, and sends `{nonce, profile, destination}` — no secret.
+`--release-trust` is required; without it release capture is refused. The uploader refuses a nonce
+it has already answered, refuses a destination other than the one the profile was written for,
+and runs one bounded read-only check with its stored credential:
+
+- **OCI:** the `/v2/` authentication handshake (answering a protected-repository challenge) and a
+  `HEAD` of manifest `portstamp-preflight`; `200` or `404` passes, `401`/`403`/transport errors
+  fail. No `PUT`, `POST`, upload session or blob push.
+- **S3:** a SigV4 `ListObjectsV2` on the bucket/prefix, with `HeadBucket` as fallback; no
+  `CreateMultipartUpload`, `UploadPart`, `PutObject` or manifest commit.
+- **NFS:** the uploader mounts nothing and needs no privilege. It opens the destination directory
+  read-only with `O_DIRECTORY`, takes its mount id via `statx`, and requires an exact-id entry in
+  the mount table (default `/proc/self/mountinfo`, override with `--mountinfo`) whose filesystem
+  type is `nfs` or `nfs4`, whose source and root compose to the profile's expected export, and
+  whose mount point is the destination or an ancestor. Only then does it `stat` and read the
+  directory. A readable local filesystem in the mount's place is refused, not accepted. No write
+  probe, file creation or rename.
+
+Each attempt is recorded in `release_preflights` (nonce, job, profile, scheme, destination,
+verdict, detail, evidence JSON and SHA-256, uploader uid, observed/expires, and the request id when
+claimed). A passing result is embedded as the request's `preflight` block inside the request
+digest; the format tag stays `portstamp-release-request/1` and the field is optional on older
+stored records, while capture requires a fresh passing block and claims its nonce once. The
+approver queue shows scheme, destination, profile name, observation/expiry times and the evidence
+digest, and admits only requests whose preflight passed, is unexpired (`PREFLIGHT_TTL_SECS` = 900,
+the single named constant the owner approved) and still matches the live profile, destination and
+pinned policy/key. A passing preflight authorizes nothing: the approver decision, issued
+capability and delivery rules are unchanged, and the preflight cannot prove write permission.
+
+Evidence: `tests/release.py` proves an out-of-policy destination and an unsupported scheme are
+refused without contacting the uploader; a profile not advertising the requested destination is
+refused before a preflight is sent; a refused preflight is recorded as an attempt and never
+captured or queued; a passing preflight is embedded in the request digest and its nonce claimed
+once; a profile/destination change hides the request from the approver queue; and in the
+two-account proof only the operator captures/preflights while the approver sees scheme, profile,
+destination and evidence digest and imports the decision without supplying credentials. The
+ledger unit tests cover a stale preflight hidden from the queue and nonce reuse refused at
+capture. `tests/oci.py` proves the OCI preflight sends only `GET`/`HEAD` (with a `HEAD` of
+`portstamp-preflight`), writes nothing, records a refused credential without capturing, refuses
+an untrusted token issuer at preflight, refuses a delivery naming another profile, and fails a
+credential refused after the preflight closed; the credential is absent from process arguments,
+ledger and logs. `tests/s3.py` proves the S3 preflight's signed requests are only `LIST`/`HEAD`
+with no multipart init, put or manifest, refuses a profile for another destination, refuses a
+reused nonce and an unknown scheme before any credential or endpoint is touched, refuses a bad
+credential without leaking it into logs or evidence, and checks the profile file is 0600. The
+`src/bin/uploader/nfs.rs` unit tests cover export composition, a matching `nfs4` fixture entry,
+mismatched filesystem/server/export/mount point/missing id refusals, and a readable local
+directory against the real `/proc/self/mountinfo` refused with entries and mtimes unchanged. No
+real NFS server is exercised by these tests; reachability and mounting on the appliance remain an
+operator-run check, not an automated gate.
+
+Deferrals (v1 does not do these): no background/periodic re-preflight or caching across requests;
+no retry loop; no Option B secret ingress socket; no mounting privilege or mounting by the
+uploader (mount/automount is deployment config); no port-2049 probe or real-NFS test in CI; no
+OCI/S3 write dry-run; no preflight for waiver or device-allowlist flows; no approver-supplied
+credentials, profile hot reload, multi-destination requests or proxy support; no real-destination
+qualification beyond the fixtures.
 
 `oci://` destinations require TLS; `oci+http://` is accepted only for a loopback test registry.
 

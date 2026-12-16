@@ -12,6 +12,10 @@ mod jobd_client;
 mod nfs;
 #[path = "uploader/options.rs"]
 mod options;
+#[path = "uploader/preflight.rs"]
+mod preflight;
+#[path = "uploader/profiles.rs"]
+mod profiles;
 #[path = "uploader/registry.rs"]
 mod registry;
 #[path = "uploader/s3.rs"]

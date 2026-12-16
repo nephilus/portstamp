@@ -17,16 +17,12 @@ pub enum Screen {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseStage {
-    /// The operator is entering the destination and justification; both render masked.
+    /// The operator is entering the destination, the uploader profile name and the justification.
     Form,
-    /// The request is submitted and the console waits for jobd to record it.
+    /// The request is submitted and the console waits for jobd to run the preflight and record it.
     Waiting,
     /// The recorded request and its authorization state are shown.
     Status,
-    /// The operator is entering the registry username and password or access token. The secret
-    /// renders masked, and both values are wiped from this structure as soon as they have been
-    /// handed to the RPC thread.
-    Credential,
     /// The delivery intent is recorded and jobd is handing the capability to the uploader.
     DeliveryWaiting,
 }
@@ -34,31 +30,22 @@ pub enum ReleaseStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseField {
     Destination,
+    Profile,
     Justification,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CredentialField {
-    Username,
-    Secret,
 }
 
 pub struct Release {
     pub job: i64,
     pub stage: ReleaseStage,
     pub destination: String,
+    /// The nonsecret uploader profile name whose stored credential preflights and delivers.
+    pub profile: String,
     pub justification: String,
     pub field: ReleaseField,
     pub request_id: Option<String>,
     pub status: Option<portstamp::release::ReleaseStatus>,
-    /// The registry username while it is being typed. Rendered plainly: it identifies the
-    /// account and is not a secret.
-    pub username: String,
-    /// The registry password or access token while it is being typed. Never rendered, never
-    /// copied into a notice.
-    pub secret: String,
-    /// Which credential field receives keystrokes.
-    pub credential_field: CredentialField,
+    /// The nonsecret uploader profiles offered by jobd for selection.
+    pub profiles: Vec<portstamp::preflight::ProfileSummary>,
     pub notice: Option<String>,
     pub last_seen: Option<Instant>,
 }
@@ -69,31 +56,15 @@ impl Release {
             job,
             stage: ReleaseStage::Form,
             destination: String::new(),
+            profile: String::new(),
             justification: String::new(),
             field: ReleaseField::Destination,
             request_id: None,
             status: None,
-            username: String::new(),
-            secret: String::new(),
-            credential_field: CredentialField::Username,
+            profiles: Vec::new(),
             notice: None,
             last_seen: None,
         }
-    }
-
-    /// Overwrites and clears the typed username and secret. The secret is a bearer credential;
-    /// this shortens its lifetime in the console process but is not a claim that memory is
-    /// unrecoverable.
-    pub fn wipe_credential(&mut self) {
-        // SAFETY: NUL bytes keep the buffer valid UTF-8, and the string is cleared before it is
-        // read again.
-        unsafe {
-            self.username.as_bytes_mut().fill(0);
-            self.secret.as_bytes_mut().fill(0);
-        }
-        self.username.clear();
-        self.secret.clear();
-        self.credential_field = CredentialField::Username;
     }
 }
 

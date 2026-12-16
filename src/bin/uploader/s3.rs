@@ -1197,6 +1197,51 @@ impl<'a> S3Transport<'a> {
     }
 }
 
+impl S3Transport<'_> {
+    /// A signed, read-only probe: `ListObjectsV2` on the destination prefix, falling back to
+    /// `HeadBucket` when listing is denied. Never CreateMultipartUpload, UploadPart or PutObject.
+    fn preflight_probe(&self) -> Result<(&'static str, u16)> {
+        let prefix = if self.destination.prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.destination.prefix)
+        };
+        let query = [
+            ("list-type", "2".to_owned()),
+            ("prefix", prefix),
+            ("max-keys", "1".to_owned()),
+        ];
+        let response = self.request("GET", "", &query, None, EMPTY_SHA256, &Body::None, &[])?;
+        let status = response.status().as_u16();
+        if status == 200 {
+            return Ok(("list_objects_v2", 200));
+        }
+        let response = self.request("HEAD", "", &[], None, EMPTY_SHA256, &Body::None, &[])?;
+        let head = response.status().as_u16();
+        if head == 200 {
+            return Ok(("head_bucket", 200));
+        }
+        bail!(
+            "S3 preflight failed: ListObjectsV2 answered status {status} and HeadBucket answered status {head}"
+        )
+    }
+}
+
+/// The S3 preflight: construct the transport with the profile credential (the endpoint and region
+/// are uploader configuration) and run the signed read-only probe. The credential's signature
+/// being accepted is the evidence.
+pub fn preflight(text: &str, credential: &str, config: &Config) -> Result<serde_json::Value> {
+    let guard = || Ok(());
+    let transport = S3Transport::connect(text, 1, credential, config, &guard)?;
+    let (check, status) = transport.preflight_probe()?;
+    Ok(serde_json::json!({
+        "scheme": "s3",
+        "destination": text,
+        "check": check,
+        "status": status,
+    }))
+}
+
 impl Transport for S3Transport<'_> {
     fn resume(&mut self, checkpoint: &mut Checkpoint) -> Result<bool> {
         let Some(intent) = checkpoint

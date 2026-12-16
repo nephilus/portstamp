@@ -55,6 +55,7 @@ APPROVER = release.APPROVER
 TOKEN_USER = 'release-user'
 TOKEN_PASSCODE = 'release-passcode-fixture'
 TOKEN = f'{TOKEN_USER}:{TOKEN_PASSCODE}'
+PROFILE = 'lab-oci'
 BEARER = 'mock-registry-bearer-fixture'
 REPOSITORY = 'quarantine'
 DEFINITIONS_MAX_AGE = release.DEFINITIONS_MAX_AGE
@@ -703,20 +704,36 @@ def assert_contiguous(registry, blob_digest, size, chunk_bytes):
 
 
 class Uploader:
-    def __init__(self, root, jobd_socket):
+    def __init__(self, root, jobd_socket, destination):
         self.root = root
         self.runtime = root / 'uploader'
         self.state = root / 'private-state'
         self.socket = self.runtime / 'uploader.sock'
         self.log = root / 'uploader.log'
+        self.profiles = root / 'profiles'
         self.jobd_socket = jobd_socket
+        self.destination = destination
         self.proc = None
         self.extra_args = []
         self.runtime.mkdir(exist_ok=True)
         self.runtime.chmod(0o2750)
         self.state.mkdir(exist_ok=True)
         self.state.chmod(0o700)
+        self.profiles.mkdir(exist_ok=True)
+        self.profiles.chmod(0o700)
+        self.write_profile(PROFILE, TOKEN_USER, TOKEN_PASSCODE)
         self.start()
+
+    def write_profile(self, name, username, secret, destination=None):
+        path = self.profiles / f'{name}.json'
+        path.write_text(json.dumps({
+            'format': 'portstamp-destination-profile/1',
+            'destination': destination or self.destination,
+            'username': username,
+            'secret': secret,
+        }), encoding='utf-8')
+        path.chmod(0o600)
+        return path
 
     def start(self, extra_args=None):
         assert self.proc is None or self.proc.poll() is not None
@@ -732,6 +749,7 @@ class Uploader:
             '--request-timeout-secs', '120',
             '--state-dir', str(self.state),
             '--chunk-bytes', str(CHUNK_BYTES),
+            '--profile-dir', str(self.profiles),
         ] + self.extra_args
         with self.log.open('ab') as log:
             self.proc = subprocess.Popen(args, stdout=log, stderr=log)
@@ -759,8 +777,8 @@ class Uploader:
         self.proc = None
 
 
-def start_uploader(root, daemon):
-    uploader = Uploader(root, daemon.socket)
+def start_uploader(root, daemon, registry):
+    uploader = Uploader(root, daemon.socket, registry.destination)
     daemon.uploader = uploader
     return uploader
 
@@ -776,8 +794,8 @@ def trust(root, keys, destination):
     return str(path)
 
 
-def authorize(daemon, keys, job, destination, expires_in=3600):
-    record = release.capture_or_fail(daemon, job, destination=destination)
+def authorize(daemon, keys, job, destination, expires_in=3600, profile=PROFILE):
+    record = release.capture_or_fail(daemon, job, destination=destination, profile=profile)
     now = int(time.time())
     body = release.decision_body(record, issued=now, expires=now + expires_in)
     release.import_decision(daemon, body, keys.sign(body))
@@ -785,15 +803,15 @@ def authorize(daemon, keys, job, destination, expires_in=3600):
     return record
 
 
-def deliver(daemon, job, request_id, token=TOKEN):
+def deliver(daemon, job, request_id, profile=PROFILE):
     return daemon.call('ReleaseDeliver', job=job, request_id=request_id,
-                       token=token, reply_timeout=120)
+                       profile=profile, reply_timeout=120)
 
 
-def deliver_retry(daemon, job, request_id, token=TOKEN, timeout=10):
+def deliver_retry(daemon, job, request_id, profile=PROFILE, timeout=10):
     deadline = time.monotonic() + timeout
     while True:
-        reply = deliver(daemon, job, request_id, token)
+        reply = deliver(daemon, job, request_id, profile)
         if 'Error' not in reply:
             return reply
         message = reply['Error'].lower()
@@ -1349,17 +1367,90 @@ def prove_bad_token(daemon, registry):
     start(daemon, keys, registry)
     job = daemon.scan('notes.txt')['job']
     record = authorize(daemon, keys, job, registry.destination)
-    bad = 'wrong-user:wrong-passcode-fixture'
-    reply = deliver(daemon, job, record['request']['id'], token=bad)
+
+    # A profile whose stored credential the registry refuses is a failed preflight.
+    uploader = daemon.uploader
+    profile_path = uploader.write_profile('bad-oci', 'wrong-user', 'wrong-passcode-fixture')
+    assert profile_path.stat().st_mode & 0o777 == 0o600, oct(profile_path.stat().st_mode)
+    uploader.restart()
+    refused = release.capture(daemon, job, destination=registry.destination, profile='bad-oci')
+    assert 'Error' in refused and 'preflight refused' in refused['Error'], refused
+    print('PASS: a wrong profile credential is refused at preflight', flush=True)
+
+    # Delivery uses the profile the request was preflighted under; another name is refused.
+    reply = deliver(daemon, job, record['request']['id'], profile='bad-oci')
+    assert 'Error' in reply and 'profile' in reply['Error'], reply
+    assert registry.manifest(f'job-{job}') is None
+    print('PASS: a delivery naming another profile is refused', flush=True)
+
+    # The endpoint refusing the profile's valid credential after the preflight still fails the
+    # delivery closed, and neither fixture secret reaches a detail, a log or the ledger.
+    registry.token_basic_ok = False
+    reply = deliver(daemon, job, record['request']['id'])
     assert 'Error' not in reply, reply
     failed = delivery(daemon, job, {'failed'})
-    assert '401' in failed['delivery']['detail'], failed
+    assert 'status 401' in failed['delivery']['detail'], failed
     assert 'wrong-passcode-fixture' not in failed['delivery']['detail'], failed
     assert registry.manifest(f'job-{job}') is None
     for name in ('uploader.log', 'jobd.log'):
         assert b'wrong-passcode-fixture' not in (daemon.root / name).read_bytes(), name
-    print('PASS: wrong credentials fail closed and neither token appears in a detail or log',
+        assert TOKEN_PASSCODE.encode() not in (daemon.root / name).read_bytes(), name
+    assert TOKEN_PASSCODE.encode() not in provenance(daemon)
+    print('PASS: a credential refused at delivery fails closed without leaking into a detail, '
+          'log or ledger', flush=True)
+
+
+def prove_preflight_read_only(daemon, registry):
+    """Preflight authenticates and HEADs a manifest; it never PUTs, POSTs or uploads a blob."""
+    keys = release.Keys(daemon.root)
+    start(daemon, keys, registry)
+    job = daemon.scan('notes.txt')['job']
+    before = len(registry.requests)
+    record = authorize(daemon, keys, job, registry.destination)
+    preflight = record['request']['preflight']
+    assert preflight['verdict'] == 'pass' and preflight['scheme'] == 'oci', preflight
+    assert preflight['profile'] == PROFILE and preflight['destination'] == registry.destination, \
+        preflight
+    during = registry.requests[before:]
+    assert during, during
+    assert all(method in ('GET', 'HEAD') for method, _ in during), during
+    assert any(method == 'HEAD' and '/manifests/portstamp-preflight' in path
+               for method, path in during), during
+    # Neither daemon argument carries a destination credential; the request carries the profile
+    # name, and the ledger records the profile name without the secret.
+    for pid in (daemon.proc.pid, daemon.uploader.proc.pid):
+        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
+        assert TOKEN_PASSCODE.encode() not in cmdline, pid
+        assert b'wrong-passcode-fixture' not in cmdline, pid
+    assert TOKEN_PASSCODE.encode() not in provenance(daemon)
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        rows = db.execute(
+            'SELECT nonce, profile, destination, verdict FROM release_preflights').fetchall()
+    assert rows and rows[0][1] == PROFILE and rows[0][2] == registry.destination, rows
+    assert rows[0][3] == 'pass', rows
+    print('PASS: the OCI preflight authenticates and HEADs a manifest with no write request, '
+          'and the credential is absent from process arguments, the ledger and the logs',
           flush=True)
+
+    # A profile whose stored credential the registry refuses fails the preflight, records the
+    # refused attempt, and captures no request.
+    uploader = daemon.uploader
+    uploader.write_profile('bad-oci', 'wrong-user', 'wrong-passcode-fixture')
+    uploader.restart()
+    before = len(registry.requests)
+    reply = release.capture(daemon, job, destination=registry.destination, profile='bad-oci')
+    assert 'Error' in reply and 'preflight refused' in reply['Error'], reply
+    refused = registry.requests[before:]
+    assert all(method in ('GET', 'HEAD') for method, _ in refused), refused
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        rows = db.execute(
+            'SELECT verdict, profile, request_id FROM release_preflights').fetchall()
+    assert rows and rows[-1] == ('refused', 'bad-oci', None), rows
+    assert b'wrong-passcode-fixture' not in provenance(daemon)
+    log = (daemon.root / 'jobd.log').read_bytes() + (daemon.root / 'uploader.log').read_bytes()
+    assert b'wrong-passcode-fixture' not in log, log
+    print('PASS: a refused credential fails the preflight, records a refused attempt, and the '
+          'profile secret never reaches a log or the ledger', flush=True)
 
 
 def prove_repository_bearer_challenge(daemon, registry):
@@ -1442,19 +1533,16 @@ def prove_untrusted_token_issuer(daemon, registry):
         registry.realm_override = f'http://127.0.0.1:{issuer.port}/token'
         start(daemon, keys, registry)
         job = daemon.scan('notes.txt')['job']
-        record = authorize(daemon, keys, job, registry.destination)
-        reply = deliver(daemon, job, record['request']['id'])
-        assert 'Error' not in reply, reply
-        failed = delivery(daemon, job, {'failed'})
-        assert 'approved token issuer' in failed['delivery']['detail'], failed
-        assert TOKEN_PASSCODE not in failed['delivery']['detail'], failed
+        reply = release.capture(daemon, job, destination=registry.destination, profile=PROFILE)
+        assert 'Error' in reply and 'approved token issuer' in reply['Error'], reply
+        assert TOKEN_PASSCODE not in reply['Error'], reply
         assert issuer.requests == [], issuer.requests
         assert issuer.token_requests == 0, issuer.token_requests
         assert registry.manifest(f'job-{job}') is None
         for name in ('uploader.log', 'jobd.log'):
             assert TOKEN_PASSCODE.encode() not in (daemon.root / name).read_bytes(), name
-        print('PASS: a Bearer realm on an unapproved origin is refused before any Basic '
-              'credential is sent to it', flush=True)
+        print('PASS: a Bearer realm on an unapproved origin is refused at preflight before any '
+              'Basic credential is sent to it', flush=True)
     finally:
         issuer.close()
 
@@ -1490,19 +1578,16 @@ def prove_token_refusal(daemon, registry):
     registry.token_basic_ok = False
     start(daemon, keys, registry)
     job = daemon.scan('notes.txt')['job']
-    record = authorize(daemon, keys, job, registry.destination)
-    reply = deliver(daemon, job, record['request']['id'])
-    assert 'Error' not in reply, reply
-    failed = delivery(daemon, job, {'failed'})
-    assert '401' in failed['delivery']['detail'], failed
-    assert TOKEN_PASSCODE not in failed['delivery']['detail'], failed
+    reply = release.capture(daemon, job, destination=registry.destination, profile=PROFILE)
+    assert 'Error' in reply and 'status 401' in reply['Error'], reply
+    assert TOKEN_PASSCODE not in reply['Error'], reply
     assert registry.token_requests >= 1, registry.token_requests
     assert registry.manifest(f'job-{job}') is None
     assert registry.blob(digest(b'')) is None
     for name in ('uploader.log', 'jobd.log'):
         assert TOKEN_PASSCODE.encode() not in (daemon.root / name).read_bytes(), name
-    print('PASS: a token endpoint that refuses the configured credentials fails closed with '
-          'no manifest and no credential in a log', flush=True)
+    print('PASS: a token endpoint that refuses the configured credentials refuses the preflight '
+          'with no manifest, no blob and no credential in a log', flush=True)
 
 
 def nexus_request(base, user, password, method, path, body=None, headers=None):
@@ -1575,14 +1660,20 @@ def prove_nexus(root, environment):
     uploader = None
     try:
         keys = release.Keys(root)
-        uploader = start_uploader(root, daemon)
+
+        class Profiled:
+            pass
+        configured = Profiled()
+        configured.destination = destination
+        uploader = start_uploader(root, daemon, configured)
+        uploader.write_profile(PROFILE, user, password)
+        uploader.start()
         daemon.start('--release-trust', trust(root, keys, destination),
                      '--uploader-socket', str(uploader.socket),
                      definitions_age=DEFINITIONS_MAX_AGE)
         job = daemon.scan('oversized.bin')['job']
         record = authorize(daemon, keys, job, destination)
-        reply = deliver(daemon, job, record['request']['id'],
-                        token=f'{user}:{password}')
+        reply = deliver(daemon, job, record['request']['id'])
         assert 'Error' not in reply, reply
         delivered = delivery(daemon, job, {'delivered'}, timeout=180)
         recorded = delivered['delivery']['oci_manifest_digest']
@@ -1654,6 +1745,7 @@ def main():
         prove_custody_drift,
         prove_registry_digest_mismatch,
         prove_bad_token,
+        prove_preflight_read_only,
         prove_repository_bearer_challenge,
         prove_repository_basic_challenge,
         prove_bearer_renewal,
@@ -1676,7 +1768,7 @@ def main():
             daemon = pipeline.Daemon(root)
             uploader = None
             try:
-                uploader = start_uploader(root, daemon)
+                uploader = start_uploader(root, daemon, registry)
                 proof(daemon, registry)
             except Exception:
                 if daemon.log.exists():

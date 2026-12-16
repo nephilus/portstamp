@@ -1,9 +1,11 @@
 # Non-mutating connection preflight — v1 recommendation
 
-**Status:** plan for the owner's approval. Not authorization, and nothing here is implemented.
-No preflight code, proof or schema exists at this head; every claim below about existing
-behaviour cites the file that holds it, and every claim about future proofs is listed as a
-required test, not as evidence.
+**Status:** approved by the owner on 2026-12-16 with the four open questions decided — Option A
+(uploader-owned 0600 profiles per destination), delivery using the same profile, a 15-minute
+preflight lifetime, and failed attempts recorded in the additive table and never queued — and
+implemented on the item 1 branch. The plan below is kept as approved; the "Proofs" section now
+lists the proofs that exist and what each one shows, and the README is the authoritative
+capability and qualification ledger.
 
 ## Recommended v1, in one paragraph
 
@@ -122,8 +124,9 @@ An unknown scheme is refused before any credential is used, as `destination.rs` 
 - **Single use:** one preflight nonce binds one capture; a second request naming the same nonce is
   refused, and a trust or destination change invalidates the preflight rather than reusing it.
 
-**Recommended preflight lifetime: 15 minutes** (one named constant), after which the request is
-not queued and the operator captures again. A product decision for the owner, not settled here.
+**Preflight lifetime: 15 minutes** (owner decision 2026-12-16; one named constant,
+`PREFLIGHT_TTL_SECS = 900`), after which the request is not queued and the operator captures
+again.
 
 ## Credential principal: the one thing this plan cannot promise by itself
 
@@ -131,36 +134,54 @@ Preflight proves that *the profile's principal* can reach the destination now. D
 takes its credential from the operator's `ReleaseDeliver` (`src/protocol.rs`), so the delivery
 principal can differ from the profile's. A check about one identity does not vouch for another.
 
-Recommended within this slice: when a destination has a profile, `ReleaseDeliver` names the same
-profile and the uploader uses its own stored credential, so preflight and delivery share one
-principal. That is a small change to the delivery handoff and must be stated as part of item 1’s
-scope if the owner wants the preflight to mean anything about delivery. The alternative — leave
-delivery as it is — makes the preflight advisory about destination access by an identity that may
-not perform the delivery, and the README must say exactly that.
+Owner decision (2026-12-16): `ReleaseDeliver` names the same profile and the uploader uses its
+own stored credential, so preflight and delivery share one principal. jobd refuses a delivery
+whose profile is not the request's preflight profile; `tests/oci.py` proves that refusal and the
+delivery path with the same profile.
 
-## Proofs this slice must add (none exists yet)
+## Proofs added and what they show
 
-- **OCI:** fixture registry from `tests/oci.py` — correct profile passes, a profile whose credential
-  is wrong fails, and the fixture log shows no `PUT`/`POST` and no blob upload.
-- **S3:** fixture endpoint from `tests/s3.py` — pass and failure, with no multipart init, part
-  upload or put in the endpoint log.
-- **NFS mount verification:** unit tests over a fixture mountinfo table — an `nfs4` entry whose id
-  matches the opened descriptor passes; a local filesystem, a missing id, a wrong server, a wrong
-  export and a destination outside the mount point all fail closed. Integration: a readable
-  temporary directory against the real `/proc/self/mountinfo` is refused as a local fallback even
-  though it is readable, and the entries and mtimes are unchanged afterwards. The fixture table is
-  injected through an uploader option that defaults to `/proc/self/mountinfo`; a real NFS server is
-  not exercised by the tests and its reachability stays an appliance check, not an automated gate.
-- **Ordering:** with a destination outside the pinned trust, jobd refuses before the uploader is
-  contacted (the fixture uploader records no connection).
-- **Nonsecret boundary:** the request, the ledger and the jobd log contain the profile name and
-  never the credential; the credential is absent from every process argument.
-- **Nonce:** reuse refused; a preflight for one destination refused for another; stale preflight
-  hidden from the queue; capture refused without a passing one.
-- **Roles:** only the operator preflights; the approver sees the result and supplies nothing.
+Commands: `python3 -B tests/release.py`, `python3 -B tests/s3.py`, `python3 -B tests/oci.py`,
+`cargo test --locked` with the pinned ClamAV environment. The two-account `release.py --roles`
+proof requires a user namespace mapping three uids and is run as described in that file.
 
-Until those tests exist and CI runs them, nothing in this plan may be described as proven —
-including that a destination is reachable.
+- **OCI (`tests/oci.py::prove_preflight_read_only`, `prove_bad_token`,
+  `prove_untrusted_token_issuer`, `prove_token_refusal`):** the fixture log shows only `GET`/`HEAD`
+  with a `HEAD` of `/manifests/portstamp-preflight`, no `PUT`/`POST` and no blob upload; a good
+  profile passes; a wrong profile credential refuses, records a refused attempt with no request
+  and leaks neither secret into evidence, logs or the ledger; process arguments carry no
+  credential; an untrusted token issuer and a token endpoint refusing the credentials are refused
+  at preflight; a delivery naming another profile is refused; a credential refused after a
+  passing preflight fails the delivery closed.
+- **S3 (`tests/s3.py::prove_preflight_read_only`):** the fixture log shows signed `LIST`/`HEAD`
+  only, with no multipart init, part upload, put or manifest; a profile is refused for another
+  destination; a nonce is single-use; an unknown scheme is refused before any credential or
+  endpoint is touched; a bad credential is refused without reaching logs or evidence and the
+  profile file is 0600.
+- **NFS mount verification (`src/bin/uploader/nfs.rs` unit tests):** fixture mountinfo composition
+  and matching `nfs4` entry pass; a local filesystem, wrong server, wrong export, destination
+  outside the mount point and missing mount id fail closed; a readable local directory against the
+  real `/proc/self/mountinfo` is refused with directory entries and mtimes unchanged. No real NFS
+  server is exercised; appliance reachability and the mount itself remain operator-run checks, not
+  automated gates.
+- **Ordering (`tests/release.py::prove_preflight_ordering_and_refusal`):** a destination outside
+  the pinned trust and a listed destination with an unknown scheme are refused before the fixture
+  uploader records a connection; a profile not advertising the requested destination is refused
+  before a preflight request is sent.
+- **Nonsecret boundary (`tests/oci.py::prove_preflight_read_only` and `prove_bad_token`):** the
+  request carries the profile name only; the jobd/uploader process arguments, logs, ledger and
+  receipt provenance contain neither fixture secret, and the profile file is 0600.
+- **Nonce and queue (`tests/release.py` and `src/bin/jobd/ledger.rs` unit tests):** a refused
+  preflight is recorded as an attempt and never captured or queued; a passing preflight is
+  embedded in the request digest, its nonce claimed once, reuse refused, a stale preflight hidden
+  from the queue, and a changed live profile/destination hidden from the queue.
+- **Roles (`tests/release.py` two-account proof and `tests/approval.py --roles`):** only the
+  operator captures and triggers the preflight; the approver account is refused capture, sees
+  scheme, destination, profile name and evidence digest in the queue, and imports the decision
+  without supplying destination credentials.
+
+What is not proven: reachability of the real destination, write permission (no dry-run), a real
+NFS mount or export, and anything on the production appliance; those remain operator-run checks.
 
 ## Deferrals (v1 does not do these)
 
@@ -177,10 +198,15 @@ including that a destination is reachable.
 - No real-destination qualification: all proofs use local fixtures; the default-block appliance
   remains unexercised by this slice.
 
-## Open questions for the owner
+## Owner decisions (2026-12-16)
 
-1. Option A (stored uploader profiles) or Option B (uploader-only secret ingress)?
-2. Should `ReleaseDeliver` use the same profile, so preflight and delivery share one principal?
-   Recommended; otherwise the preflight is advisory about a possibly different identity.
-3. Preflight lifetime: 15 minutes recommended, or the decision window?
-4. Record failed attempts in the ledger (recommended) or return them only to the operator?
+1. **Option A:** uploader-owned 0600 profile files per destination; the nonsecret profile name is
+   the only reference crossing a process boundary, and jobd never holds a destination credential.
+2. **Delivery principal:** `ReleaseDeliver` names the same profile, and the uploader resolves its
+   own stored credential so preflight and delivery share one principal.
+3. **Preflight lifetime:** 15 minutes, one named constant (`PREFLIGHT_TTL_SECS = 900`).
+4. **Failed attempts:** recorded in the additive `release_preflights` table for audit and never
+   queued.
+
+The README records these as approved capability behavior; this plan is not a separate policy
+record.

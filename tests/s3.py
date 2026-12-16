@@ -54,6 +54,7 @@ PREFIX = 'quarantine/releases'
 ACCESS_KEY = 'portstamp-fixture-access-key'
 SECRET_KEY = 'portstamp-fixture-secret-key-not-for-production'
 TOKEN = f'{ACCESS_KEY}:{SECRET_KEY}'
+PROFILE = 'lab-s3'
 REGION = 'us-east-1'
 CHUNK_BYTES = 65536
 JOB = 7
@@ -280,7 +281,8 @@ class MockS3:
                 query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
                 path = parsed.path
                 segments = path.lstrip('/').split('/', 1)
-                if len(segments) != 2 or not segments[0] or not segments[1]:
+                # A bucket-level request (ListObjectsV2, HeadBucket) names the bucket root.
+                if len(segments) != 2 or not segments[0]:
                     self.reply(400, b'<Error><Code>InvalidRequest</Code></Error>')
                     return None
                 bucket, key = segments
@@ -352,6 +354,22 @@ class MockS3:
                 _, key, query = parsed
                 if 'uploadId' in query:
                     return self.list_parts(key, query)
+                if key == '' and query.get('list-type') == ['2']:
+                    with mock.lock:
+                        mock.requests.append(('LIST', ''))
+                    self.reply(200, (
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<ListBucketResult><Name>' + BUCKET + '</Name>'
+                        '<Prefix>' + xml_escape(query.get('prefix', [''])[0]) + '</Prefix>'
+                        '<KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>'
+                        '<IsTruncated>false</IsTruncated></ListBucketResult>').encode(),
+                        {'Content-Type': 'application/xml'})
+                    return
+                if key == '':
+                    with mock.lock:
+                        mock.requests.append(('HEAD', ''))
+                    self.reply(200, b'')
+                    return
                 with mock.lock:
                     mock.requests.append(('GET', key))
                     entry = mock.objects.get(key)
@@ -407,6 +425,8 @@ class MockS3:
                 _, key, _ = parsed
                 with mock.lock:
                     mock.requests.append(('HEAD', key))
+                if key == '':
+                    return self.reply(200, b'')
                     entry = mock.objects.get(key)
                 if entry is None:
                     return self.reply(404)
@@ -692,11 +712,26 @@ class Uploader:
         self.proc = None
         self.omit_endpoint = False
         self.omit_chunk_bytes = False
+        self.profiles = root / 'profiles'
         self.runtime.mkdir(exist_ok=True)
         self.runtime.chmod(0o2750)
         self.state.mkdir(exist_ok=True)
         self.state.chmod(0o700)
+        self.profiles.mkdir(exist_ok=True)
+        self.profiles.chmod(0o700)
+        self.write_profile(PROFILE, ACCESS_KEY, SECRET_KEY)
         self.start()
+
+    def write_profile(self, name, access_key, secret_key, destination=None):
+        path = self.profiles / f'{name}.json'
+        path.write_text(json.dumps({
+            'format': 'portstamp-destination-profile/1',
+            'destination': destination or self.mock.destination,
+            'access_key_id': access_key,
+            'secret_access_key': secret_key,
+        }), encoding='utf-8')
+        path.chmod(0o600)
+        return path
 
     def start(self, extra_args=()):
         assert self.proc is None or self.proc.poll() is not None
@@ -710,6 +745,7 @@ class Uploader:
             '--request-timeout-secs', '120',
             '--state-dir', str(self.state),
             '--chunk-bytes', str(CHUNK_BYTES),
+            '--profile-dir', str(self.profiles),
         ]
         if self.omit_chunk_bytes:
             args = [a for i, a in enumerate(args)
@@ -775,7 +811,7 @@ def delivery_files(files):
     return descriptors, rows
 
 
-def handoff(uploader, files, *, token=TOKEN, timeout=120, job=JOB, destination=None,
+def handoff(uploader, files, *, profile=PROFILE, timeout=120, job=JOB, destination=None,
             receipt=None, receipt_sha256=None, file_sha256=None, acknowledge=True):
     """Sends one delivery handoff and returns the terminal Finished message."""
     destination = destination or uploader.mock.destination
@@ -803,7 +839,7 @@ def handoff(uploader, files, *, token=TOKEN, timeout=120, job=JOB, destination=N
         'receipt_bytes': len(receipt),
         'policy_id': 'policy-fixture',
         'approver_key_sha256': 'd' * 64,
-        'token': token,
+        'profile': profile,
         'original_count': len(rows),
     }
     uploader.jobd.expires_unix = expires
@@ -1427,13 +1463,103 @@ def prove_manifest_never_overwritten(root, mock):
         jobd.close()
 
 
+def preflight(uploader, *, profile=PROFILE, destination=None, nonce=None, timeout=30):
+    nonce = nonce or os.urandom(16).hex()
+    frame = {'Preflight': {
+        'nonce': nonce,
+        'profile': profile,
+        'destination': destination or uploader.mock.destination,
+    }}
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connection.settimeout(timeout)
+    connection.connect(os.fspath(uploader.socket))
+    try:
+        send_frame(connection, frame)
+        reply = receive_frame(connection)
+    finally:
+        connection.close()
+    assert 'PreflightResult' in reply, reply
+    return reply['PreflightResult']
+
+
+def prove_preflight_read_only(root, mock):
+    jobd = MockJobd(root / 'jobd.sock', 'c' * 64, int(time.time()) + 3600)
+    uploader = Uploader(root, mock, jobd)
+    try:
+        before = len(mock.requests)
+        outcome = preflight(uploader)
+        assert outcome['verdict'] == 'pass', outcome
+        assert outcome['scheme'] == 's3' and outcome['profile'] == PROFILE, outcome
+        assert outcome['destination'] == mock.destination, outcome
+        evidence = json.loads(outcome['evidence'])
+        assert outcome['evidence_sha256'] == sha256(outcome['evidence'].encode()), outcome
+        assert evidence['scheme'] == 's3' and evidence['status'] == 200, evidence
+        during = mock.requests[before:]
+        assert during and all(method in ('LIST', 'HEAD') for method, _ in during), during
+        assert not any(method in ('PUT', 'CREATE', 'COMPLETE', 'ABORT')
+                       for method, _ in during), during
+        assert not mock.uploads and not mock.uploads_created, mock.uploads
+        assert mock.manifest() is None
+        print('PASS: the S3 preflight is a signed read-only list/head with no multipart init, '
+              'put or manifest', flush=True)
+
+        # A profile is bound to its configured destination: a preflight for another destination
+        # is refused even with a valid credential.
+        before = len(mock.requests)
+        wrong = preflight(uploader, destination='s3://another-bucket/other-prefix')
+        assert wrong['verdict'] == 'refused' and 'another destination' in wrong['detail'], wrong
+        assert len(mock.requests) == before, mock.requests[before:]
+        print('PASS: a profile is refused for a destination other than the one it was written for',
+              flush=True)
+
+        # The uploader refuses a nonce it has already answered.
+        nonce = os.urandom(16).hex()
+        first = preflight(uploader, nonce=nonce)
+        assert first['verdict'] == 'pass', first
+        replay = preflight(uploader, nonce=nonce)
+        assert replay['verdict'] == 'refused' and 'already used' in replay['detail'], replay
+        print('PASS: a preflight nonce is single-use at the uploader', flush=True)
+
+        # Unknown schemes are refused before a profile or credential is used.
+        before = len(mock.requests)
+        unknown = preflight(uploader, profile='missing', destination='ftp://example/x')
+        assert unknown['verdict'] == 'refused', unknown
+        assert len(mock.requests) == before, mock.requests[before:]
+        print('PASS: an unknown scheme is refused before any credential or endpoint is touched',
+              flush=True)
+
+        # A profile whose stored credential the endpoint refuses fails closed without leaking it.
+        uploader.write_profile('bad-s3', ACCESS_KEY, 'wrong-secret-fixture')
+        uploader.close()
+        uploader.start()
+        bad = preflight(uploader, profile='bad-s3')
+        assert bad['verdict'] == 'refused', bad
+        assert 'wrong-secret-fixture' not in bad['detail'], bad
+        assert 'wrong-secret-fixture' not in bad['evidence'], bad
+        log = (uploader.root / 'uploader.log').read_bytes()
+        assert b'wrong-secret-fixture' not in log, log
+        profile = uploader.profiles / 'bad-s3.json'
+        assert profile_stat_mode(profile) == 0o600, oct(profile_stat_mode(profile))
+        print('PASS: a refused profile credential fails the S3 preflight without reaching a log '
+              'or the evidence', flush=True)
+    finally:
+        uploader.close()
+        jobd.close()
+
+
+def profile_stat_mode(path):
+    return path.stat().st_mode & 0o777
+
+
 def prove_bad_credential(root, mock):
     jobd = MockJobd(root / 'jobd.sock', 'c' * 64, int(time.time()) + 3600)
     uploader = Uploader(root, mock, jobd)
     files = [('notes.txt', b'wrong secret proof\n')]
-    bad = f'{ACCESS_KEY}:wrong-secret-fixture'
+    uploader.write_profile('bad-s3', ACCESS_KEY, 'wrong-secret-fixture')
+    uploader.close()
+    uploader.start()
     try:
-        finished = handoff(uploader, files, token=bad)
+        finished = handoff(uploader, files, profile='bad-s3')
         assert finished['digest'] is None, finished
         assert '403' in finished['detail'], finished
         assert 'wrong-secret-fixture' not in finished['detail'], finished
@@ -1485,6 +1611,7 @@ def main():
         prove_error_inside_200,
         prove_custody_drift,
         prove_bad_credential,
+        prove_preflight_read_only,
         prove_manifest_never_overwritten,
         prove_missing_endpoint,
     ]

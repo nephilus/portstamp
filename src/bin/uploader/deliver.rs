@@ -38,9 +38,6 @@ pub fn run(
     checkpoint: &mut Checkpoint,
 ) -> Result<String> {
     let result = attempt(config, &mut header, receipt, files, stream, checkpoint);
-    // The credential is used only for the registry handshake. It is overwritten on every exit path,
-    // including a failed authentication or a refusal before the first request.
-    wipe(&mut header.token);
     finish(stream, checkpoint, result)
 }
 
@@ -74,14 +71,21 @@ fn attempt(
     // Do not start authentication, hashing or an upload for an already-expired capability or a
     // handoff whose jobd side has gone away.
     guard().context("the delivery capability is not current")?;
-    let mut transport = destination::open(
-        &header.destination,
-        header.job,
-        &header.token,
-        config,
-        &guard,
-    )?;
-    wipe(&mut header.token);
+    // The credential comes from the uploader's own 0600 profile, resolved by the nonsecret name
+    // the header carries. It stays in this process and is wiped after the transport opens.
+    let profile = config
+        .profiles
+        .get(&header.profile)
+        .with_context(|| format!("unknown destination profile {}", header.profile))?;
+    ensure!(
+        profile.destination == header.destination,
+        "profile {} names another destination",
+        header.profile
+    );
+    let mut credential = profile.credential();
+    let opened = destination::open(&header.destination, header.job, &credential, config, &guard);
+    wipe(&mut credential);
+    let mut transport = opened?;
 
     // A previous attempt may have pinned the exact manifest it verified. The transport confirms
     // or resends that artifact byte-for-byte; a fresh receipt never replaces it.

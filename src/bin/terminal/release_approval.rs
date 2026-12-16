@@ -89,7 +89,7 @@ enum Answer {
     Queue(u32, Vec<ReleaseQueueEntry>, bool),
     Review(Box<ReleaseRecord>),
     Recorded(Box<ReleaseRecord>),
-    Status(Option<ReleaseStatus>),
+    Status(Option<Box<ReleaseStatus>>),
     Failed(String),
 }
 
@@ -124,7 +124,7 @@ fn execute(socket: &Path, key: &Path, work: Work) -> Answer {
         {
             Answer::Recorded(record)
         }
-        (Work::Poll(_), Ok(Reply::ReleaseStatus(status))) => Answer::Status(status),
+        (Work::Poll(_), Ok(Reply::ReleaseStatus(status))) => Answer::Status(status.map(Box::new)),
         (_, Ok(Reply::Error(message))) => Answer::Failed(format!("jobd refused: {message}")),
         (Work::Sign(..), _) => {
             Answer::Failed("Recording not confirmed. Refresh the queue before retrying.".into())
@@ -243,7 +243,7 @@ impl App {
                 match status {
                     Some(status) if status.request_id == record.request.id => {
                         let state = status.state;
-                        Arc::make_mut(record).status = status;
+                        Arc::make_mut(record).status = *status;
                         self.details = details(record);
                         self.status = match state {
                             ReleaseState::Issued => {

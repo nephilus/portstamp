@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -50,9 +50,17 @@ pub struct Options {
     /// The S3 region used in every SigV4 credential scope.
     #[arg(long, value_name = "REGION", default_value = "us-east-1")]
     pub s3_region: String,
+    /// Directory of 0600 destination profile files, one `<name>.json` per destination. A
+    /// credential exists only here. Without the option no profile exists and every preflight
+    /// and delivery is refused.
+    #[arg(long, value_name = "PATH")]
+    pub profile_dir: Option<PathBuf>,
+    /// The mount table NFS preflight verifies the opened destination against.
+    #[arg(long, value_name = "PATH", default_value = "/proc/self/mountinfo")]
+    pub mountinfo: PathBuf,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub socket: PathBuf,
     pub jobd_socket: PathBuf,
@@ -63,6 +71,8 @@ pub struct Config {
     pub token_issuers: Vec<String>,
     pub s3_endpoint: Option<String>,
     pub s3_region: String,
+    pub profiles: crate::profiles::Profiles,
+    pub mountinfo: PathBuf,
 }
 
 impl Options {
@@ -103,6 +113,11 @@ impl Options {
             None => None,
         };
         crate::s3::validate_region(&self.s3_region).context("invalid --s3-region")?;
+        ensure!(
+            self.mountinfo.is_absolute(),
+            "--mountinfo must be an absolute path"
+        );
+        let profiles = crate::profiles::Profiles::load(self.profile_dir.as_deref())?;
         // SAFETY: geteuid has no preconditions and cannot fail.
         let jobd_uid = self.jobd_uid.unwrap_or_else(|| unsafe { libc::geteuid() });
         Ok(Config {
@@ -115,6 +130,8 @@ impl Options {
             token_issuers,
             s3_endpoint,
             s3_region: self.s3_region,
+            profiles,
+            mountinfo: self.mountinfo,
         })
     }
 }

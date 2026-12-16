@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use portstamp::device_allowlist::{DeviceAllowlistRecord, DeviceGrant, GrantState};
 use portstamp::release::{DeliveryState, ReleaseOutcome, ReleaseRecord, ReleaseState};
-use portstamp::uploader::token_is_bounded;
 use portstamp::waiver::{WaiverInput, WaiverRecord};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
@@ -419,25 +418,77 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
             })();
             result.unwrap_or_else(|e: anyhow::Error| Reply::Error(format!("waiver refused: {e:#}")))
         }
-        Request::ReleaseRequest { job, input } => {
+        Request::ReleaseProfiles => {
+            let socket = engine.config.uploader_socket.clone();
+            drop(engine);
+            match crate::uploader::profiles(&socket) {
+                Ok(profiles) => Reply::ReleaseProfiles { profiles },
+                Err(error) => Reply::Error(format!("release profiles refused: {error:#}")),
+            }
+        }
+        Request::ReleaseRequest {
+            job,
+            input,
+            profile,
+        } => {
             let result = (|| {
-                require_audit_clear(&mut engine)
-                    .context("release requests are withheld during an audit hold")?;
-                let trust = engine
-                    .release_trust
-                    .clone()
-                    .context("no release trust file is configured")?;
-                let definitions_max_age = engine.config.definitions_max_age.as_secs();
-                let engine = &mut *engine;
-                release_auth::capture(
-                    &mut engine.ledger,
-                    &engine.custody,
-                    job,
-                    uid,
-                    input,
-                    &trust,
-                    definitions_max_age,
-                )
+                // Everything up to and including the pinned-policy destination check runs
+                // before the uploader is contacted at all.
+                let (prepared, socket) = {
+                    require_audit_clear(&mut engine)
+                        .context("release requests are withheld during an audit hold")?;
+                    let trust = engine
+                        .release_trust
+                        .clone()
+                        .context("no release trust file is configured")?;
+                    let definitions_max_age = engine.config.definitions_max_age.as_secs();
+                    ensure!(
+                        portstamp::preflight::valid_profile_name(&profile),
+                        "the release request names an invalid uploader profile"
+                    );
+                    let prepared = release_auth::prepare(
+                        &engine.ledger,
+                        &engine.custody,
+                        job,
+                        uid,
+                        input,
+                        &trust,
+                        definitions_max_age,
+                    )?;
+                    (prepared, engine.config.uploader_socket.clone())
+                };
+                // The read-only preflight runs without the engine lock held. The uploader's
+                // advertised nonsecret profile list is checked first: the named profile must
+                // currently advertise exactly this destination and scheme, so an unknown or
+                // mismatched profile never reaches the network probe.
+                drop(engine);
+                let destination = prepared.destination().to_owned();
+                let scheme = portstamp::preflight::scheme_of(&destination)?;
+                let live = crate::uploader::profiles(&socket)?;
+                ensure!(
+                    live.iter().any(|advertised| advertised.name == profile
+                        && advertised.destination == destination
+                        && advertised.scheme == scheme),
+                    "the uploader does not advertise profile {profile} for {destination}"
+                );
+                let nonce = crate::fsutil::random_hex(16);
+                let request = portstamp::preflight::PreflightRequest {
+                    nonce,
+                    profile: profile.clone(),
+                    destination,
+                };
+                let outcome = crate::uploader::preflight(&socket, &request)?;
+                let row = portstamp::preflight::PreflightRow::from_outcome(prepared.job, &outcome);
+                let mut engine = controller
+                    .engine
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("controller unavailable"))?;
+                engine.ledger.insert_release_preflight(&row)?;
+                if outcome.verdict != portstamp::preflight::PreflightVerdict::Pass {
+                    bail!("preflight refused: {}", outcome.detail);
+                }
+                let block = portstamp::preflight::PreflightBlock::from_outcome(&outcome);
+                release_auth::capture(&mut engine.ledger, prepared, block)
             })();
             release_reply(result)
         }
@@ -478,13 +529,30 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     .release_trust
                     .as_ref()
                     .context("no release trust file is configured")?;
+                let now = portstamp::release::now()?;
                 let (entries, more) = engine.ledger.release_queue(
                     &trust.policy_sha256,
                     &trust.key_sha256,
                     controller.access.operator(),
                     uid,
+                    now,
                     offset,
                 )?;
+                let socket = engine.config.uploader_socket.clone();
+                drop(engine);
+                // A request is executable only while its exact destination and profile still
+                // match the uploader's live configuration.
+                let live = crate::uploader::profiles(&socket)?;
+                let entries = entries
+                    .into_iter()
+                    .filter(|entry| {
+                        live.iter().any(|profile| {
+                            profile.name == entry.profile
+                                && profile.destination == entry.destination
+                                && profile.scheme == entry.scheme
+                        })
+                    })
+                    .collect();
                 Ok(Reply::ReleaseQueue { entries, more })
             })();
             result
@@ -537,7 +605,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
         Request::ReleaseDeliver {
             job,
             request_id,
-            token,
+            profile,
         } => {
             let result = (|| {
                 require_audit_clear(&mut engine)
@@ -547,9 +615,8 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     .clone()
                     .context("no release trust file is configured")?;
                 ensure!(
-                    token_is_bounded(&token),
-                    "the delivery credential must be nonempty, trimmed, at most {} bytes, and contain no control characters",
-                    portstamp::uploader::MAX_TOKEN_BYTES
+                    portstamp::preflight::valid_profile_name(&profile),
+                    "the delivery names an invalid uploader profile"
                 );
                 let record = engine
                     .ledger
@@ -576,6 +643,21 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     Role::Uploader => bail!("the release uploader may not start a delivery"),
                     Role::Maintenance => bail!("the ST account may not start a delivery"),
                 }
+                ensure!(
+                    record
+                        .request
+                        .presents_preflight(portstamp::release::now()?),
+                    "the request has no fresh passing preflight"
+                );
+                let preflight = record
+                    .request
+                    .preflight
+                    .as_ref()
+                    .context("the request carries no preflight")?;
+                ensure!(
+                    preflight.profile == profile,
+                    "the delivery profile differs from the request's preflight profile"
+                );
                 match record.status.state {
                     ReleaseState::Issued => {}
                     ReleaseState::Expired => {
@@ -616,7 +698,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                 {
                     return Ok(Reply::DeliveryStarted { job, request_id });
                 }
-                if let Err(error) = engine.start_delivery(&request_id, &capability.id, token) {
+                if let Err(error) = engine.start_delivery(&request_id, &capability.id, profile) {
                     let detail = format!("the delivery handoff could not start: {error:#}");
                     let _ = engine.ledger.record_delivery(
                         &capability.id,
@@ -1510,6 +1592,7 @@ mod tests {
             Request::ReleaseRequest {
                 job: 1,
                 input: release_input(),
+                profile: "lab-s3".into(),
             },
             Request::DeviceMount { job: 1 },
             Request::DeviceRelease {
@@ -1548,7 +1631,7 @@ mod tests {
             Request::ReleaseDeliver {
                 job: 1,
                 request_id: "a".repeat(64),
-                token: "token".into(),
+                profile: "lab-s3".into(),
             },
         ]
     }
@@ -1720,7 +1803,8 @@ mod tests {
                     APPROVER,
                     &Request::ReleaseRequest {
                         job: 1,
-                        input: release_input()
+                        input: release_input(),
+                        profile: "lab-s3".into()
                     }
                 )
                 .is_err(),
@@ -1757,7 +1841,7 @@ mod tests {
         let deliver = Request::ReleaseDeliver {
             job: 1,
             request_id: "a".repeat(64),
-            token: "token".into(),
+            profile: "lab-s3".into(),
         };
         assert_eq!(
             access.admit(OPERATOR, &deliver).expect("operator delivery"),
@@ -1784,7 +1868,7 @@ mod tests {
             Request::ReleaseDeliver {
                 job: 1,
                 request_id: "a".repeat(64),
-                token: "token".into(),
+                profile: "lab-s3".into(),
             },
         ] {
             assert!(access.admit(UPLOADER, &request).is_err());
