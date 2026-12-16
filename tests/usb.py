@@ -618,7 +618,7 @@ def prove_device_allowlist_requests(root):
             'via_port': '1-2', 'descriptor_sha256': 'd' * 64, 'vendor_id': '0781',
             'product_id': '5567', 'serial': '0123456789', 'block_device': '/dev/sda',
         }, request['evidence']
-        # PROVISIONAL default pending ratification: seven days from the observation.
+        # Ratified by the owner on 2026-12-16: seven days from the observation.
         assert request['expires_unix'] - request['observed_unix'] == 7 * 24 * 3600, request
         candidate = json.loads(request['candidate'])
         assert candidate['via_port'] == '1-2', candidate

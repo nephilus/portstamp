@@ -141,10 +141,12 @@ body is refused. Nothing in jobd or the console signs or holds a private key: si
 operator-run off this host, and installing the allowlist is ST provisioning. The broker still
 verifies the installed body itself before it authorizes or mounts anything.
 
-A captured request expires seven days after the observation — PROVISIONAL, pending the owner's
-ratification, stated here and defined once in `REQUEST_TTL_SECS` — and an expired request is not
-queued and cannot be decided; the device must be captured again. The signed body's own
-`issued_unix`/`expires_unix` window belongs to the approver, and the broker enforces it.
+A decision admits that port and descriptor hash deployment-wide, not only for the observing job;
+the request keeps the observing job and its request id as evidence. A captured request expires
+seven days after the observation — ratified by the owner on 2026-12-16, defined once in
+`REQUEST_TTL_SECS` — and an expired request is not queued and cannot be decided; the device must be
+captured again. The signed body's own `issued_unix`/`expires_unix` window belongs to the approver,
+and the broker enforces it.
 
 Evidence: `tests/usb.py` proves the capture refusals (no attached device, two unlisted devices, a
 device classified out as a hub, composite or NIC, and a port the pinned policy does not permit),

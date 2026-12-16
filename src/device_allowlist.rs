@@ -27,9 +27,9 @@ pub const REQUEST_FORMAT: &str = "portstamp-device-allowlist-request/1";
 pub const REQUEST_ID_HEX: usize = 32;
 /// How long a captured request stays open for a decision, counted from the observation.
 ///
-/// PROVISIONAL, pending the user's ratification: seven days, then the device evidence must be
-/// re-captured. This is the only place the window is defined; the README states it once and must
-/// be changed with this constant.
+/// Ratified by the owner on 2026-12-16: seven days, then the device evidence must be re-captured.
+/// This is the only place the window is defined; the README states it once and must be changed
+/// with this constant.
 pub const REQUEST_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 /// The mount options every device grant is mounted with. They are recorded verbatim in the grant
 /// and in the receipt, so a later reader never has to infer them from the broker's defaults.
