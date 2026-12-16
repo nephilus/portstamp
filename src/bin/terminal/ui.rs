@@ -1,5 +1,5 @@
 use portstamp::audit::AuditState;
-use portstamp::protocol::{Coverage, terminal_text};
+use portstamp::protocol::{Coverage, Processing, terminal_text};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -42,7 +42,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     draw_footer(frame, foot, app);
     if let Some(confirm) = app.confirm {
-        draw_confirm(frame, area, confirm);
+        draw_confirm(frame, area, confirm, app.intake.root_folders);
     }
 }
 
@@ -175,6 +175,15 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Screen::Active if app.active_is_terminal() => {
             " l release  o objects  e export receipt  h history  r refresh  q quit"
         }
+        Screen::Active
+            if app
+                .active
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.processing == Processing::CapacityHeld) =>
+        {
+            " t retry capacity  c cancel  r refresh  h history  q quit"
+        }
         Screen::Active => " r refresh  c cancel  o objects  w allowlist request  q quit",
         Screen::History => {
             " up/down move  left/right page  r refresh  enter reattach  i intake  q quit"
@@ -230,18 +239,28 @@ fn draw_intake(frame: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(fit(&format!(" intake{page}{more}"), title.width)),
         title,
     );
+    let selected = app.selected_count();
+    let count = if app.intake.root_folders {
+        format!(
+            "{} {}",
+            selected,
+            if selected == 1 { "folder" } else { "folders" }
+        )
+    } else {
+        format!("{selected} files")
+    };
     let text = format!(
-        " free {}  selected {} ({} files)  after staging {}",
+        " free {}  selected {} ({})  after staging {}",
         human_bytes(intake.free_bytes),
         human_bytes(app.selected_bytes()),
-        app.selected_count(),
+        count,
         human_bytes(intake.free_bytes.saturating_sub(app.selected_bytes()))
     );
     frame.render_widget(Paragraph::new(fit(&text, capacity.width)), capacity);
     let warning = match app.intake_shortfall() {
         Some(short) => {
             let text = format!(
-                " selection exceeds free space by {}; staging will be refused",
+                " free space is {} short of the requirement; staging will be refused",
                 human_bytes(short)
             );
             Line::styled(fit(&text, area.width), ALERT)
@@ -297,26 +316,40 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App) {
         Constraint::Min(1),
     ])
     .areas(area);
-    frame.render_widget(Paragraph::new(fit(" review selection", title.width)), title);
+    let title_text = if app.intake.root_folders {
+        " review root folders (each selected folder becomes one child job)"
+    } else {
+        " review selection"
+    };
+    frame.render_widget(Paragraph::new(fit(title_text, title.width)), title);
     frame.render_widget(
         Paragraph::new(fit(
-            " enter starts the job; esc returns to intake",
+            if app.intake.root_folders {
+                " enter starts the root run; esc returns to intake"
+            } else {
+                " enter starts the job; esc returns to intake"
+            },
             hint.width,
         )),
         hint,
     );
+    let summary = if app.intake.root_folders {
+        let selected = app.selected_count();
+        format!(
+            " {} {} selected on this page, {} across their files",
+            selected,
+            if selected == 1 { "folder" } else { "folders" },
+            human_bytes(app.selected_bytes())
+        )
+    } else {
+        format!(
+            " {} files selected on this page, {} to stage",
+            app.selected_count(),
+            human_bytes(app.selected_bytes())
+        )
+    };
     let mut lines = vec![
-        Line::styled(
-            fit(
-                &format!(
-                    " {} files selected on this page, {} to stage",
-                    app.selected_count(),
-                    human_bytes(app.selected_bytes())
-                ),
-                list.width,
-            ),
-            ACCENT,
-        ),
+        Line::styled(fit(&summary, list.width), ACCENT),
         Line::from(fit(
             &format!(" free space {}", human_bytes(app.intake.free_bytes)),
             list.width,
@@ -334,7 +367,7 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App) {
     }
     if let Some(missing) = app.intake_shortfall() {
         let text = format!(
-            " exceeds free space by {}; staging will be refused",
+            " free space is {} short of the requirement; staging will be refused",
             human_bytes(missing)
         );
         lines.push(Line::styled(fit(&text, list.width), ALERT));
@@ -846,9 +879,10 @@ fn fit(text: &str, width: u16) -> String {
     out
 }
 
-fn draw_confirm(frame: &mut Frame, area: Rect, confirm: Confirm) {
+fn draw_confirm(frame: &mut Frame, area: Rect, confirm: Confirm, root_folders: bool) {
     let text = match confirm {
         Confirm::CancelJob => "Cancel this job? y/n",
+        Confirm::StartJob if root_folders => "Start the root run for the selected folders? y/n",
         Confirm::StartJob => "Start the job for the selected files? y/n",
     };
     let width = (display_width(text) + 2).min(area.width);

@@ -20,6 +20,45 @@ use crate::state::{JobFile, ObjectRecord, Outcome};
 
 /// The one capability an authorization can issue. Its bearer value never leaves jobd except in
 /// the handoff to the uploader; the ledger returns it only to that internal caller.
+#[derive(Clone, Debug)]
+pub struct RootRun {
+    pub id: i64,
+    pub peer_uid: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct RootChild {
+    pub seq: i64,
+    pub folder: String,
+    pub bytes: u64,
+    pub files: String,
+    pub job: Option<i64>,
+    pub outcome: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DerivedCleanup {
+    pub job: i64,
+    /// The root run id for a root child; None for a flat-intake job.
+    pub run: Option<i64>,
+    pub request_id: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub manifest_sha256: String,
+    pub detail: String,
+    pub deleted_unix: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DerivedCleanupFailure {
+    pub job: i64,
+    pub run: Option<i64>,
+    pub request_id: String,
+    pub detail: String,
+    pub failed_unix: u64,
+    pub attempts: u64,
+}
+
 pub(crate) struct CapabilityRecord {
     pub id: String,
     pub manifest_sha256: String,
@@ -281,6 +320,57 @@ CREATE TABLE IF NOT EXISTS audit_clearances (
 );
 ";
 
+/// Additive root-run, child-sequence and derived-cleanup tables. A root run records the durable
+/// child order and each child's terminal outcome; the expanded output tree of a delivered child
+/// is deleted as a derived artifact with its hashes and ancestry retained in ledger and receipt.
+const ROOT_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS root_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root TEXT NOT NULL,
+    peer_uid INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS root_children (
+    run INTEGER NOT NULL REFERENCES root_runs (id),
+    seq INTEGER NOT NULL,
+    folder TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    files TEXT NOT NULL,
+    job INTEGER,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created INTEGER NOT NULL,
+    updated INTEGER NOT NULL,
+    PRIMARY KEY (run, seq)
+);
+CREATE INDEX IF NOT EXISTS root_children_job ON root_children (job);
+CREATE TABLE IF NOT EXISTS derived_cleanups (
+    job INTEGER PRIMARY KEY REFERENCES jobs (job),
+    run INTEGER,
+    request_id TEXT NOT NULL,
+    files INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    deleted_unix INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS derived_cleanup_obligations (
+    job INTEGER PRIMARY KEY REFERENCES jobs (job),
+    request_id TEXT NOT NULL,
+    created_unix INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS derived_cleanup_failures (
+    job INTEGER PRIMARY KEY REFERENCES jobs (job),
+    run INTEGER,
+    request_id TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    failed_unix INTEGER NOT NULL,
+    attempts INTEGER NOT NULL
+);
+";
+
 const VERSION: i64 = 3;
 
 pub struct Ledger {
@@ -304,6 +394,7 @@ impl Ledger {
                 tx.execute_batch(DEVICE_SCHEMA)?;
                 tx.execute_batch(DEVICE_ALLOWLIST_SCHEMA)?;
                 tx.execute_batch(AUDIT_SCHEMA)?;
+                tx.execute_batch(ROOT_SCHEMA)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.commit()?;
             }
@@ -317,6 +408,7 @@ impl Ledger {
                 tx.execute_batch(DEVICE_SCHEMA)?;
                 tx.execute_batch(DEVICE_ALLOWLIST_SCHEMA)?;
                 tx.execute_batch(AUDIT_SCHEMA)?;
+                tx.execute_batch(ROOT_SCHEMA)?;
                 tx.commit()?;
             }
             _ => bail!("unsupported ledger schema version {version}"),
@@ -353,6 +445,391 @@ impl Ledger {
         Ok(job)
     }
 
+    /// Creates one root child's job and links it to the durable child row in one transaction, so
+    /// a crash cannot leave an orphan job while the child still looks pending, or advance the run
+    /// twice. `held` records a capacity-held child with its reason; otherwise the job starts in
+    /// staging as the existing flat flow does.
+    pub fn create_root_child_job(
+        &mut self,
+        run: i64,
+        seq: i64,
+        request_id: &str,
+        peer_uid: u32,
+        files: &[JobFile],
+        held: Option<&str>,
+    ) -> Result<i64> {
+        let now = fsutil::unix_now();
+        let total = files.len() as u64;
+        let (processing, detail, outcome) = match held {
+            Some(detail) => ("capacity_held", detail, "capacity_held"),
+            None => ("staging", "selected; staging originals", "active"),
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let linked = tx.execute(
+            "UPDATE root_children SET outcome = 'taken', updated = ?3
+             WHERE run = ?1 AND seq = ?2 AND job IS NULL AND outcome = 'pending'",
+            params![run, seq, now],
+        )?;
+        ensure!(
+            linked == 1,
+            "root child {run}:{seq} is not pending; the run cannot start it"
+        );
+        tx.execute(
+            "INSERT INTO jobs (request_id, peer_uid, processing, coverage, disposition, detail, done, total, created, updated)
+             VALUES (?1, ?2, ?3, 'unprocessed', 'held', ?4, 0, ?5, ?6, ?6)",
+            params![request_id, peer_uid, processing, detail, total, now],
+        )?;
+        let job = tx.last_insert_rowid();
+        for (seq, file) in files.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO job_files (job, seq, token, name, bytes, sha256, dev, ino) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![job, seq as i64, file.token, file.name, file.bytes as i64, file.sha256, file.dev as i64, file.ino as i64],
+            )?;
+        }
+        let linked = tx.execute(
+            "UPDATE root_children SET job = ?3, outcome = ?4, detail = ?5, updated = ?6
+             WHERE run = ?1 AND seq = ?2 AND job IS NULL AND outcome = 'taken'",
+            params![run, seq, job, outcome, detail, now],
+        )?;
+        ensure!(
+            linked == 1,
+            "root child {run}:{seq} could not be linked to job {job}"
+        );
+        tx.commit()?;
+        Ok(job)
+    }
+
+    /// Moves one capacity-held root child to staging and its child row to active in one
+    /// transaction. Both rows must still be in their held states, so a retry cannot start a
+    /// different job or double-start the same child.
+    pub fn retry_root_child_job(&mut self, run: i64, seq: i64, job: i64) -> Result<()> {
+        let now = fsutil::unix_now();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let job_changed = tx.execute(
+            "UPDATE jobs SET processing = 'staging', detail = 'staging after operator capacity retry', updated = ?2
+             WHERE job = ?1 AND processing = 'capacity_held'",
+            params![job, now],
+        )?;
+        ensure!(
+            job_changed == 1,
+            "job {job} is not held at a capacity boundary"
+        );
+        let child_changed = tx.execute(
+            "UPDATE root_children SET outcome = 'active', detail = '', updated = ?4
+             WHERE run = ?1 AND seq = ?2 AND job = ?3 AND outcome = 'capacity_held'",
+            params![run, seq, job, now],
+        )?;
+        ensure!(
+            child_changed == 1,
+            "root child {run}:{seq} is not held for job {job}"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn create_root_run(
+        &mut self,
+        root: &str,
+        peer_uid: u32,
+        children: &[(String, u64, String)],
+    ) -> Result<i64> {
+        let now = fsutil::unix_now();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO root_runs (root, peer_uid, status, created, updated) VALUES (?1, ?2, 'active', ?3, ?3)",
+            params![root, peer_uid, now],
+        )?;
+        let run = tx.last_insert_rowid();
+        for (seq, (folder, bytes, files)) in children.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO root_children (run, seq, folder, bytes, files, job, outcome, detail, created, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'pending', '', ?6, ?6)",
+                params![run, seq as i64, folder, *bytes as i64, files, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(run)
+    }
+
+    pub fn active_root_run(&self) -> Result<Option<RootRun>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, peer_uid FROM root_runs WHERE status = 'active' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| {
+                    Ok(RootRun {
+                        id: row.get(0)?,
+                        peer_uid: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn root_children(&self, run: i64) -> Result<Vec<RootChild>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, folder, bytes, files, job, outcome FROM root_children WHERE run = ?1 ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map(params![run], |row| {
+                Ok(RootChild {
+                    seq: row.get(0)?,
+                    folder: row.get(1)?,
+                    bytes: row.get::<_, i64>(2)? as u64,
+                    files: row.get(3)?,
+                    job: row.get(4)?,
+                    outcome: row.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn root_child(&self, run: i64, seq: i64) -> Result<Option<RootChild>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq, folder, bytes, files, job, outcome FROM root_children WHERE run = ?1 AND seq = ?2",
+                params![run, seq],
+                |row| {
+                    Ok(RootChild {
+                        seq: row.get(0)?,
+                        folder: row.get(1)?,
+                        bytes: row.get::<_, i64>(2)? as u64,
+                        files: row.get(3)?,
+                        job: row.get(4)?,
+                        outcome: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn root_run_for_job(&self, job: i64) -> Result<Option<(i64, i64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT run, seq FROM root_children WHERE job = ?1",
+                params![job],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn update_root_child(
+        &mut self,
+        run: i64,
+        seq: i64,
+        job: Option<i64>,
+        outcome: &str,
+        detail: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE root_children SET job = COALESCE(?3, job), outcome = ?4, detail = ?5, updated = ?6 WHERE run = ?1 AND seq = ?2",
+            params![run, seq, job, outcome, detail, fsutil::unix_now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_root_run(&mut self, run: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE root_runs SET status = 'complete', updated = ?2 WHERE id = ?1",
+            params![run, fsutil::unix_now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_derived_cleanup(&mut self, cleanup: &DerivedCleanup) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO derived_cleanups
+                 (job, run, request_id, files, bytes, manifest_sha256, detail, deleted_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                cleanup.job,
+                cleanup.run,
+                cleanup.request_id,
+                cleanup.files as i64,
+                cleanup.bytes as i64,
+                cleanup.manifest_sha256,
+                cleanup.detail,
+                cleanup.deleted_unix as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delivered flat jobs whose automatic cleanup is still owed (recorded atomically with the
+    /// Delivered result) and whose cleanup row is missing. Pre-upgrade delivered rows have no
+    /// obligation and are intentionally excluded from startup/reap cleanup. Root-run children
+    /// are owned by the root advance pass, so only jobs outside `root_children` are returned.
+    pub fn delivered_flat_jobs_pending_cleanup(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.job, o.request_id FROM derived_cleanup_obligations o
+             JOIN release_deliveries d
+               ON d.job = o.job AND d.request_id = o.request_id AND d.state = 'delivered'
+             LEFT JOIN derived_cleanups c ON c.job = o.job
+             WHERE c.job IS NULL
+               AND NOT EXISTS (SELECT 1 FROM root_children rc WHERE rc.job = o.job)
+             ORDER BY o.job",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Every delivered job whose cleanup row is missing, for the explicit operator command. This
+    /// includes pre-upgrade deliveries that have no automatic cleanup obligation.
+    pub fn delivered_jobs_pending_cleanup(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.job, d.request_id FROM release_deliveries d
+             LEFT JOIN derived_cleanups c ON c.job = d.job
+             WHERE d.state = 'delivered' AND c.job IS NULL
+             ORDER BY d.job",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn has_derived_cleanup_obligation(&self, job: i64, request_id: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM derived_cleanup_obligations WHERE job = ?1 AND request_id = ?2",
+            params![job, request_id],
+            |row| row.get(0),
+        )?;
+        Ok(count == 1)
+    }
+
+    pub fn verify_delivery_committed(&self, job: i64, request_id: &str) -> Result<()> {
+        let row: Option<(i64, String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT job, state, oci_manifest_digest FROM release_deliveries WHERE request_id = ?1",
+                params![request_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((recorded_job, state, digest)) = row else {
+            bail!("refusing derived cleanup: no delivery is recorded for request {request_id}");
+        };
+        ensure!(
+            recorded_job == job,
+            "refusing derived cleanup: request {request_id} belongs to job {recorded_job}, not job {job}"
+        );
+        ensure!(
+            state == DeliveryState::Delivered.as_str(),
+            "refusing derived cleanup for job {job}: delivery {request_id} is {state}, not delivered"
+        );
+        ensure!(
+            digest.is_some(),
+            "refusing derived cleanup for job {job}: delivery {request_id} has no committed registry digest"
+        );
+        Ok(())
+    }
+
+    pub fn record_derived_cleanup_failure(
+        &mut self,
+        job: i64,
+        run: Option<i64>,
+        request_id: &str,
+        detail: &str,
+        at: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO derived_cleanup_failures
+                 (job, run, request_id, detail, failed_unix, attempts)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)
+             ON CONFLICT(job) DO UPDATE SET
+                 run = excluded.run,
+                 request_id = excluded.request_id,
+                 detail = excluded.detail,
+                 failed_unix = excluded.failed_unix,
+                 attempts = derived_cleanup_failures.attempts + 1",
+            params![job, run, request_id, clip(detail), at as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_derived_cleanup_failure(&mut self, job: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM derived_cleanup_failures WHERE job = ?1",
+            params![job],
+        )?;
+        Ok(())
+    }
+
+    pub fn derived_cleanup_failures(&self) -> Result<Vec<DerivedCleanupFailure>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT job, run, request_id, detail, failed_unix, attempts
+             FROM derived_cleanup_failures ORDER BY job",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(DerivedCleanupFailure {
+                    job: row.get(0)?,
+                    run: row.get(1)?,
+                    request_id: row.get(2)?,
+                    detail: row.get(3)?,
+                    failed_unix: row.get::<_, i64>(4)?.max(0) as u64,
+                    attempts: row.get::<_, i64>(5)?.max(0) as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn derived_cleanup(&self, job: i64) -> Result<Option<DerivedCleanup>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT job, run, request_id, files, bytes, manifest_sha256, detail, deleted_unix FROM derived_cleanups WHERE job = ?1",
+                params![job],
+                |row| {
+                    Ok(DerivedCleanup {
+                        job: row.get(0)?,
+                        run: row.get(1)?,
+                        request_id: row.get(2)?,
+                        files: row.get::<_, i64>(3)? as u64,
+                        bytes: row.get::<_, i64>(4)? as u64,
+                        manifest_sha256: row.get(5)?,
+                        detail: row.get(6)?,
+                        deleted_unix: row.get::<_, i64>(7)? as u64,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn latest_waiver_outcome(
+        &self,
+        job: i64,
+    ) -> Result<Option<crate::lib_contract::waiver::DecisionOutcome>> {
+        let bytes: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT d.decision_bytes FROM waiver_decisions d
+                 JOIN waiver_requests r ON r.id = d.request_id
+                 WHERE r.job = ?1
+                 ORDER BY d.imported_unix DESC, d.request_id DESC LIMIT 1",
+                params![job],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let decision: crate::lib_contract::waiver::WaiverDecision =
+            serde_json::from_str(&bytes).context("stored waiver decision is invalid")?;
+        Ok(Some(decision.outcome))
+    }
+
     pub fn record_hash(&mut self, job: i64, seq: usize, sha256: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE job_files SET sha256 = ?3 WHERE job = ?1 AND seq = ?2",
@@ -384,21 +861,32 @@ impl Ledger {
         Ok(())
     }
 
+    /// A job with live or resumable work. A capacity-held child has no worker and is never
+    /// resumed automatically, so it is not an active job for restart or resume purposes.
     pub fn active_job(&self) -> Result<Option<i64>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT job FROM jobs WHERE processing NOT IN ('reported', 'failed', 'cancelled') ORDER BY job DESC LIMIT 1",
+                "SELECT job FROM jobs WHERE processing NOT IN ('reported', 'failed', 'cancelled', 'capacity_held') ORDER BY job DESC LIMIT 1",
                 [],
                 |row| row.get(0),
             )
             .optional()?)
     }
 
-    /// The newest job still being processed. Discovery only: a tracked job is looked up by its
-    /// own ID, because a job that has finished is no longer active.
+    /// The newest job still being processed or held at a capacity boundary. Discovery only: a
+    /// tracked job is looked up by its own ID, because a job that has finished is no longer
+    /// active.
     pub fn active_summary(&self) -> Result<Option<JobSummary>> {
-        match self.active_job()? {
+        let job: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT job FROM jobs WHERE processing NOT IN ('reported', 'failed', 'cancelled') ORDER BY job DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match job {
             Some(job) => self.job(job),
             None => Ok(None),
         }
@@ -508,10 +996,51 @@ impl Ledger {
     /// one transaction. The decision is stored, not recomputed at export, so a receipt cannot
     /// claim freshness the job never had.
     pub fn finish(&mut self, job: i64, outcome: &Outcome) -> Result<()> {
+        self.finish_inner(job, outcome, None)
+    }
+
+    /// Commits one root child's terminal cancellation outcome and its `root_children` outcome in
+    /// one transaction. A crash cannot leave the job terminal while the child still looks held.
+    pub fn finish_root_child(
+        &mut self,
+        job: i64,
+        outcome: &Outcome,
+        run: i64,
+        seq: i64,
+        child_outcome: &str,
+        child_detail: &str,
+    ) -> Result<()> {
+        self.finish_inner(job, outcome, Some((run, seq, child_outcome, child_detail)))
+    }
+
+    fn finish_inner(
+        &mut self,
+        job: i64,
+        outcome: &Outcome,
+        child: Option<(i64, i64, &str, &str)>,
+    ) -> Result<()> {
         let current = self.processing(job)?;
         // Recording a terminal state twice is not an error; the worker may report a failure after
         // the job already recorded its own outcome.
         if current == outcome.processing {
+            if let Some((run, seq, child_outcome, child_detail)) = child {
+                let changed = self.conn.execute(
+                    "UPDATE root_children SET outcome = ?4, detail = ?5, updated = ?6
+                     WHERE run = ?1 AND seq = ?2 AND job = ?3",
+                    params![
+                        run,
+                        seq,
+                        job,
+                        child_outcome,
+                        child_detail,
+                        fsutil::unix_now()
+                    ],
+                )?;
+                ensure!(
+                    changed == 1,
+                    "root child {run}:{seq} is not linked to job {job}"
+                );
+            }
             return Ok(());
         }
         if !transition_allowed(current, outcome.processing) {
@@ -546,6 +1075,24 @@ impl Ledger {
                 serde_json::to_string(&outcome.reasons)?,
             ],
         )?;
+        if let Some((run, seq, child_outcome, child_detail)) = child {
+            let changed = tx.execute(
+                "UPDATE root_children SET outcome = ?4, detail = ?5, updated = ?6
+                 WHERE run = ?1 AND seq = ?2 AND job = ?3",
+                params![
+                    run,
+                    seq,
+                    job,
+                    child_outcome,
+                    child_detail,
+                    fsutil::unix_now()
+                ],
+            )?;
+            ensure!(
+                changed == 1,
+                "root child {run}:{seq} is not linked to job {job}"
+            );
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1722,6 +2269,26 @@ impl Ledger {
                 None => bail!("no delivery is recorded for this capability"),
             }
         }
+        if state == DeliveryState::Delivered {
+            tx.execute(
+                "INSERT OR IGNORE INTO derived_cleanup_obligations (job, request_id, created_unix)
+                 SELECT job, request_id, ?2 FROM release_deliveries
+                 WHERE capability_id = ?1 AND state = 'delivered'",
+                params![capability, at as i64],
+            )?;
+            let owed: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM derived_cleanup_obligations o
+                 JOIN release_deliveries d
+                   ON d.job = o.job AND d.request_id = o.request_id
+                 WHERE d.capability_id = ?1",
+                params![capability],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                owed == 1,
+                "the committed Delivered result did not create a cleanup obligation"
+            );
+        }
         tx.commit()?;
         Ok(())
     }
@@ -2575,8 +3142,9 @@ fn transition_allowed(from: Processing, to: Processing) -> bool {
         Failed => !from.terminal(),
         Staging => matches!(
             from,
-            Selected | Staged | Extracting | Extracted | Frozen | Scanning
+            Selected | CapacityHeld | Staged | Extracting | Extracted | Frozen | Scanning
         ),
+        CapacityHeld => matches!(from, CapacityHeld),
         Staged => matches!(from, Staging | Extracting | Extracted | Frozen | Scanning),
         Extracting => matches!(from, Staged | Extracted | Frozen | Scanning),
         Extracted => matches!(from, Extracting | Frozen | Scanning),
@@ -2597,6 +3165,7 @@ fn parse_processing(text: &str) -> Result<Processing> {
         "frozen" => Processing::Frozen,
         "scanning" => Processing::Scanning,
         "reported" => Processing::Reported,
+        "capacity_held" => Processing::CapacityHeld,
         "failed" => Processing::Failed,
         "cancelled" => Processing::Cancelled,
         other => bail!("unknown processing state {other}"),
@@ -2631,6 +3200,7 @@ pub fn processing_text(processing: Processing) -> &'static str {
         Processing::Frozen => "frozen",
         Processing::Scanning => "scanning",
         Processing::Reported => "reported",
+        Processing::CapacityHeld => "capacity_held",
         Processing::Failed => "failed",
         Processing::Cancelled => "cancelled",
     }
@@ -3657,5 +4227,59 @@ mod tests {
             .next()
             .expect("one open grant");
         assert_eq!(open, "b".repeat(64));
+    }
+    #[test]
+    fn root_child_cancel_commits_job_and_child_together() {
+        let (_dir, mut ledger) = ledger();
+        let files = vec![JobFile {
+            seq: 0,
+            token: "t0".into(),
+            name: "alpha/f".into(),
+            bytes: 1,
+            sha256: String::new(),
+            dev: 1,
+            ino: 1,
+        }];
+        let run = ledger
+            .create_root_run("/intake", 1000, &[("alpha".into(), 1, "[]".into())])
+            .expect("creating root run");
+        let job = ledger
+            .create_root_child_job(run, 0, "req", 1000, &files, Some("capacity hold"))
+            .expect("creating held child");
+        let mut outcome = failed("cancelled by operator while capacity held");
+        outcome.processing = Processing::Cancelled;
+
+        // A mismatched child link fails the whole transaction, leaving the job held.
+        assert!(
+            ledger
+                .finish_root_child(job, &outcome, run, 1, "cancelled", "cancelled")
+                .is_err()
+        );
+        assert_eq!(
+            ledger.processing(job).expect("processing state"),
+            Processing::CapacityHeld
+        );
+        assert_eq!(
+            ledger
+                .root_child(run, 0)
+                .expect("reading child")
+                .expect("child exists")
+                .outcome,
+            "capacity_held"
+        );
+
+        ledger
+            .finish_root_child(job, &outcome, run, 0, "cancelled", "cancelled")
+            .expect("committing cancellation");
+        assert_eq!(
+            ledger.processing(job).expect("processing state"),
+            Processing::Cancelled
+        );
+        let child = ledger
+            .root_child(run, 0)
+            .expect("reading child")
+            .expect("child exists");
+        assert_eq!(child.job, Some(job));
+        assert_eq!(child.outcome, "cancelled");
     }
 }

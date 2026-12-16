@@ -117,6 +117,18 @@ fn active(app: &mut App, client: &mut Client, key: KeyEvent) {
                 job: app.active.job,
             });
         }
+        KeyCode::Char('t')
+            if app
+                .active
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.processing == Processing::CapacityHeld) =>
+        {
+            app.active.notice = None;
+            client.send(Request::Retry {
+                job: app.active.job,
+            });
+        }
         KeyCode::Char('c') => {
             if app
                 .active
@@ -555,12 +567,14 @@ pub fn apply(
                 more,
                 free_bytes,
                 reserve_bytes,
+                root_folders,
             },
         ) => {
             app.intake.entries = entries;
             app.intake.more = more;
             app.intake.free_bytes = free_bytes;
             app.intake.reserve_bytes = reserve_bytes;
+            app.intake.root_folders = root_folders;
             app.intake.cursor = app
                 .intake
                 .cursor
@@ -644,6 +658,23 @@ pub fn apply(
         }
         (ReplyKind::Cancel, Reply::Error(message)) => {
             app.active.notice = Some(format!("cancel refused: {}", terminal_text(&message)));
+        }
+        (ReplyKind::Retry, Reply::Status(summary)) => {
+            if let Some(summary) = summary
+                && summary.job == app.active.job
+            {
+                app.active.last_seen = Some(std::time::Instant::now());
+                app.active.summary = Some(summary);
+            }
+            client.send(Request::Status {
+                job: app.active.job,
+            });
+        }
+        (ReplyKind::Retry, Reply::Error(message)) => {
+            app.active.notice = Some(format!("retry refused: {}", terminal_text(&message)));
+            client.send(Request::Status {
+                job: app.active.job,
+            });
         }
         (ReplyKind::Export, Reply::Exported { name }) => {
             let notice = format!("receipt exported: {}", terminal_text(&name));

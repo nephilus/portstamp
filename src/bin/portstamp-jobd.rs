@@ -32,6 +32,8 @@ mod receipt;
 mod release;
 #[path = "jobd/release_trust.rs"]
 mod release_trust;
+#[path = "jobd/root.rs"]
+mod root;
 #[path = "jobd/rpc.rs"]
 mod rpc;
 #[path = "jobd/scanjob.rs"]

@@ -14,10 +14,12 @@ pub enum ReplyKind {
     History,
     Objects,
     Cancel,
+    Retry,
     Export,
     Waiver,
     Release,
     Device,
+    Cleanup,
     Audit,
 }
 
@@ -97,6 +99,7 @@ fn classify(request: &Request) -> ReplyKind {
         Request::History { .. } => ReplyKind::History,
         Request::Objects { .. } => ReplyKind::Objects,
         Request::Cancel { .. } => ReplyKind::Cancel,
+        Request::Retry { .. } => ReplyKind::Retry,
         Request::Export { .. } => ReplyKind::Export,
         Request::WaiverRequest { .. }
         | Request::WaiverImport { .. }
@@ -119,6 +122,7 @@ fn classify(request: &Request) -> ReplyKind {
         | Request::DeviceAllowlistShow { .. }
         | Request::DeviceAllowlistList { .. }
         | Request::DeviceAllowlistQueue { .. } => ReplyKind::Device,
+        Request::DerivedCleanup { .. } => ReplyKind::Cleanup,
         Request::Audit | Request::AuditClearanceImport { .. } => ReplyKind::Audit,
     }
 }

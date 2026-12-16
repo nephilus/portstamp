@@ -172,6 +172,23 @@ def write_zip(path, entries):
                 archive.writestr(name, data)
 
 
+def replace_intake(daemon, folders):
+    """Replace the populated flat intake with named first-level folders for root-folder mode."""
+    intake = daemon.intake
+    for item in intake.iterdir():
+        if item.is_dir() and not item.is_symlink():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+    for name, files in folders.items():
+        folder = intake / name
+        folder.mkdir()
+        for relative, data in files:
+            target = folder / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+
 def negative_fixtures(intake):
     write_zip(intake / 'traversal.zip', [('../escaped', b'no')])
     write_zip(intake / 'absolute.zip', [('/outside', b'no')])

@@ -32,6 +32,11 @@ pub enum Request {
     Cancel {
         job: i64,
     },
+    /// Retries one root child held at its job-boundary capacity gate after the operator frees
+    /// space. It re-checks the same strict formula; it never skips to the next child.
+    Retry {
+        job: i64,
+    },
     Export {
         job: i64,
     },
@@ -118,6 +123,11 @@ pub enum Request {
         job: i64,
         offset: u32,
     },
+    /// Report or perform explicit deletion of expanded derived output trees for delivered jobs.
+    /// Without `apply` it is a report-only dry run; `apply` deletes the listed output trees.
+    DerivedCleanup {
+        apply: bool,
+    },
     /// Captures one request for the attached, non-allowlisted device the media broker reports.
     /// The request records the observation, the pinned policy and the entry an approver may sign;
     /// it authorizes nothing and mounts nothing.
@@ -162,9 +172,14 @@ pub enum Reply {
         entries: Vec<IntakeEntry>,
         more: bool,
         free_bytes: u64,
-        /// Bytes admission reserves beyond the selected originals: the expansion allowance, one
-        /// scan-limit chunk and fixed headroom. The preview uses the daemon's configured value.
+        /// Bytes admission reserves beyond the selected originals: the expanded limit, one
+        /// scan-scratch chunk margin and the 64 MiB audit reserve. The preview uses the daemon's
+        /// configured value and the same strict comparison as admission.
         reserve_bytes: u64,
+        /// True when the intake root is in per-child-job mode: each entry is a first-level
+        /// folder and selecting it starts one child job in a root run.
+        #[serde(default)]
+        root_folders: bool,
     },
     Accepted {
         job: i64,
@@ -231,6 +246,7 @@ pub enum Reply {
         entries: Vec<crate::device_allowlist::DeviceAllowlistQueueEntry>,
         more: bool,
     },
+    DerivedCleanup(DerivedCleanupReport),
     /// The current health observation and any open durable hold.
     Audit(crate::audit::AuditStatus),
     /// The clearance was recorded and the hold is closed. `resumed` reports whether incomplete
@@ -250,6 +266,47 @@ pub struct IntakeEntry {
     pub bytes: u64,
 }
 
+/// One delivered job whose expanded derived output tree has no cleanup record yet.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CleanupCandidate {
+    pub job: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<i64>,
+    pub request_id: String,
+    /// The absolute path of the job's derived output tree.
+    pub output: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub manifest_sha256: String,
+    /// Present when the candidate could not be prepared (for example a missing custody
+    /// directory or frozen manifest). The entry is still listed in a dry run and its failure is
+    /// recorded per job; `files`, `bytes` and `manifest_sha256` are empty/zero in that case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
+}
+
+/// One per-job recorded cleanup failure. The entry stays in the report until a later cleanup
+/// succeeds for that job.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CleanupFailure {
+    pub job: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<i64>,
+    pub request_id: String,
+    pub detail: String,
+    pub failed_unix: u64,
+    pub attempts: u64,
+}
+
+/// The report-only or applied result of explicit derived-output cleanup.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DerivedCleanupReport {
+    pub apply: bool,
+    pub candidates: Vec<CleanupCandidate>,
+    pub cleaned: Vec<CleanupCandidate>,
+    pub failures: Vec<CleanupFailure>,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Processing {
@@ -261,6 +318,9 @@ pub enum Processing {
     Frozen,
     Scanning,
     Reported,
+    /// A root-run child accepted after its capacity gate failed. It has no worker and moves
+    /// only when the operator retries it after freeing space, or cancels it.
+    CapacityHeld,
     Failed,
     Cancelled,
 }
@@ -271,9 +331,10 @@ impl Processing {
     }
 
     /// Whether a resume may still copy the selected source into custody. Only a job that never
-    /// left staging may; every later state has a published original that is verified in place.
+    /// left staging or was held before staging may; every later state has a published original
+    /// that is verified in place.
     pub fn restages_originals(self) -> bool {
-        matches!(self, Self::Selected | Self::Staging)
+        matches!(self, Self::Selected | Self::Staging | Self::CapacityHeld)
     }
 }
 
@@ -413,7 +474,8 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Reply> {
         Request::Export { .. }
         | Request::WaiverRequest { .. }
         | Request::WaiverImport { .. }
-        | Request::ReleaseImport { .. } => Duration::from_secs(120),
+        | Request::ReleaseImport { .. }
+        | Request::DerivedCleanup { .. } => Duration::from_secs(120),
         // A capture runs the read-only preflight before it records anything. The console's
         // 120 s deadline is not a cumulative preflight bound: each HTTP request uses the
         // uploader's --request-timeout-secs and jobd also waits 120 s on the uploader socket; a

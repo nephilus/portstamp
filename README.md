@@ -214,6 +214,146 @@ Basic credentials; Nexus user tokens are a licensed feature and their acceptance
 `/v2/` Bearer handshake remains a production-side prerequisite to confirm on the licensed
 installation before the first real release.
 
+## Root-folder intake and job-boundary capacity gate
+
+With `portstamp-jobd --intake-mode root-folders`, the intake root is a container of first-level
+subfolders instead of flat files. Each selected first-level subfolder becomes one child job and
+one delivery milestone in a durable root run; a loose first-level file, symlink or other
+non-directory makes jobd refuse startup rather than skipping it, and hidden dotfiles are ignored
+as in flat intake. A first-level folder whose contents are empty, hidden-only, or only nested
+non-regular entries contains no regular files and also makes jobd refuse startup; inside a child
+folder, nested symlinks, special files and unreadable entries are skipped by the recursive
+collector just as in flat intake. Folders are ordered by sorted folder name, independent of token
+selection order. The operator console lists folders, reviews them (`review root folders`), asks
+`Start the root run for the selected folders? y/n`, and opens the first child on the active
+screen; `h` history follows the run as each child starts.
+
+Child sequencing is durable in the additive `root_runs` and `root_children` tables. A child is
+finished and the run advances only on a reaping pass after the engine has observed the previous
+worker's control done; a worker that records a terminal job state while still holding an open
+media grant release keeps the next child from starting until the engine reaps it. A child whose
+release request is denied, refused or expires before delivery, or that is resolved by an
+approved or denied waiver without delivery, is also terminal and the run advances, recording
+`delivered`, `denied`, `refused`, `expired`, `waived_approved`, `waived_denied`, `failed` or
+`cancelled` for that child. A reported child waits only while its release request is pending,
+verifying, issued with a retryable failed delivery, or awaiting a waiver decision. A capacity
+hold is the only stop; there is no skip-to-next, forecasting or automatic retry. A child that
+reaches a terminal outcome has its own job state; the run completes when no child remains
+nonterminal.
+
+The job-boundary capacity gate uses one strict formula for both root child boundaries and the
+existing flat-intake `Start`: free space must be **strictly greater than**
+`original_size + expanded_limit + audit_reserve + margin`. `audit_reserve` is the existing
+64 MiB headroom (`AUDIT_RESERVE`) and `margin` is one scan scratch chunk (`chunk_size`, default
+`min(64 MiB, --scan-limit)`, `SCAN_SCRATCH_MARGIN_CHUNKS = 1`); both are named code constants,
+not new CLI options. The mapping equals the previously reported reserve, so `Intake.reserve_bytes`
+values are unchanged; flat `Start` was tightened from admitting `free >= need` to requiring
+`free > need`, and the TUI preview uses the same strict comparison. Root child admission runs
+before that child's bytes are staged.
+
+When the gate fails at a child boundary, jobd records a durable job with processing
+`capacity_held` and a detail holding the observed free bytes, the required bytes and the four
+formula components, and stops the root run at that child. The held job has no worker and no
+custody job directory, so no bytes were staged. It is operator-visible (the active screen shows
+`processing  capacity_held` and the reason) and operator-retryable with `t`/`Retry`, which
+rechecks the same strict formula; a still-insufficient retry updates the held reason and leaves
+it held. It needs no ST signature (the audit hold remains the only ST-signed hold). `c`/`Cancel`
+closes a held job and records its child outcome `cancelled`, after which the run can advance. A
+jobd restart keeps the run and any held child durable and never retries it automatically.
+
+After a job's delivery receipt is committed, only that job's expanded derived output files
+(`state/jobs/<id>/output`; the empty output directory remains) are deleted as derived artifacts;
+this applies to each delivered root child and to a delivered flat-intake job. A committed
+`Delivered` delivery result atomically records an additive `derived_cleanup_obligations` row, and
+only deliveries with that obligation are cleaned automatically by the delivery worker, root
+advance, or the reaping pass. A late `Delivered` result that arrives at or after capability expiry
+is recorded as `Failed` with no registry digest (and acknowledged to the uploader so the uploader
+knows the durable result), and it creates no cleanup obligation; its expanded output stays
+intact. The staged originals, frozen manifest, ledger object rows
+(hashes and ancestry) and receipt evidence are retained; the deletion is recorded in the additive
+`derived_cleanups` table (`job`, `run` naming the root run or NULL for a flat job, `request_id`,
+file count, bytes, `manifest_sha256` over the compact frozen manifest, detail, deletion time). A
+later receipt export for that job reports `derived.status = "deleted_after_delivery"` with the
+frozen files, manifest digest and deletion time, while its objects and originals are unchanged.
+Intermediates are not compressed, and no other job's expanded tree is deleted.
+
+Startup, reaping and root advancement do not delete expanded outputs of delivered jobs from an
+earlier version: those rows have no `derived_cleanup_obligations` entry. If a root child is still
+pending advancement with a committed `Delivered` result but no obligation, root advance records
+its child outcome `delivered` and starts the next child without deleting that output; the explicit
+operator command remains the only deletion path. Instead the explicit operator command
+`portstamp-cleanup --socket <jobd.sock>` is a report-only dry run that lists every delivered job
+whose cleanup row is missing, including its output tree path, frozen derived file count, bytes and
+manifest digest. `portstamp-cleanup --socket <jobd.sock> --apply` performs the deletion for that
+report's candidates. The daemon verifies the delivery for each exact job and request is committed
+`Delivered` before clearing its output. Cleanup failures are recorded per job in the additive
+`derived_cleanup_failures` table and surfaced in the command report and stderr; later candidates
+still clean, and a later successful cleanup clears that job's failure row. If candidate
+preparation fails for one job (for example its custody directory, output directory or
+`frozen.json` is missing or unreadable), that job's failure is recorded, the dry-run report still
+lists the candidate with `unreadable` set to the reason with zero files/bytes and an empty manifest
+digest, and the command continues to list and, on `--apply`, clean the remaining valid candidates.
+
+Evidence (CI-run unless noted): `tests/root.py` runs the real jobd on root-folder fixtures and
+proves that a loose first-level file refuses startup (`prove_loose_file_refused`); flat `Start`
+reports the mapped reserve and refuses with the strict formula without creating a job
+(`prove_flat_gate_formula`); a child whose formula fails is a durable `capacity_held` job with no
+custody directory and stops the run, Retry rechecks and leaves it held while insufficient, Cancel
+closes it and the next sorted child then becomes held on its own gate, and cancelling that closes
+the run (`prove_capacity_hold_retry_cancel`); a held child stays held across a daemon restart with
+no automatic retry and an operator Retry moves it once the formula passes
+(`prove_capacity_retry_after_restart`); a restart reconciles a `capacity_held` child whose job
+was already cancelled in a simulated split commit, advances the run, and a fresh held Cancel
+updates both rows atomically (`prove_cancel_split_state_reconciled`); a denied release advances
+the run to the next child, records `denied`, and completes with no delivery or capability
+(`prove_release_denied_advances`); a refused release verification and an expired capability both
+advance to the next child and record `refused` or `expired` without delivery
+(`prove_release_refused_advances`, `prove_release_expired_advances`); an approved or denied
+waiver advances without delivery, recording `waived_approved` then `waived_denied`
+(`prove_waiver_resolved_advances`); and a worker blocked releasing an open media grant keeps the
+next child from starting until the engine reaps it, after which cancellation advances the run
+(`prove_active_worker_blocks_advance`).
+`tests/oci.py` (`prove_flat_delivery_cleanup` and `prove_root_run_delivery_cleanup`) runs the
+real jobd, uploader and mock OCI registry and proves that delivering a flat job or the first root
+child deletes that job's expanded output tree, records the `derived_cleanups` row with the frozen
+manifest digest (`run` NULL for flat, the run id for a root child), keeps
+originals/frozen manifest/object rows, exports a later receipt with `deleted_after_delivery` and
+unchanged objects/originals, and leaves the next child's output tree intact after it starts; the
+root proof also shows no cleanup row exists for the undelivered child.
+`prove_late_delivery_result_after_expiry_keeps_output` holds the real uploader's final manifest
+confirmation past capability expiry so the uploader sends `Delivered` after expiry, and proves
+jobd acknowledges the durable result but records `Failed` with no digest, the uploader's
+checkpoint is cleared by the acknowledgement, the output tree and receipt stay verified, and no
+cleanup row or obligation is created. `prove_explicit_cleanup_of_pre_upgrade_delivery` simulates
+a pre-upgrade delivered row (delivery present, cleanup/obligation rows absent, output restored),
+proves startup and reap leave its output intact, the report-only command lists that job, output
+path and byte count without deleting, and `--apply` deletes only the output while originals,
+frozen manifest, ledger rows and receipt survive. `prove_cleanup_failure_does_not_stop_later_jobs`
+makes one delivered job's output undeletable, proves its failure is recorded per job while the
+later delivered job still cleans and the report surfaces the failure, and then proves a later
+successful cleanup clears the failure row. `prove_explicit_cleanup_handles_unreadable_candidate`
+removes one candidate's `frozen.json`, proves the report lists that candidate as `unreadable`
+with its per-job failure while the valid earlier candidate is still reported, and proves
+`--apply` still cleans the valid candidate and leaves the unreadable candidate's output intact. `prove_pending_delivered_root_child_without_obligation_keeps_output`
+restarts with a pending delivered root child whose cleanup/obligation rows were removed, proves
+root advance marks the child delivered and starts the next child without deleting its output,
+and proves only the explicit dry run and `--apply` delete that first child's output while the next
+child's output stays intact. `src/bin/jobd/intake.rs` unit tests cover strict equality refused,
+formula saturation, root intake loose-file and loose-symlink refusal, recursive child file
+collection that skips nested symlinks, and empty-folder refusal, and
+`src/bin/jobd/ledger.rs` proves root-child cancellation rolls back on a mismatched child link
+and commits the job and child rows together on the valid link. The verify-portstamp
+`root-folders` feature recipe covers the operator TUI screens as an operator/verify-run check,
+not a CI gate.
+
+Deferrals (v1 does not do these): no capacity forecasting or reservation across future children,
+no background retry or skip-to-next, no automatic retry after restart, no partial resume of a
+boundary-held child other than operator Retry, no new CLI options for reserve or margin, no
+cleanup of expanded trees for jobs or children that were denied, waived, failed or cancelled
+without a delivery receipt, no deletion of originals, frozen manifests, ledger rows or receipts, no
+compression of intermediates, no nested folder grouping beyond first-level subfolders, and no
+dedicated root-run summary TUI screen beyond history and the active child screen.
+
 ## USB media broker (phase 2)
 
 `portstamp-mediad` is a separate, privileged media broker. It ships in the release archive
