@@ -204,15 +204,17 @@ credentials) is **operator/verify-run only and not a CI gate**: CI runs `tests/r
 The item 3 decisions of 2026-12-17 (chief decisions the owner can override) are implemented as
 follows. OCI is the default destination scheme; S3 and NFS approvals require an explicit,
 per-request approver acknowledgement. The signed decision format is
-`portstamp-release-decision/2`, which requires `scheme` and carries `acknowledged_scheme` equal to
-`scheme` for an approved `s3`/`nfs` decision and `null` for an approved `oci` decision or any
-denial. Stored `/1` decisions and pending requests predating the request `scheme` field remain
-valid and readable as they were; a legacy request's scheme is derived from its destination. A `/1`
-decision never counts as a scheme acknowledgement for `s3` or `nfs`: a pending `s3`/`nfs` request
-decided under `/1` is refused at import and again by the verification worker, and must be
-re-decided under `/2`. A `/1` OCI decision remains valid. A `/2` decision with a missing or
-mismatched `scheme`, a missing or wrong `acknowledged_scheme` on an S3/NFS approval, a spurious
-acknowledgement on an OCI approval or denial, or an unknown format is refused.
+`portstamp-release-decision/2`, which requires both the `scheme` key and the `acknowledged_scheme`
+key to be present (`acknowledged_scheme` is equal to `scheme` for an approved `s3`/`nfs` decision
+and `null` for an approved `oci` decision or any denial; the signer emits null explicitly and
+omitting the key is refused even where null is the only permitted value). Stored `/1` decisions
+and pending requests predating the request `scheme` field remain valid and readable as they were;
+a legacy request's scheme is derived from its destination. A `/1` decision never counts as a
+scheme acknowledgement for `s3` or `nfs`: a pending `s3`/`nfs` request decided under `/1` is
+refused at import and again by the verification worker, and must be re-decided under `/2`. A `/1`
+OCI decision remains valid. A `/2` decision with a missing or mismatched `scheme`, a missing
+`acknowledged_scheme` key, a missing or wrong `acknowledged_scheme` on an S3/NFS approval, a
+spurious acknowledgement on an OCI approval or denial, or an unknown format is refused.
 
 The pinned release trust keeps its exact destination list with no per-scheme policy fields; the
 scheme is derived from each destination by the parser, and an unknown or mismatched scheme is
@@ -236,6 +238,9 @@ decision remains valid while a `/1` S3 decision is refused at import and by the 
 inserted durably; NFS approval requires `acknowledged_scheme: nfs` and carries it into the
 decision and receipt; S3 approval requires `acknowledged_scheme: s3`, refuses missing, wrong,
 mismatched, spurious and `/1` decisions, and carries both fields into the decision and receipt.
+The same tests prove an omitted `acknowledged_scheme` key is refused for S3/NFS approval, OCI
+approval and denial, and the worker refuses a durably inserted `/2` OCI decision with the key
+omitted even though null would be accepted.
 `tests/approval.py` drives the real release approver console in an 80x24 tmux pane against a
 protocol-faithful peer and proves the scheme beside the destination in queue and review, local
 refusal of `y` before typing the exact scheme, local refusal of a wrong typed scheme, exact

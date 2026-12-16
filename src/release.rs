@@ -242,6 +242,38 @@ pub fn scheme_requires_acknowledgement(scheme: &str) -> bool {
     matches!(scheme, "s3" | "nfs")
 }
 
+/// Checks that the signed JSON carries the scheme field keys its declared decision format
+/// requires. The typed fields cannot distinguish an omitted key from an explicit null, so a /2
+/// decision must carry both `scheme` and `acknowledged_scheme` (the latter may be null on OCI
+/// approval or denial), while a legacy /1 decision must not carry either key.
+pub fn check_decision_scheme_fields(body: &str, decision: &ReleaseDecision) -> Result<()> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).context("decoding release decision JSON")?;
+    let object = value
+        .as_object()
+        .context("release decision must be a JSON object")?;
+    match decision.format.as_str() {
+        DECISION_FORMAT => {
+            ensure!(
+                object.contains_key("scheme"),
+                "release decision portstamp-release-decision/2 requires a scheme field"
+            );
+            ensure!(
+                object.contains_key("acknowledged_scheme"),
+                "release decision portstamp-release-decision/2 requires an acknowledged_scheme field"
+            );
+        }
+        LEGACY_DECISION_FORMAT => {
+            ensure!(
+                !object.contains_key("scheme") && !object.contains_key("acknowledged_scheme"),
+                "legacy release decision portstamp-release-decision/1 cannot carry scheme fields"
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Validates the scheme and acknowledgement fields of a signed release decision against the
 /// destination's parsed scheme. Legacy /1 decisions remain readable and valid for OCI only; a /1
 /// decision never counts as a scheme acknowledgement for s3 or nfs and must be re-decided under /2.
@@ -797,6 +829,57 @@ mod tests {
         assert!(check_decision_scheme(&denied, "s3").is_err());
         denied.acknowledged_scheme = None;
         check_decision_scheme(&denied, "s3").expect("a denial needs no acknowledgement");
+    }
+
+    #[test]
+    fn decision_json_requires_explicit_scheme_fields_per_version() {
+        let oci = decision(DECISION_FORMAT, Some("oci"), None);
+        let body = serde_json::to_string(&oci).expect("decision body");
+        check_decision_scheme_fields(&body, &oci)
+            .expect("explicit null acknowledgement is present");
+        let mut value: serde_json::Value = serde_json::from_str(&body).expect("json");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("acknowledged_scheme");
+        let omitted_ack = serde_json::to_string(&value).expect("omitted ack body");
+        assert!(check_decision_scheme_fields(&omitted_ack, &oci).is_err());
+
+        let mut denied = decision(DECISION_FORMAT, Some("s3"), None);
+        denied.outcome = ReleaseOutcome::Denied;
+        let denied_body = serde_json::to_string(&denied).expect("denied body");
+        check_decision_scheme_fields(&denied_body, &denied)
+            .expect("denial with explicit null acknowledgement");
+        let mut value: serde_json::Value = serde_json::from_str(&denied_body).expect("json");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("acknowledged_scheme");
+        let omitted = serde_json::to_string(&value).expect("omitted denial ack");
+        assert!(check_decision_scheme_fields(&omitted, &denied).is_err());
+
+        let mut value: serde_json::Value = serde_json::from_str(&body).expect("json");
+        value.as_object_mut().expect("object").remove("scheme");
+        let omitted_scheme = serde_json::to_string(&value).expect("omitted scheme");
+        assert!(check_decision_scheme_fields(&omitted_scheme, &oci).is_err());
+
+        let legacy = decision(LEGACY_DECISION_FORMAT, None, None);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&legacy).expect("legacy body"))
+                .expect("json");
+        {
+            let object = value.as_object_mut().expect("object");
+            object.remove("scheme");
+            object.remove("acknowledged_scheme");
+        }
+        let legacy_body = serde_json::to_string(&value).expect("legacy body without fields");
+        check_decision_scheme_fields(&legacy_body, &legacy).expect("legacy fields absent");
+        value
+            .as_object_mut()
+            .expect("object")
+            .insert("scheme".into(), serde_json::Value::Null);
+        let legacy_with_scheme = serde_json::to_string(&value).expect("legacy with scheme");
+        assert!(check_decision_scheme_fields(&legacy_with_scheme, &legacy).is_err());
     }
 
     #[test]

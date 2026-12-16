@@ -395,9 +395,12 @@ def prove_capture_and_import(daemon):
         (decision_body(record, destination='s3://elsewhere'), 'destination'),
         (decision_body(record, scheme=OMIT), 'requires a scheme'),
         (decision_body(record, scheme='oci'), 'does not match'),
+        (decision_body(record, acknowledged_scheme=OMIT), 'requires an acknowledged_scheme field'),
         (decision_body(record, acknowledged_scheme=None), 'acknowledged_scheme'),
         (decision_body(record, acknowledged_scheme='oci'), 'acknowledged_scheme'),
         (decision_body(record, outcome='denied', acknowledged_scheme='s3'), 'denial'),
+        (decision_body(record, outcome='denied', acknowledged_scheme=OMIT),
+         'requires an acknowledged_scheme field'),
         (decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=OMIT,
                        acknowledged_scheme=OMIT), 'cannot acknowledge'),
     ):
@@ -596,6 +599,37 @@ def prove_worker_rechecks_scheme_acknowledgement(daemon):
           's3 decision even when it was inserted durably', flush=True)
 
 
+def prove_worker_requires_explicit_acknowledgement_field(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys, destinations=(OCI_DESTINATION,)))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    daemon.uploader.destination = OCI_DESTINATION
+    daemon.uploader.profile = 'lab-oci'
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job, destination=OCI_DESTINATION, profile='lab-oci')
+    request = record['request']
+    body = decision_body(record, acknowledged_scheme=OMIT)
+    signature = keys.sign(body)
+    daemon.close()
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        db.execute(
+            'INSERT INTO release_decisions (request_id, request_sha256, decision_bytes, '
+            'signature_hex, approver, key_sha256, imported_by_uid, imported_unix) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (request['id'], record['request_sha256'], body.decode(), signature.hex(),
+             APPROVER, request['approver_key_sha256'], os.geteuid(), int(time.time())))
+        db.execute("UPDATE release_attempts SET state = 'verifying', "
+                   "detail = 'decision recorded; release verification starts' "
+                   'WHERE request_id = ?', (request['id'],))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    refused_status = poll_state(daemon, job, {'refused'})
+    assert 'requires an acknowledged_scheme field' in refused_status['detail'], refused_status
+    assert capability(daemon, request['id']) is None
+    assert attempt(daemon, request['id'])[0] == 'refused'
+    print('PASS: the verification worker requires the explicit acknowledged_scheme key even for '
+          'OCI approval where null is allowed', flush=True)
+
+
 def prove_restart_reconciliation(daemon):
     keys = Keys(daemon.root)
     trust = str(trust_file(daemon.root, keys))
@@ -642,6 +676,8 @@ def prove_oci_default_and_legacy_decisions(daemon):
         decision_body(record, scheme='s3')), 'does not match')
     acked = decision_body(record, acknowledged_scheme='oci')
     refused(daemon, acked, keys.sign(acked), 'OCI release approval')
+    omitted = decision_body(record, acknowledged_scheme=OMIT)
+    refused(daemon, omitted, keys.sign(omitted), 'requires an acknowledged_scheme field')
     body = decision_body(record)
     imported = import_decision(daemon, body, keys.sign(body))['ReleaseRecord']
     assert imported['decision']['decision']['scheme'] == 'oci', imported
@@ -675,6 +711,8 @@ def prove_nfs_requires_acknowledgement(daemon):
     job = daemon.scan('oversized.bin')['job']
     record = capture_or_fail(daemon, job, destination=NFS_DESTINATION, profile='lab-nfs')
     assert record['request']['scheme'] == 'nfs', record['request']
+    omitted = decision_body(record, acknowledged_scheme=OMIT)
+    refused(daemon, omitted, keys.sign(omitted), 'requires an acknowledged_scheme field')
     missing = decision_body(record, acknowledged_scheme=None)
     refused(daemon, missing, keys.sign(missing), 'acknowledged_scheme nfs')
     wrong = decision_body(record, acknowledged_scheme='s3')
@@ -938,6 +976,7 @@ def main():
         prove_manifest_binding,
         prove_empty_digest,
         prove_worker_rechecks_scheme_acknowledgement,
+        prove_worker_requires_explicit_acknowledgement_field,
         prove_restart_reconciliation,
     ]
     for proof in proofs:

@@ -470,6 +470,7 @@ fn run(
         "release destination is no longer permitted by the release policy"
     );
     let request_scheme = request.recorded_scheme()?;
+    contract::check_decision_scheme_fields(&imported.signed_json, &imported.decision)?;
     contract::check_decision_scheme(&imported.decision, request_scheme)?;
     let at = contract::now()?;
     ensure!(

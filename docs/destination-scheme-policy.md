@@ -8,9 +8,11 @@ from each destination by the existing parser and must match the decision.
 
 ## Schema evolution
 
-The signed decision format is `portstamp-release-decision/2`. A `/2` decision has a required
-`scheme` field repeated from the request destination's parsed scheme, and an
-`acknowledged_scheme` field that is:
+The signed decision format is `portstamp-release-decision/2`. A `/2` decision requires both the
+`scheme` key (repeated from the request destination's parsed scheme) and the
+`acknowledged_scheme` key to be present in the signed JSON; omitting `acknowledged_scheme` is
+refused even where `null` is the only permitted value. The signer emits the key explicitly with
+value:
 
 - equal to `scheme` for an approved `s3` or `nfs` decision;
 - `null` for an approved `oci` decision;
@@ -25,9 +27,10 @@ Stored records keep their version:
   `nfs` request decided under `/1` is refused at import and again by the verification worker; it
   must be re-decided under `/2`.
 - A `/1` decision for an `oci` destination remains valid and can still be imported and verified.
-- A missing or mismatched `scheme` on a `/2` decision, a missing or wrong `acknowledged_scheme` on
-  an approved `s3`/`nfs` decision, a spurious acknowledgement on an `oci` approval or any denial,
-  and any unknown decision format are refused.
+- A missing or mismatched `scheme` key, a missing `acknowledged_scheme` key, a missing or wrong
+  `acknowledged_scheme` on an approved `s3`/`nfs` decision, a spurious acknowledgement on an
+  `oci` approval or any denial, and any unknown decision format are refused. Legacy `/1`
+  decisions carrying either scheme key are also refused.
 
 New capture records the parsed scheme in the request (`ReleaseRequest.scheme`, optional only so
 old stored requests still load). jobd computes it from the validated destination with the scheme
@@ -43,15 +46,18 @@ derived by `src/preflight.rs::validate_destination_syntax`: `oci://`/`oci+http:/
 
 The same rule is checked in three places:
 
-1. `src/bin/jobd/release_trust.rs::verify` validates the decision destination against the pinned
-   list and validates the `/2` scheme and acknowledgement fields.
-2. `src/bin/jobd/release.rs::check_decision` checks the imported decision against the stored
-   request's destination, recorded scheme and parsed scheme.
-3. `src/bin/jobd/release.rs::run` (the verification worker) rechecks the scheme and
-   acknowledgement before issuing any capability.
+1. `src/bin/jobd/release_trust.rs::verify` validates the signed JSON keys are present
+   (`check_decision_scheme_fields`), validates the destination against the pinned list, and
+   validates the `/2` scheme and acknowledgement fields.
+2. `src/bin/jobd/release.rs::check_decision` checks the imported, signature-verified and
+   presence-checked decision against the stored request's destination, recorded scheme and
+   parsed scheme.
+3. `src/bin/jobd/release.rs::run` (the verification worker) rechecks the stored signed JSON's
+   required keys and the scheme and acknowledgement before issuing any capability.
 
-Denial never requires or carries a scheme acknowledgement; it authorizes nothing and does not
-advance delivery.
+Denial never requires a typed approval acknowledgement; it authorizes nothing and does not
+advance delivery. Its `/2` decision still carries the required `acknowledged_scheme` key with a
+`null` value.
 
 ## Approver surface and durable record
 
@@ -62,9 +68,10 @@ advance delivery.
   `s3` or `nfs` on that screen before `y` signs; a wrong or missing scheme refuses locally and
   imports nothing. `Esc` returns to the reason screen. OCI approval needs no extra prompt. Denial
   needs no acknowledgement.
-- The signed decision bytes carry `scheme` and `acknowledged_scheme`. They are stored in the
-  existing `release_decisions` row and exported in the receipt's `release.scheme` and, when
-  present, `release.acknowledged_scheme`. No new mutable ledger table is added.
+- The signed decision bytes carry the required `scheme` key and `acknowledged_scheme` key
+  (`null` for OCI approval and denial). They are stored in the existing `release_decisions` row;
+  the receipt carries `release.scheme` and, when `acknowledged_scheme` is non-null,
+  `release.acknowledged_scheme`. No new mutable ledger table is added.
 
 ## Evidence
 
@@ -72,15 +79,20 @@ Automated and CI-run:
 
 - `tests/release.py` (CI runs it without `--roles`):
   - OCI capture records `scheme: oci`; `/2` approval succeeds without acknowledgement; a `/2`
-    OCI approval carrying `acknowledged_scheme` is refused; a `/2` decision missing or mixing up
-    `scheme` is refused; OCI receipt names the scheme and omits acknowledgement.
+    OCI approval carrying `acknowledged_scheme` or omitting the key is refused; a `/2` decision
+    missing or mixing up `scheme` is refused; OCI receipt names the scheme and omits
+    acknowledgement.
   - A stored `/1` decision with no scheme fields is accepted for OCI; a `/1` S3 decision is refused
     at import and by the worker even when inserted durably; a `/1` denial or decision carrying
     scheme fields is refused.
-  - NFS approval without `acknowledged_scheme: nfs` or with another scheme is refused; a matching
-    NFS decision issues and its receipt carries `scheme: nfs` and `acknowledged_scheme: nfs`.
-  - S3 approval requires `acknowledged_scheme: s3`; missing, wrong, mismatched or spurious values
-    are refused; a matching decision issues and its receipt carries both fields.
+  - NFS approval without `acknowledged_scheme: nfs`, with the key omitted, or with another scheme
+    is refused; a matching NFS decision issues and its receipt carries `scheme: nfs` and
+    `acknowledged_scheme: nfs`.
+  - S3 approval requires `acknowledged_scheme: s3`; missing key, null, wrong, mismatched,
+    spurious, denied-without-key and `/1` decisions are refused; a matching decision issues and
+    its receipt carries both fields.
+  - The verification worker refuses a durably inserted `/2` OCI decision whose
+    `acknowledged_scheme` key is omitted, proving the explicit presence check runs there too.
 - `tests/approval.py` (CI runs the console proof): drives the real release approver TUI in an
   80x24 tmux pane against a protocol-faithful peer. It proves the queue and review screens show
   the scheme beside the destination; `y` without typing `s3` is refused locally; typing `oci` and
@@ -91,9 +103,10 @@ Automated and CI-run:
   `acknowledged_scheme: null`, and denial has no typed prompt and signs `acknowledged_scheme:
   null` (with `n` still returning to the reason screen).
 - Unit tests in `src/release.rs`: `/2` OCI acceptance, `/2` S3/NFS acknowledgement required,
-  wrong/missing/mismatched scheme and acknowledgement, `oci` spurious ack, denial with ack, `/1`
-  OCI acceptance, `/1` S3/NFS refusal, `/1` scheme fields refusal, and legacy request scheme
-  derivation; `src/bin/jobd/release.rs` covers decision binding.
+  wrong/missing/mismatched scheme and acknowledgement, omitted `scheme`/`acknowledged_scheme`
+  JSON keys refused, legacy `/1` fields absent required and rejected when present, `oci`
+  spurious ack, denial with ack, `/1` OCI acceptance, `/1` S3/NFS refusal, and legacy request
+  scheme derivation; `src/bin/jobd/release.rs` covers decision binding.
 
 Operator/verify-run, not a CI gate: `tests/release.py --roles` proves the two-account path
 (operator captures/preflights, approver queue shows `scheme: s3`, approver imports `/2`). CI runs

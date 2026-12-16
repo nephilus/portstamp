@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 
 use portstamp::release::{
     MAX_DECISION_BYTES, MAX_DESTINATION_BYTES, MAX_JUSTIFICATION_BYTES, ReleaseDecision,
-    ReleaseTrustFile, bounded, check_decision_scheme, is_lower_hex,
+    ReleaseTrustFile, bounded, check_decision_scheme, check_decision_scheme_fields, is_lower_hex,
 };
 
 /// The trust file is one small JSON object; anything larger is refused unread.
@@ -156,6 +156,7 @@ impl ReleaseTrust {
         );
         let decision: ReleaseDecision =
             serde_json::from_str(body).context("decoding signed release decision")?;
+        check_decision_scheme_fields(body, &decision)?;
         self.check(&decision)?;
         Ok(decision)
     }

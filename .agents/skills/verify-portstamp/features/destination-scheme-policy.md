@@ -9,7 +9,7 @@ for OCI but never count as an S3/NFS acknowledgement.
 
 ## Sub-features
 
-- `scheme-request` records jobd's parsed `scheme` in the captured request digest; `/2` decisions repeat it and must match.
+- `scheme-request` records jobd's parsed `scheme` in the captured request digest; `/2` decisions must carry both `scheme` and `acknowledged_scheme` keys (omitting `acknowledged_scheme` is refused even for `null` values).
 - `scheme-display` shows `scheme <scheme>` beside the destination in the release queue and `destination: <dest> / scheme: <scheme>` on review and confirmation.
 - `scheme-ack-s3nfs` requires typing the exact `s3` or `nfs` on the confirmation screen before `y` signs an approval; wrong or missing typing refuses locally and imports nothing.
 - `scheme-oci-denial` needs no typed acknowledgement for OCI approval or any denial, and rejects a spurious `acknowledged_scheme`.
@@ -78,6 +78,8 @@ Preconditions:
   typed character for `nfs`, not a cancel key.
 - A `/1` decision never counts as an S3/NFS acknowledgement. If an old pending S3/NFS request is
   decided under `/1`, import and verification refuse it; re-decide it under `/2`.
+- A `/2` decision must include the `acknowledged_scheme` JSON key (`null` for OCI approval or
+  denial); omitting it is refused at import and by the worker.
 - In single-account mode the release approver queue filters out requests captured by the same
   UID; use the two-account setup for real queue interactions, while `tests/approval.py` uses a
   protocol-faithful peer for the console proof.
