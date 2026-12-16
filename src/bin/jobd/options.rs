@@ -11,6 +11,10 @@ pub const DEFAULT_WORKER_TIMEOUT_SECS: u64 = 300;
 /// one isolated scanner process, so this bounds the job's RAM and scratch use.
 pub const DEFAULT_SCAN_WORKERS: u32 = 2;
 pub const MAX_SCAN_WORKERS: u32 = 4;
+/// Jobd's default job-wide expanded derived-byte allowance: 12 GiB for bulk deployments.
+/// This is the jobd policy option default, not `ExtractLimits::default()`, whose 512 MiB value
+/// remains the shared library fallback used by non-policy records.
+pub const DEFAULT_EXPANDED_LIMIT: u64 = 12 * 1024 * 1024 * 1024;
 const MAX_CHUNK_OVERLAP: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -79,7 +83,10 @@ pub struct Options {
     pub chunk_size: Option<u64>,
     #[arg(long, value_name = "BYTES", default_value_t = 4096)]
     pub chunk_overlap: u64,
-    #[arg(long, value_name = "BYTES", default_value_t = ExtractLimits::default().bytes)]
+    /// Job-wide total extracted derived bytes across all archives in one job (default 12 GiB).
+    /// Operator-overridable; raising it raises the job-boundary capacity reserve by the same
+    /// amount.
+    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_EXPANDED_LIMIT)]
     pub expanded_limit: u64,
     #[arg(long, value_name = "COUNT", default_value_t = ExtractLimits::default().files)]
     pub file_limit: u32,
@@ -634,6 +641,18 @@ mod tests {
         if euid != 0 && euid != 2000 {
             assert!(pair(euid, 3000).is_err(), "service account accepted");
         }
+    }
+
+    #[test]
+    fn jobd_expanded_limit_defaults_to_twelve_gib_and_is_overridable() {
+        let config = parse_backend(&[]).expect("default options");
+        assert_eq!(DEFAULT_EXPANDED_LIMIT, 12 * 1024 * 1024 * 1024);
+        assert_eq!(config.limits.bytes, DEFAULT_EXPANDED_LIMIT);
+        assert_eq!(ExtractLimits::default().bytes, 512 * 1024 * 1024);
+        assert_eq!(crate::intake::non_original_reserve(&config), 13_019_119_616);
+        let overridden =
+            parse_backend(&["--expanded-limit", "11000000000"]).expect("operator override");
+        assert_eq!(overridden.limits.bytes, 11_000_000_000);
     }
 
     #[test]

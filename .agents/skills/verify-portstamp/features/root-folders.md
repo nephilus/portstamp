@@ -88,8 +88,9 @@ Preconditions:
 - Root-folder mode selects folders, not files. Child order is the sorted folder order, not the
   order tokens were selected in.
 - The capacity formula is strict: free space equal to the requirement is refused. The existing
-  `expanded_limit` is part of the requirement; tests use a huge `--expanded-limit` to force a
-  hold on a roomy test filesystem.
+  `expanded_limit` is part of the requirement; the jobd default is 12 GiB (operator-overridable),
+  and the verify launchers and tests pass an explicit value, including a huge `--expanded-limit`
+  to force a hold on a roomy test filesystem.
 - A held job has no custody job directory and no worker, and is never skipped or retried
   automatically, including after restart. `t` re-checks the formula; only `c`/`Cancel` or a later
   passing retry moves the run.
