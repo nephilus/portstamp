@@ -55,6 +55,12 @@ pub fn start_run(engine: &mut Engine, peer_uid: u32, folders: &[FolderSelection]
 /// waiver-resolved child is a terminal outcome and advances without delivery; a reported child
 /// with a pending approval request waits.
 pub fn advance(engine: &mut Engine) -> Result<()> {
+    if engine.active.is_some() {
+        // A worker can record its job's terminal ledger state before it finishes the open media
+        // grant release and marks its control done. Nothing may start the next child until this
+        // engine has reaped that worker and cleared `active`.
+        return Ok(());
+    }
     let Some(run) = engine.ledger.active_root_run()? else {
         return Ok(());
     };
@@ -71,9 +77,8 @@ pub fn advance(engine: &mut Engine) -> Result<()> {
                 }
                 return start_pending(engine, &run, &child);
             }
-            "waiting" => return Ok(()),
-            "delivered" | "denied" | "waived_approved" | "waived_denied" | "failed"
-            | "cancelled" => continue,
+            "delivered" | "denied" | "refused" | "expired" | "waived_approved"
+            | "waived_denied" | "failed" | "cancelled" => continue,
             "capacity_held" | "active" => {
                 let Some(job) = child.job else {
                     return Ok(());
@@ -175,16 +180,37 @@ pub fn advance(engine: &mut Engine) -> Result<()> {
                                 )?;
                                 continue;
                             }
-                            if record.status.state == portstamp::release::ReleaseState::Denied {
-                                let detail = format!(
-                                    "release request {} was denied by the approver",
-                                    record.request.id
-                                );
+                            use portstamp::release::ReleaseState;
+                            let terminal_release = match record.status.state {
+                                ReleaseState::Denied => Some((
+                                    "denied",
+                                    format!(
+                                        "release request {} was denied by the approver",
+                                        record.request.id
+                                    ),
+                                )),
+                                ReleaseState::Refused => Some((
+                                    "refused",
+                                    format!(
+                                        "release request {} was refused: {}",
+                                        record.request.id, record.status.detail
+                                    ),
+                                )),
+                                ReleaseState::Expired => Some((
+                                    "expired",
+                                    format!(
+                                        "release request {} expired before delivery",
+                                        record.request.id
+                                    ),
+                                )),
+                                _ => None,
+                            };
+                            if let Some((outcome, detail)) = terminal_release {
                                 engine.ledger.update_root_child(
                                     run.id,
                                     child.seq,
                                     Some(job),
-                                    "denied",
+                                    outcome,
                                     &detail,
                                 )?;
                                 continue;
@@ -228,6 +254,10 @@ fn start_pending(
     run: &ledger::RootRun,
     child: &ledger::RootChild,
 ) -> Result<()> {
+    ensure!(
+        engine.active.is_none(),
+        "a job is already active; refusing to start the next root child"
+    );
     let files: Vec<SelectedFile> =
         serde_json::from_str(&child.files).context("stored child file list is invalid")?;
     let job_files: Vec<JobFile> = files
@@ -279,6 +309,7 @@ fn start_pending(
 }
 
 fn spawn_worker(engine: &mut Engine, job: i64) -> Result<()> {
+    ensure!(engine.active.is_none(), "a job is already active");
     let worker_custody = Custody::reopen(&engine.config)?;
     let worker_ledger = Ledger::open(&worker_custody.ledger_path(&engine.config))?;
     engine.active = Some(Worker::spawn(

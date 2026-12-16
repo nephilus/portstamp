@@ -3,7 +3,9 @@
 `portstamp-jobd --intake-mode root-folders` treats each selected first-level subfolder under the
 intake root as one child job in a durable root run, and each child job as one delivery milestone.
 The run starts the next child only after the current child's delivery receipt is recorded, its
-release is denied, or its waiver is resolved without delivery. Before bytes move at each child
+release is denied, refused or expires before delivery, or its waiver is resolved without delivery,
+and only after the engine has reaped the previous worker (so a worker still releasing an open media
+grant blocks advancement). Before bytes move at each child
 boundary (and at a flat-intake `Start`), admission requires free space strictly greater than
 `original_size + expanded_limit + audit_reserve + margin`, where `audit_reserve` is the existing
 64 MiB headroom and `margin` is one scan-scratch chunk (`chunk_size`, default
@@ -13,12 +15,12 @@ reason; it stops the run until the operator retries it after freeing space or ca
 ## Sub-features
 
 - `root-list` lists selected first-level folders in sorted order with their combined bytes; `Intake` reports `root_folders: true`.
-- `root-loose-file` refuses jobd startup if the intake root contains a loose first-level file or non-directory instead of skipping it.
+- `root-loose-file` refuses jobd startup if the intake root contains a loose first-level file or non-directory instead of skipping it; an empty first-level folder (including hidden-only contents) also refuses startup.
 - `root-review` reviews selected folders and starts the root run only after explicit confirmation.
 - `root-capacity-hold` records a durable `capacity_held` job with the formula values and stops the run before staging any bytes.
 - `root-retry` rechecks the same strict formula on operator Retry; it stays held if insufficient and starts staging only when it passes.
 - `root-cancel` cancels a held or active child; cancelling a held child closes it and lets the run advance.
-- `root-advance` advances after a child's delivery receipt is recorded, a release is denied, or a waiver is resolved (recording `delivered`, `denied`, `waived_approved` or `waived_denied`).
+- `root-advance` advances after a child's delivery receipt is recorded, a release is denied/refused/expired, or a waiver is resolved (recording `delivered`, `denied`, `refused`, `expired`, `waived_approved` or `waived_denied`).
 - `root-delivery-cleanup` deletes only the delivered job's expanded derived output files, records `derived_cleanups`, keeps originals and derived hashes/ancestry in ledger and receipt, and shows `deleted_after_delivery` on a later receipt export.
 - `root-restart` keeps the durable run and held child across a jobd restart; restart does not auto-retry a held child.
 
@@ -65,14 +67,17 @@ Preconditions:
   job (job 2). Teardown with the printed command.
 - **Proof commands.** Run `python3 -B tests/root.py` (CI runs the whole file) and observe the
   PASS lines for loose-file refusal, the flat strict formula, capacity hold/retry/cancel,
-  restart-without-auto-retry, denied-release advance and waiver-resolved advance; run
+  restart-without-auto-retry, denied/refused/expired-release advance, active-worker release
+  blocking, and waiver-resolved advance; run
   `python3 -B tests/oci.py --only prove_root_run_delivery_cleanup` and observe the PASS line for
   delivered cleanup plus ledger and receipt `deleted_after_delivery` evidence.
 
 ## Gotchas
 
 - First-level loose files, symlinks and other non-directories refuse root-folder startup; hidden
-  dotfiles are ignored like flat intake.
+  dotfiles are ignored like flat intake. A first-level folder with no regular files refuses
+  startup; inside a child folder nested symlinks, special files and unreadable entries are
+  skipped like flat intake.
 - Root-folder mode selects folders, not files. Child order is the sorted folder order, not the
   order tokens were selected in.
 - The capacity formula is strict: free space equal to the requirement is refused. The existing
@@ -81,8 +86,11 @@ Preconditions:
 - A held job has no custody job directory and no worker, and is never skipped or retried
   automatically, including after restart. `t` re-checks the formula; only `c`/`Cancel` or a later
   passing retry moves the run.
-- A reported child waiting for a release decision or waiver decision is not terminal; denial and
-  waiver resolution advance without delivery and record which outcome. Completed delivery deletes
-  only that job's expanded output, never originals or another job's tree.
+- A reported child waiting for a pending/verifying release, a retryable failed delivery, or a
+  waiver decision is not terminal; denial, refusal, expiry and waiver resolution advance without
+  delivery and record which outcome. The next child starts only after the engine reaps the
+  previous worker. Completed delivery deletes only that job's expanded output (and startup once
+  cleans previously delivered flat jobs lacking a cleanup row), never originals or another job's
+  tree.
 - The active screen prints the detail on one 80-column line and truncates it; the full formula
   values are in the job's `Status` reply and ledger row.

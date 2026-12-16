@@ -220,19 +220,26 @@ With `portstamp-jobd --intake-mode root-folders`, the intake root is a container
 subfolders instead of flat files. Each selected first-level subfolder becomes one child job and
 one delivery milestone in a durable root run; a loose first-level file, symlink or other
 non-directory makes jobd refuse startup rather than skipping it, and hidden dotfiles are ignored
-as in flat intake. Folders are ordered by sorted folder name, independent of token selection
-order. The operator console lists folders, reviews them (`review root folders`), asks
+as in flat intake. A first-level folder whose contents are empty, hidden-only, or only nested
+non-regular entries contains no regular files and also makes jobd refuse startup; inside a child
+folder, nested symlinks, special files and unreadable entries are skipped by the recursive
+collector just as in flat intake. Folders are ordered by sorted folder name, independent of token
+selection order. The operator console lists folders, reviews them (`review root folders`), asks
 `Start the root run for the selected folders? y/n`, and opens the first child on the active
 screen; `h` history follows the run as each child starts.
 
 Child sequencing is durable in the additive `root_runs` and `root_children` tables. A child is
-finished and the run advances on the next reaping pass after its delivery receipt is recorded;
-a child whose release request is denied, or that is resolved by an approved or denied waiver
-without delivery, is also terminal and the run advances, recording `delivered`, `denied`,
-`waived_approved`, `waived_denied`, `failed` or `cancelled` for that child. A reported child
-waiting for a release or waiver decision waits. A capacity hold is the only stop; there is no
-skip-to-next, forecasting or automatic retry. A child that reaches a terminal outcome has its
-own job state; the run completes when no child remains nonterminal.
+finished and the run advances only on a reaping pass after the engine has observed the previous
+worker's control done; a worker that records a terminal job state while still holding an open
+media grant release keeps the next child from starting until the engine reaps it. A child whose
+release request is denied, refused or expires before delivery, or that is resolved by an
+approved or denied waiver without delivery, is also terminal and the run advances, recording
+`delivered`, `denied`, `refused`, `expired`, `waived_approved`, `waived_denied`, `failed` or
+`cancelled` for that child. A reported child waits only while its release request is pending,
+verifying, issued with a retryable failed delivery, or awaiting a waiver decision. A capacity
+hold is the only stop; there is no skip-to-next, forecasting or automatic retry. A child that
+reaches a terminal outcome has its own job state; the run completes when no child remains
+nonterminal.
 
 The job-boundary capacity gate uses one strict formula for both root child boundaries and the
 existing flat-intake `Start`: free space must be **strictly greater than**
@@ -262,7 +269,10 @@ this applies to each delivered root child and to a delivered flat-intake job. Th
 file count, bytes, `manifest_sha256` over the compact frozen manifest, detail, deletion time). A
 later receipt export for that job reports `derived.status = "deleted_after_delivery"` with the
 frozen files, manifest digest and deletion time, while its objects and originals are unchanged.
-Intermediates are not compressed, and no other job's expanded tree is deleted.
+Intermediates are not compressed, and no other job's expanded tree is deleted. On the first
+start after upgrading to this version, the startup cleanup pass applies the same deletion to any
+previously delivered flat-intake job that has no `derived_cleanups` row, so expanded outputs from
+jobs delivered under an earlier version are deleted once on upgrade.
 
 Evidence (CI-run unless noted): `tests/root.py` runs the real jobd on root-folder fixtures and
 proves that a loose first-level file refuses startup (`prove_loose_file_refused`); flat `Start`
@@ -276,8 +286,13 @@ no automatic retry and an operator Retry moves it once the formula passes
 was already cancelled in a simulated split commit, advances the run, and a fresh held Cancel
 updates both rows atomically (`prove_cancel_split_state_reconciled`); a denied release advances
 the run to the next child, records `denied`, and completes with no delivery or capability
-(`prove_release_denied_advances`); and an approved or denied waiver advances without delivery,
-recording `waived_approved` then `waived_denied` (`prove_waiver_resolved_advances`).
+(`prove_release_denied_advances`); a refused release verification and an expired capability both
+advance to the next child and record `refused` or `expired` without delivery
+(`prove_release_refused_advances`, `prove_release_expired_advances`); an approved or denied
+waiver advances without delivery, recording `waived_approved` then `waived_denied`
+(`prove_waiver_resolved_advances`); and a worker blocked releasing an open media grant keeps the
+next child from starting until the engine reaps it, after which cancellation advances the run
+(`prove_active_worker_blocks_advance`).
 `tests/oci.py` (`prove_flat_delivery_cleanup` and `prove_root_run_delivery_cleanup`) runs the
 real jobd, uploader and mock OCI registry and proves that delivering a flat job or the first root
 child deletes that job's expanded output tree, records the `derived_cleanups` row with the frozen
@@ -285,7 +300,8 @@ manifest digest (`run` NULL for flat, the run id for a root child), keeps
 originals/frozen manifest/object rows, exports a later receipt with `deleted_after_delivery` and
 unchanged objects/originals, and leaves the next child's output tree intact after it starts; the
 root proof also shows no cleanup row exists for the undelivered child. `src/bin/jobd/intake.rs` unit tests cover strict equality refused,
-formula saturation, root intake loose-file refusal and recursive child file collection, and
+formula saturation, root intake loose-file and loose-symlink refusal, recursive child file
+collection that skips nested symlinks, and empty-folder refusal, and
 `src/bin/jobd/ledger.rs` proves root-child cancellation rolls back on a mismatched child link
 and commits the job and child rows together on the valid link. The verify-portstamp
 `root-folders` feature recipe covers the operator TUI screens as an operator/verify-run check,

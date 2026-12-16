@@ -460,10 +460,21 @@ mod tests {
             "{error}"
         );
         std::fs::remove_file(root.path().join("loose.txt")).unwrap();
+        std::os::unix::fs::symlink("/", root.path().join("loose-link")).unwrap();
+        let error = match Intake::scan(root.path(), owner, IntakeMode::RootFolders) {
+            Ok(_) => panic!("loose root symlink admitted"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("loose entry loose-link"),
+            "{error}"
+        );
+        std::fs::remove_file(root.path().join("loose-link")).unwrap();
         std::fs::create_dir(root.path().join("alpha")).unwrap();
         std::fs::create_dir(root.path().join("alpha/sub")).unwrap();
         std::fs::write(root.path().join("alpha/a.txt"), b"aaa").unwrap();
         std::fs::write(root.path().join("alpha/sub/b.txt"), b"bb").unwrap();
+        std::os::unix::fs::symlink("a.txt", root.path().join("alpha/sub/link.txt")).unwrap();
         let intake = Intake::scan(root.path(), owner, IntakeMode::RootFolders).unwrap();
         let (page, _) = intake.page(0);
         assert_eq!(page.len(), 1);
@@ -472,5 +483,17 @@ mod tests {
         assert_eq!(folders[0].bytes, 5);
         let names: Vec<&str> = folders[0].files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["alpha/a.txt", "alpha/sub/b.txt"]);
+        std::fs::create_dir(root.path().join("empty")).unwrap();
+        std::fs::write(root.path().join("empty/.hidden"), b"hidden").unwrap();
+        let error = match Intake::scan(root.path(), owner, IntakeMode::RootFolders) {
+            Ok(_) => panic!("empty root folder admitted"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("child folder empty contains no regular files"),
+            "{error}"
+        );
     }
 }

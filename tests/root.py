@@ -11,9 +11,15 @@ PORTSTAMP_LIB_DIR and PORTSTAMP_CLAMD set for the pinned tools.
 """
 
 from pathlib import Path
+import json
+import os
+import socket
 import sqlite3
+import struct
 import sys
 import tempfile
+import threading
+import time
 
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT / 'tests'))
@@ -401,6 +407,221 @@ def prove_waiver_resolved_advances():
           'waived_approved versus waived_denied', flush=True)
 
 
+class BlockingMediaBroker:
+    """A minimal mediad socket that accepts Release and holds the reply until unblocked."""
+
+    def __init__(self, root):
+        self.directory = root / 'broker'
+        self.directory.mkdir()
+        os.chmod(self.directory, 0o2750)
+        self.socket_path = self.directory / 'mediad.sock'
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(self.socket_path))
+        self.listener.listen(4)
+        self.seen = threading.Event()
+        self.unblock = threading.Event()
+        self.requests = []
+        self.closed = False
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.closed:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            with connection:
+                try:
+                    length = struct.unpack('>I', exact(connection, 4))[0]
+                    frame = json.loads(exact(connection, length))
+                    self.requests.append(frame)
+                    self.seen.set()
+                    self.unblock.wait(30)
+                    body = json.dumps({
+                        'version': 1,
+                        'payload': {'Released': None},
+                    }, separators=(',', ':')).encode()
+                    connection.sendall(struct.pack('>I', len(body)) + body)
+                except (EOFError, OSError, ValueError):
+                    pass
+
+    def close(self):
+        self.closed = True
+        self.unblock.set()
+        try:
+            self.listener.close()
+        except OSError:
+            pass
+        try:
+            self.socket_path.unlink()
+        except OSError:
+            pass
+
+
+def exact(connection, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            raise EOFError('short media broker frame')
+        data.extend(chunk)
+    return bytes(data)
+
+
+def prove_active_worker_blocks_advance():
+    with tempfile.TemporaryDirectory(prefix='pstamp-root-race-') as temp:
+        root = Path(temp)
+        broker = BlockingMediaBroker(root)
+        daemon = Daemon(root)
+        try:
+            pipeline.replace_intake(daemon, {
+                'alpha': [('alpha.bin', b'x' * (16 * 1024 * 1024))],
+                'beta': [('notes.txt', b'beta child\n')],
+            })
+            daemon.start('--intake-mode', 'root-folders',
+                         '--mediad-socket', str(broker.socket_path), definitions_age=3600)
+            first, _ = start_root(daemon)
+            grant_id = 'a' * 64
+            with sqlite3.connect(root / 'state' / 'ledger.sqlite3') as db:
+                db.execute(
+                    "INSERT INTO device_grants "
+                    "(id, job, request_id, state, detail, started_unix) "
+                    "VALUES (?, ?, 'req-fixture', 'mounted', 'fixture open grant', ?)",
+                    (grant_id, first, int(time.time())),
+                )
+            assert daemon.call('Cancel', job=first) == 'Cancelled'
+            assert broker.seen.wait(10), 'the job worker never attempted the media grant release'
+            assert any(
+                isinstance(frame.get('payload'), dict)
+                and frame['payload'].get('Release', {}).get('grant_id') == grant_id
+                for frame in broker.requests
+            ), broker.requests
+            for _ in range(10):
+                status = refresh(daemon, first)
+                rows = root_children(daemon)
+                assert status['processing'] == 'cancelled', status
+                assert rows[0]['job'] == first and rows[1]['job'] is None, rows
+                time.sleep(0.05)
+            assert ledger_rows(daemon, 'SELECT COUNT(*) AS n FROM jobs')[0]['n'] == 1
+
+            broker.unblock.set()
+
+            def advanced():
+                refresh(daemon, first)
+                current = root_children(daemon)
+                if current[1]['job'] is not None:
+                    return current
+                return None
+
+            rows = poll(advanced, timeout=10)
+            assert rows[0]['outcome'] == 'cancelled', rows
+            second = rows[1]['job']
+            assert second is not None and rows[1]['outcome'] == 'active', rows
+            assert daemon.finish(second)['processing'] == 'reported'
+        finally:
+            daemon.close()
+            broker.close()
+    print('PASS: a worker blocked releasing an open media grant keeps the next root child from '
+          'starting until the engine reaps it', flush=True)
+
+
+def prove_release_refused_advances():
+    with tempfile.TemporaryDirectory(prefix='pstamp-root-refused-') as temp:
+        root = Path(temp)
+        uploader = release.FakeUploader(root)
+        daemon = release.ReleaseDaemon(root, uploader)
+        keys = release.Keys(root)
+        try:
+            pipeline.replace_intake(daemon, {
+                'alpha': [('notes.txt', b'alpha child\n')],
+                'beta': [('notes.txt', b'beta child\n')],
+            })
+            trust = release.trust_file(root, keys)
+            daemon.start('--intake-mode', 'root-folders', '--release-trust', str(trust),
+                         definitions_age=release.DEFINITIONS_MAX_AGE)
+            first, _ = start_root(daemon)
+            assert daemon.finish(first)['processing'] == 'reported'
+            record = release.capture_or_fail(daemon, first)
+            original = root / 'state' / 'jobs' / str(first) / 'original' / '0000'
+            changed = bytearray(original.read_bytes())
+            changed[0] ^= 0xFF
+            original.write_bytes(bytes(changed))
+            body = release.decision_body(record)
+            reply = release.import_decision(daemon, body, keys.sign(body))
+            assert 'Error' not in reply, reply
+            refused_status = release.poll_state(daemon, first, {'refused'})
+            assert refused_status['state'] == 'refused', refused_status
+
+            def advanced():
+                refresh(daemon, first)
+                current = root_children(daemon)
+                if current[0]['outcome'] == 'refused' and current[1]['job'] is not None:
+                    return current
+                return None
+
+            rows = poll(advanced, timeout=10)
+            assert rows[0]['folder'] == 'alpha' and 'refused' in rows[0]['detail'], rows
+            second = rows[1]['job']
+            assert rows[1]['folder'] == 'beta' and second != first, rows
+            assert daemon.finish(second)['processing'] == 'reported'
+            assert ledger_rows(daemon, 'SELECT COUNT(*) AS n FROM release_deliveries')[0]['n'] == 0
+        finally:
+            daemon.close()
+            uploader.close()
+    print('PASS: a refused release is a terminal child outcome and advances the root run to the '
+          'next child without delivery', flush=True)
+
+
+def prove_release_expired_advances():
+    with tempfile.TemporaryDirectory(prefix='pstamp-root-expired-') as temp:
+        root = Path(temp)
+        uploader = release.FakeUploader(root)
+        daemon = release.ReleaseDaemon(root, uploader)
+        keys = release.Keys(root)
+        try:
+            pipeline.replace_intake(daemon, {
+                'alpha': [('notes.txt', b'alpha child\n')],
+                'beta': [('notes.txt', b'beta child\n')],
+            })
+            trust = release.trust_file(root, keys)
+            daemon.start('--intake-mode', 'root-folders', '--release-trust', str(trust),
+                         definitions_age=release.DEFINITIONS_MAX_AGE)
+            first, _ = start_root(daemon)
+            assert daemon.finish(first)['processing'] == 'reported'
+            record = release.capture_or_fail(daemon, first)
+            body = release.decision_body(record)
+            reply = release.import_decision(daemon, body, keys.sign(body))
+            assert 'Error' not in reply, reply
+            release.poll_state(daemon, first, {'issued'})
+            with sqlite3.connect(root / 'state' / 'ledger.sqlite3') as db:
+                db.execute(
+                    'UPDATE release_capabilities SET expires_unix = ? WHERE request_id = ?',
+                    (int(time.time()) - 1, record['request']['id']),
+                )
+            expired_status = release.status(daemon, first)
+            assert expired_status['state'] == 'expired', expired_status
+
+            def advanced():
+                refresh(daemon, first)
+                current = root_children(daemon)
+                if current[0]['outcome'] == 'expired' and current[1]['job'] is not None:
+                    return current
+                return None
+
+            rows = poll(advanced, timeout=10)
+            assert rows[0]['folder'] == 'alpha' and 'expired' in rows[0]['detail'], rows
+            second = rows[1]['job']
+            assert rows[1]['folder'] == 'beta' and second != first, rows
+            assert daemon.finish(second)['processing'] == 'reported'
+            assert ledger_rows(daemon, 'SELECT COUNT(*) AS n FROM release_deliveries')[0]['n'] == 0
+        finally:
+            daemon.close()
+            uploader.close()
+    print('PASS: an expired release is a terminal child outcome and advances the root run to the '
+          'next child without delivery', flush=True)
+
+
 def main():
     proofs = [
         prove_loose_file_refused,
@@ -409,7 +630,10 @@ def main():
         prove_capacity_retry_after_restart,
         prove_cancel_split_state_reconciled,
         prove_release_denied_advances,
+        prove_release_refused_advances,
+        prove_release_expired_advances,
         prove_waiver_resolved_advances,
+        prove_active_worker_blocks_advance,
     ]
     only = set()
     if '--only' in sys.argv:
