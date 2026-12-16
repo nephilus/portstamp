@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const REQUEST_FORMAT: &str = "portstamp-release-request/1";
-pub const DECISION_FORMAT: &str = "portstamp-release-decision/1";
+pub const DECISION_FORMAT: &str = "portstamp-release-decision/2";
+pub const LEGACY_DECISION_FORMAT: &str = "portstamp-release-decision/1";
 pub const MANIFEST_FORMAT: &str = "portstamp-release-manifest/1";
 pub const SCAN_FORMAT: &str = "portstamp-release-scan-record/1";
 pub const MAX_DECISION_BYTES: usize = 8192;
@@ -123,6 +124,11 @@ pub struct ReleaseRequest {
     pub coverage: crate::protocol::Coverage,
     pub disposition: crate::protocol::Disposition,
     pub scan_decision: String,
+    /// The scheme jobd derived from the destination when it captured this request. Optional so
+    /// stored portstamp-release-request/1 records written before the field remain readable; new
+    /// capture always records it, and the operator never supplies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
     pub input: ReleaseInput,
     /// The passing, fresh connection preflight this request was captured under. Present on every
     /// request captured since the preflight existed; optional so records written before it still
@@ -132,6 +138,27 @@ pub struct ReleaseRequest {
 }
 
 impl ReleaseRequest {
+    /// The destination's parsed scheme, checking the recorded request and preflight scheme when
+    /// present. Legacy stored requests without a recorded scheme remain valid and readable; the
+    /// policy decision check derives the scheme from their destination.
+    pub fn recorded_scheme(&self) -> Result<&'static str> {
+        let scheme = crate::preflight::scheme_of(&self.input.destination)?;
+        if let Some(recorded) = &self.scheme {
+            ensure!(
+                recorded == scheme,
+                "release request scheme {recorded} does not match its destination scheme {scheme}"
+            );
+        }
+        if let Some(preflight) = &self.preflight {
+            ensure!(
+                preflight.scheme == scheme,
+                "release preflight scheme {} does not match its destination scheme {scheme}",
+                preflight.scheme
+            );
+        }
+        Ok(scheme)
+    }
+
     /// Whether this request carries a preflight the approver queue may present: present, bound to
     /// the same destination, and still inside its lifetime. This governs queue admission only;
     /// delivery keeps the profile match below and does not re-check the preflight lifetime.
@@ -197,9 +224,76 @@ pub struct ReleaseDecision {
     pub outcome: ReleaseOutcome,
     /// Repeated from the request so the signature covers the exact egress target.
     pub destination: String,
+    /// Required in portstamp-release-decision/2, repeated from the request destination's parsed
+    /// scheme. Optional in the type so stored /1 decisions remain readable.
+    #[serde(default)]
+    pub scheme: Option<String>,
+    /// Required on an approved s3 or nfs decision in portstamp-release-decision/2 and equal to
+    /// `scheme`; null on OCI approvals and denials and absent in stored /1 decisions.
+    #[serde(default)]
+    pub acknowledged_scheme: Option<String>,
     pub justification: String,
     pub issued_unix: u64,
     pub expires_unix: u64,
+}
+
+/// Whether this destination scheme requires an explicit approver acknowledgement for approval.
+pub fn scheme_requires_acknowledgement(scheme: &str) -> bool {
+    matches!(scheme, "s3" | "nfs")
+}
+
+/// Validates the scheme and acknowledgement fields of a signed release decision against the
+/// destination's parsed scheme. Legacy /1 decisions remain readable and valid for OCI only; a /1
+/// decision never counts as a scheme acknowledgement for s3 or nfs and must be re-decided under /2.
+pub fn check_decision_scheme(decision: &ReleaseDecision, request_scheme: &str) -> Result<()> {
+    match decision.format.as_str() {
+        DECISION_FORMAT => {
+            let scheme = decision
+                .scheme
+                .as_deref()
+                .context("release decision portstamp-release-decision/2 requires a scheme field")?;
+            ensure!(
+                bounded(scheme, MAX_FIELD_BYTES),
+                "release decision scheme must be nonempty, trimmed, at most {MAX_FIELD_BYTES} bytes, and contain no control characters"
+            );
+            ensure!(
+                scheme == request_scheme,
+                "release decision scheme {scheme} does not match the destination scheme {request_scheme}"
+            );
+            match decision.outcome {
+                ReleaseOutcome::Approved if scheme_requires_acknowledgement(scheme) => {
+                    ensure!(
+                        decision.acknowledged_scheme.as_deref() == Some(scheme),
+                        "release decision for {scheme} approval requires acknowledged_scheme {scheme}"
+                    );
+                }
+                ReleaseOutcome::Approved => {
+                    ensure!(
+                        decision.acknowledged_scheme.is_none(),
+                        "OCI release approval does not carry a scheme acknowledgement"
+                    );
+                }
+                ReleaseOutcome::Denied => {
+                    ensure!(
+                        decision.acknowledged_scheme.is_none(),
+                        "a release denial does not carry a scheme acknowledgement"
+                    );
+                }
+            }
+        }
+        LEGACY_DECISION_FORMAT => {
+            ensure!(
+                decision.scheme.is_none() && decision.acknowledged_scheme.is_none(),
+                "legacy release decision portstamp-release-decision/1 cannot carry scheme fields"
+            );
+            ensure!(
+                request_scheme == "oci",
+                "legacy release decision portstamp-release-decision/1 cannot acknowledge scheme {request_scheme}; sign portstamp-release-decision/2"
+            );
+        }
+        other => bail!("unsupported release decision format {other}"),
+    }
+    Ok(())
 }
 
 /// The recorded lifecycle of one release authorization. `Expired` is derived at read time from
@@ -643,6 +737,7 @@ mod tests {
             coverage: crate::protocol::Coverage::CompleteConfiguredInspection,
             disposition: crate::protocol::Disposition::Held,
             scan_decision: "fresh".into(),
+            scheme: Some("s3".into()),
             input: ReleaseInput {
                 destination: "s3://approved/prefix".into(),
                 justification: "approved migration".into(),
@@ -656,5 +751,86 @@ mod tests {
         let mut without = request;
         without.preflight = None;
         assert!(without.delivery_profile("lab-s3").is_err());
+    }
+
+    fn decision(format: &str, scheme: Option<&str>, acknowledged: Option<&str>) -> ReleaseDecision {
+        ReleaseDecision {
+            format: format.into(),
+            request_id: "r".repeat(64),
+            request_sha256: "a".repeat(64),
+            policy_id: "release-policy-1".into(),
+            outcome: ReleaseOutcome::Approved,
+            destination: "s3://approved/prefix".into(),
+            scheme: scheme.map(str::to_owned),
+            acknowledged_scheme: acknowledged.map(str::to_owned),
+            justification: "approved migration".into(),
+            issued_unix: 100,
+            expires_unix: 200,
+        }
+    }
+
+    #[test]
+    fn scheme_acknowledgement_rules_accept_oci_and_require_typed_s3_or_nfs() {
+        check_decision_scheme(&decision(DECISION_FORMAT, Some("oci"), None), "oci")
+            .expect("/2 OCI needs no acknowledgement");
+        check_decision_scheme(&decision(DECISION_FORMAT, Some("s3"), Some("s3")), "s3")
+            .expect("/2 s3 approval acknowledges s3");
+        for (body, request_scheme) in [
+            (decision(DECISION_FORMAT, None, None), "s3"),
+            (decision(DECISION_FORMAT, Some("oci"), None), "s3"),
+            (decision(DECISION_FORMAT, Some("s3"), None), "s3"),
+            (decision(DECISION_FORMAT, Some("s3"), Some("nfs")), "s3"),
+            (decision(DECISION_FORMAT, Some("oci"), Some("oci")), "oci"),
+            (decision(LEGACY_DECISION_FORMAT, None, None), "s3"),
+            (decision(LEGACY_DECISION_FORMAT, None, None), "nfs"),
+            (decision(LEGACY_DECISION_FORMAT, Some("s3"), None), "s3"),
+        ] {
+            assert!(
+                check_decision_scheme(&body, request_scheme).is_err(),
+                "{body:?} for {request_scheme}"
+            );
+        }
+        check_decision_scheme(&decision(LEGACY_DECISION_FORMAT, None, None), "oci")
+            .expect("stored /1 OCI decisions remain valid");
+        let mut denied = decision(DECISION_FORMAT, Some("s3"), Some("s3"));
+        denied.outcome = ReleaseOutcome::Denied;
+        assert!(check_decision_scheme(&denied, "s3").is_err());
+        denied.acknowledged_scheme = None;
+        check_decision_scheme(&denied, "s3").expect("a denial needs no acknowledgement");
+    }
+
+    #[test]
+    fn legacy_request_without_recorded_scheme_reads_from_its_destination() {
+        let mut request = ReleaseRequest {
+            format: REQUEST_FORMAT.into(),
+            id: "r".repeat(64),
+            job: 1,
+            job_request: "req".into(),
+            requested_by_uid: 1000,
+            requested_unix: 100,
+            policy_id: "release-policy-1".into(),
+            policy_sha256: "c".repeat(64),
+            approver_key_sha256: "b".repeat(64),
+            manifest_sha256: "d".repeat(64),
+            scan_sha256: "e".repeat(64),
+            definitions_digest: "f".repeat(64),
+            original_count: 1,
+            derived_count: 0,
+            coverage: crate::protocol::Coverage::CompleteConfiguredInspection,
+            disposition: crate::protocol::Disposition::Held,
+            scan_decision: "fresh".into(),
+            scheme: None,
+            input: ReleaseInput {
+                destination: "oci+http://127.0.0.1:5000/approved/repo".into(),
+                justification: "approved migration".into(),
+            },
+            preflight: None,
+        };
+        assert_eq!(request.recorded_scheme().expect("legacy request"), "oci");
+        request.scheme = Some("s3".into());
+        assert!(request.recorded_scheme().is_err());
+        request.scheme = None;
+        request.input.destination = "ftp://elsewhere/path".into();
+        assert!(request.recorded_scheme().is_err());
     }
 }

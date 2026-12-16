@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use portstamp::release::{
     DECISION_FORMAT, MAX_DECISION_BYTES, MAX_JUSTIFICATION_BYTES, ReleaseDecision, ReleaseOutcome,
-    ReleaseRecord,
+    ReleaseRecord, check_decision_scheme, scheme_requires_acknowledgement,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -22,6 +22,7 @@ pub(super) fn sign(
     record: &ReleaseRecord,
     outcome: ReleaseOutcome,
     justification: &str,
+    acknowledgement: Option<&str>,
 ) -> Result<(String, String)> {
     ensure!(
         record.decision.is_none()
@@ -76,17 +77,45 @@ pub(super) fn sign(
         issued_unix >= record.request.requested_unix,
         "clock precedes the release request"
     );
-    let body = serde_json::to_string(&ReleaseDecision {
+    let scheme = record.request.recorded_scheme()?;
+    let acknowledged_scheme = match outcome {
+        ReleaseOutcome::Approved if scheme_requires_acknowledgement(scheme) => {
+            ensure!(
+                acknowledgement == Some(scheme),
+                "approval of {scheme} requires typing the exact scheme {scheme} to acknowledge"
+            );
+            Some(scheme.to_owned())
+        }
+        ReleaseOutcome::Approved => {
+            ensure!(
+                acknowledgement.is_none(),
+                "OCI release approval does not carry a scheme acknowledgement"
+            );
+            None
+        }
+        ReleaseOutcome::Denied => {
+            ensure!(
+                acknowledgement.is_none(),
+                "a release denial does not carry a scheme acknowledgement"
+            );
+            None
+        }
+    };
+    let decision = ReleaseDecision {
         format: DECISION_FORMAT.into(),
         request_id: record.request.id.clone(),
         request_sha256: record.request_sha256.clone(),
         policy_id: record.request.policy_id.clone(),
         outcome,
         destination: record.request.input.destination.clone(),
+        scheme: Some(scheme.to_owned()),
+        acknowledged_scheme,
         justification: justification.into(),
         issued_unix,
         expires_unix: issued_unix + VALIDITY_SECS,
-    })?;
+    };
+    check_decision_scheme(&decision, scheme)?;
+    let body = serde_json::to_string(&decision)?;
     ensure!(
         body.len() <= MAX_DECISION_BYTES,
         "signed release decision exceeds its size limit"

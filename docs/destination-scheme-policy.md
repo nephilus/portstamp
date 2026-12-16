@@ -1,96 +1,111 @@
-# Destination scheme policy — recommendation for owner decision
+# Destination scheme policy
 
-Status: proposal for the owner. Not authorization to implement. Item 3 of
-`PORTSTAMP-HANDOFF-2026-12-16.md` says "OCI recommended default; S3/NFS require explicit approver
-ack in the release authorization schema (scheme field checked against policy)." That sentence
-fixes the scheme rule, but not the shape of the acknowledgement: where it is recorded, what the
-approver sees, and whether it is per-request or standing. Those are product choices; this note
-recommends a v1 and lists the deferrals.
+Status: implementation specification for item 3 of `PORTSTAMP-HANDOFF-2026-12-16.md`, built to the
+chief decisions of 2026-12-17 that the owner can override. OCI is the default destination scheme;
+S3 and NFS approvals require an explicit, per-request approver acknowledgement in the signed
+release decision. The pinned release trust keeps its exact destination list; the scheme is derived
+from each destination by the existing parser and must match the decision.
 
-## What the code currently does
+## Schema evolution
 
-- `ReleaseTrustFile` (`src/release.rs`) contains `policy_id`, `approver`, `public_key_pem` and an
-  exact `destinations` list. It has no scheme field, allowed-scheme list or per-scheme rule.
-  `ReleaseTrust::check` (`src/bin/jobd/release_trust.rs`) accepts a signed decision only when its
-  `destination` exactly matches one listed destination.
-- `ReleaseRequest` carries `input.destination`, the request digest and an optional preflight block;
-  it has no separate scheme field. `ReleaseDecision` (`src/release.rs`) is a strict schema
-  (`deny_unknown_fields`) with `request_id`, request digest, policy id, outcome, destination,
-  justification and validity window; `src/bin/terminal/release_sign.rs` signs those exact bytes,
-  and `release.rs::check_decision` checks the destination against the request and the pinned
-  policy. There is no acknowledgement field, so an `s3://` or `nfs://` decision is currently
-  accepted by signing the same fields as an OCI decision.
-- Capture already uses the scheme parser: `src/bin/jobd/release.rs::prepare` requires the
-  destination in the pinned list and `preflight::scheme_of` recognizes `oci`, `s3` and `nfs`;
-  unknown schemes are refused before the uploader is contacted. The passing preflight block in
-  the request binds `scheme` and `destination`, and the queue entry carries `scheme`, `profile`,
-  evidence digest and observation/expiry times.
-- The approver TUI flow is queue → review → `a`/`d` → reason → confirm (`y`). Its review and
-  confirmation screens currently render the request fields and destination; they do not render a
-  dedicated scheme line or ask any scheme-specific acknowledgement. Denying is the same key path
-  as approving until the outcome is chosen.
+The signed decision format is `portstamp-release-decision/2`. A `/2` decision has a required
+`scheme` field repeated from the request destination's parsed scheme, and an
+`acknowledged_scheme` field that is:
 
-## Recommended v1
+- equal to `scheme` for an approved `s3` or `nfs` decision;
+- `null` for an approved `oci` decision;
+- `null` for any denial, regardless of scheme.
 
-**The acknowledgement is a per-request, signed field in the release decision.** OCI remains the
-default with no extra acknowledgement. `s3` and `nfs` approvals require an explicit
-`s3`/`nfs` acknowledgement in the approver-signed decision. The policy check is the existing
-pinned exact-destination list, plus checking the signed scheme against the scheme parsed from
-that destination; an unknown or mismatched scheme is refused. No standing/blanket trust-file
-acknowledgement is added.
+Stored records keep their version:
 
-Concretely:
+- `portstamp-release-decision/1` decisions and pending `portstamp-release-request/1` requests that
+  predate the request `scheme` field remain valid and readable as they were. A legacy request's
+  scheme is derived from its destination.
+- A `/1` decision never counts as a scheme acknowledgement for `s3` or `nfs`. A pending `s3` or
+  `nfs` request decided under `/1` is refused at import and again by the verification worker; it
+  must be re-decided under `/2`.
+- A `/1` decision for an `oci` destination remains valid and can still be imported and verified.
+- A missing or mismatched `scheme` on a `/2` decision, a missing or wrong `acknowledged_scheme` on
+  an approved `s3`/`nfs` decision, a spurious acknowledgement on an `oci` approval or any denial,
+  and any unknown decision format are refused.
 
-1. **Request:** record the parsed `scheme` in `ReleaseRequest` (computed by jobd from the
-   validated destination with the existing syntax parser, not supplied by the operator). It is
-   part of the request digest and must equal both the preflight scheme and the destination's
-   parsed scheme.
-2. **Decision schema:** add a required `scheme` field to the signed `ReleaseDecision`, repeated
-   from the request like `destination`, plus `acknowledged_scheme` for the explicit approval
-   acknowledgement. For an approved `s3`/`nfs` decision, `acknowledged_scheme` must equal
-   `scheme`; for an OCI approval it is absent or `oci` under the chosen schema version. Denial
-   does not authorize a transfer and requires no scheme acknowledgement.
-3. **Policy check:** `release_trust.rs` and `check_decision` verify that the decision destination
-   is pinned by policy, the decision `scheme` matches the parsed destination scheme (and the
-   request and preflight scheme), and the acknowledgement rule for that scheme is satisfied. The
-   verification worker rechecks the same scheme rule before issuing a capability.
-4. **What the approver sees:** show the scheme explicitly in the queue/review and confirmation
-   screens beside the destination. For `s3`/`nfs`, after choosing approve and entering the reason,
-   require the approver to type the exact scheme (`s3` or `nfs`) on the confirmation screen before
-   `y` signs; the signed decision then carries `acknowledged_scheme`. OCI approval needs no extra
-   typed prompt. The recorded decision and exported receipt show the scheme and acknowledgement.
-5. **Where it lives durably:** the signed decision bytes (and therefore the imported decision
-   already stored in `release_decisions` and exported with the receipt) carry both fields; no new
-   mutable ledger table is needed.
+New capture records the parsed scheme in the request (`ReleaseRequest.scheme`, optional only so
+old stored requests still load). jobd computes it from the validated destination with the scheme
+parser; the operator does not supply it. The request digest covers the field. The preflight block
+scheme must equal the destination scheme, and the request's recorded scheme must agree with both.
 
-## The owner decisions this needs
+## Policy file and checks
 
-1. **Schema evolution:** should adding the required decision fields create a
-   `portstamp-release-decision/2` (recommended, so a strict old reader never mistakes an
-   unacknowledged S3/NFS decision for a valid one), or keep `/1` with additive optional fields
-   and explicitly grandfather old pending requests? Existing /1 decisions and stored requests need
-   a stated rule.
-2. **UI acknowledgement mechanism:** is typing the exact scheme on the confirmation screen (and
-   showing the scheme on the review screen) the required explicit ack, or is a separate key
-   toggle sufficient? Should denial ever require ack? Recommendation: approve only, typed scheme
-   for S3/NFS.
-3. **Policy file shape:** should the pinned trust file stay as the exact destination list with
-   scheme derived from each destination (recommended smallest change), or should it gain an
-   explicit per-scheme allow/ack policy (`oci`/`s3`/`nfs`, with ownership of the decision to
-   permit each scheme)? The latter would also require a compatibility rule for existing trust
-   files.
+`ReleaseTrustFile` keeps its pinned exact `destinations` list; there are no per-scheme policy
+fields in the trust file. Unknown or mismatched schemes are refused. The destination's scheme is
+derived by `src/preflight.rs::validate_destination_syntax`: `oci://`/`oci+http://` is `oci`,
+`s3://` is `s3`, `nfs:///` is `nfs`.
+
+The same rule is checked in three places:
+
+1. `src/bin/jobd/release_trust.rs::verify` validates the decision destination against the pinned
+   list and validates the `/2` scheme and acknowledgement fields.
+2. `src/bin/jobd/release.rs::check_decision` checks the imported decision against the stored
+   request's destination, recorded scheme and parsed scheme.
+3. `src/bin/jobd/release.rs::run` (the verification worker) rechecks the scheme and
+   acknowledgement before issuing any capability.
+
+Denial never requires or carries a scheme acknowledgement; it authorizes nothing and does not
+advance delivery.
+
+## Approver surface and durable record
+
+- The release approver console shows `scheme <scheme>` beside the destination in the queue and
+  `destination: <dest> / scheme: <scheme>` on the review screen.
+- On approval of an `s3` or `nfs` request, after the reason screen the confirmation screen shows
+  `acknowledge by typing the exact scheme <scheme> (typed ...)`. The approver must type exactly
+  `s3` or `nfs` on that screen before `y` signs; a wrong or missing scheme refuses locally and
+  imports nothing. `Esc` returns to the reason screen. OCI approval needs no extra prompt. Denial
+  needs no acknowledgement.
+- The signed decision bytes carry `scheme` and `acknowledged_scheme`. They are stored in the
+  existing `release_decisions` row and exported in the receipt's `release.scheme` and, when
+  present, `release.acknowledged_scheme`. No new mutable ledger table is added.
+
+## Evidence
+
+Automated and CI-run:
+
+- `tests/release.py` (CI runs it without `--roles`):
+  - OCI capture records `scheme: oci`; `/2` approval succeeds without acknowledgement; a `/2`
+    OCI approval carrying `acknowledged_scheme` is refused; a `/2` decision missing or mixing up
+    `scheme` is refused; OCI receipt names the scheme and omits acknowledgement.
+  - A stored `/1` decision with no scheme fields is accepted for OCI; a `/1` S3 decision is refused
+    at import and by the worker even when inserted durably; a `/1` denial or decision carrying
+    scheme fields is refused.
+  - NFS approval without `acknowledged_scheme: nfs` or with another scheme is refused; a matching
+    NFS decision issues and its receipt carries `scheme: nfs` and `acknowledged_scheme: nfs`.
+  - S3 approval requires `acknowledged_scheme: s3`; missing, wrong, mismatched or spurious values
+    are refused; a matching decision issues and its receipt carries both fields.
+- `tests/approval.py` (CI runs the console proof): drives the real release approver TUI in an
+  80x24 tmux pane against a protocol-faithful peer. It proves the queue and review screens show
+  the scheme beside the destination; `y` without typing `s3` is refused locally; typing `oci` and
+  pressing `y` is refused; typing `s3` and pressing `y` signs the exact
+  `portstamp-release-decision/2` bytes with `scheme: s3`, `acknowledged_scheme: s3`, verifies the
+  signature with the real public key, and reports the record. It also proves NFS accepts the typed
+  letters `nfs` (`n` is typed, not treated as cancel), OCI approval has no typed prompt and signs
+  `acknowledged_scheme: null`, and denial has no typed prompt and signs `acknowledged_scheme:
+  null` (with `n` still returning to the reason screen).
+- Unit tests in `src/release.rs`: `/2` OCI acceptance, `/2` S3/NFS acknowledgement required,
+  wrong/missing/mismatched scheme and acknowledgement, `oci` spurious ack, denial with ack, `/1`
+  OCI acceptance, `/1` S3/NFS refusal, `/1` scheme fields refusal, and legacy request scheme
+  derivation; `src/bin/jobd/release.rs` covers decision binding.
+
+Operator/verify-run, not a CI gate: `tests/release.py --roles` proves the two-account path
+(operator captures/preflights, approver queue shows `scheme: s3`, approver imports `/2`). CI runs
+`tests/release.py` without `--roles` and that run prints SKIP for the two-account proof.
+
+No real S3/NFS/OCI endpoint is required for these fixtures. Real destination qualification and
+the appliance approver's human signing remain operator-run, not automated gates.
 
 ## Explicit deferrals
 
 v1 does not add standing or global scheme acknowledgements, per-scheme trust-file policy fields,
-a new warning wizard, changes to preflight or the uploader, scheme-specific destination
-qualification, ack revocation, or any change to denial semantics. It does not add ack to waiver
-or device-allowlist flows.
-
-## Evidence
-
-This note is a proposal only. No release schema, trust file, TUI, or proof was changed. Current
-behaviour is what the existing CI proofs and unit tests cover: `tests/release.py`,
-`tests/approval.py`, `tests/oci.py`, `tests/s3.py`, and the release unit tests in `src/release.rs`
-and `src/bin/jobd/release.rs`. No test currently proves a scheme acknowledgement because none
-exists.
+a separate warning wizard, changes to preflight or uploader transport, scheme-specific destination
+qualification, ack revocation, or any change to denial semantics. It does not add acknowledgement
+to waiver or device-allowlist flows. It does not rewrite stored `/1` decisions or pending
+requests.

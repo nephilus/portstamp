@@ -6,7 +6,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use portstamp::protocol::{PAGE_SIZE, Reply, Request, call, terminal_text};
 use portstamp::release::{
     MAX_JUSTIFICATION_BYTES, ReleaseOutcome, ReleaseQueueEntry, ReleaseRecord, ReleaseState,
-    ReleaseStatus,
+    ReleaseStatus, scheme_requires_acknowledgement,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -70,7 +70,7 @@ pub fn run(socket: &Path, key: &Path) -> io::Result<()> {
 enum Work {
     Queue(u32),
     Read(String),
-    Sign(Arc<ReleaseRecord>, ReleaseOutcome, String),
+    Sign(Arc<ReleaseRecord>, ReleaseOutcome, String, Option<String>),
     Poll(i64),
 }
 
@@ -97,13 +97,15 @@ fn execute(socket: &Path, key: &Path, work: Work) -> Answer {
     let request = match &work {
         Work::Queue(offset) => Request::ReleaseQueue { offset: *offset },
         Work::Read(id) => Request::ReleaseShow { id: id.clone() },
-        Work::Sign(record, outcome, reason) => match sign(key, record, *outcome, reason) {
-            Ok((decision, signature)) => Request::ReleaseImport {
-                decision,
-                signature,
-            },
-            Err(err) => return Answer::Failed(format!("signing failed: {err:#}")),
-        },
+        Work::Sign(record, outcome, reason, acknowledgement) => {
+            match sign(key, record, *outcome, reason, acknowledgement.as_deref()) {
+                Ok((decision, signature)) => Request::ReleaseImport {
+                    decision,
+                    signature,
+                },
+                Err(err) => return Answer::Failed(format!("signing failed: {err:#}")),
+            }
+        }
         Work::Poll(job) => Request::ReleaseStatus { job: *job },
     };
     match (work, call(socket, &request)) {
@@ -113,7 +115,7 @@ fn execute(socket: &Path, key: &Path, work: Work) -> Answer {
         (Work::Read(id), Ok(Reply::ReleaseRecord(record))) if record.request.id == id => {
             Answer::Review(record)
         }
-        (Work::Sign(expected, outcome, _), Ok(Reply::ReleaseRecord(record)))
+        (Work::Sign(expected, outcome, _, _), Ok(Reply::ReleaseRecord(record)))
             if record.request.id == expected.request.id
                 && record.decision.as_ref().is_some_and(|decision| {
                     decision.decision.outcome == outcome
@@ -157,6 +159,7 @@ struct App {
     record: Option<Arc<ReleaseRecord>>,
     details: Vec<String>,
     reason: String,
+    ack_input: String,
     scroll: usize,
     page_height: usize,
     last_poll: Option<Instant>,
@@ -212,6 +215,7 @@ impl App {
                 self.record = Some(Arc::from(record));
                 self.screen = Screen::Review;
                 self.scroll = 0;
+                self.ack_input.clear();
                 self.last_poll = None;
             }
             Answer::Recorded(record) => {
@@ -227,6 +231,7 @@ impl App {
                 self.record = Some(Arc::from(record));
                 self.screen = Screen::Review;
                 self.scroll = 0;
+                self.ack_input.clear();
                 self.last_poll = None;
                 self.status = if outcome == Some(ReleaseOutcome::Approved) {
                     "Release authorization recorded. Verification is pending. Nothing was transferred."
@@ -278,6 +283,7 @@ impl App {
         self.record = None;
         self.details.clear();
         self.reason.clear();
+        self.ack_input.clear();
         self.last_poll = None;
     }
 
@@ -365,6 +371,7 @@ impl App {
                     KeyCode::Enter => {
                         self.screen = Screen::Confirm(outcome);
                         self.reason = self.reason.trim().to_owned();
+                        self.ack_input.clear();
                         self.status.clear();
                         self.scroll = 0;
                     }
@@ -377,22 +384,56 @@ impl App {
                     }
                     _ => {}
                 },
-                Screen::Confirm(outcome) => match key.code {
-                    KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                        self.screen = Screen::Reason(outcome);
-                        self.status.clear();
-                    }
-                    KeyCode::Char('y' | 'Y') => {
-                        if let Some(record) = &self.record {
+                Screen::Confirm(outcome) => {
+                    let required = self.required_ack(outcome).map(str::to_owned);
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.screen = Screen::Reason(outcome);
                             self.status.clear();
-                            self.send(
-                                sender,
-                                Work::Sign(Arc::clone(record), outcome, self.reason.clone()),
-                            )?;
+                            self.ack_input.clear();
                         }
+                        KeyCode::Char('y' | 'Y') => {
+                            if let Some(scheme) = &required
+                                && self.ack_input != *scheme
+                            {
+                                self.status = format!(
+                                    "type the exact scheme {scheme} to acknowledge, then y"
+                                );
+                            } else if let Some(record) = &self.record {
+                                self.status.clear();
+                                self.send(
+                                    sender,
+                                    Work::Sign(
+                                        Arc::clone(record),
+                                        outcome,
+                                        self.reason.clone(),
+                                        required.map(|_| self.ack_input.clone()),
+                                    ),
+                                )?;
+                            }
+                        }
+                        KeyCode::Char('n' | 'N') if required.is_none() => {
+                            self.screen = Screen::Reason(outcome);
+                            self.status.clear();
+                        }
+                        KeyCode::Backspace if required.is_some() => {
+                            self.ack_input.pop();
+                            self.status.clear();
+                        }
+                        KeyCode::Char(c)
+                            if required.is_some()
+                                && !key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            if !c.is_control() && self.ack_input.len() < 16 {
+                                self.ack_input.push(c);
+                                self.status.clear();
+                            }
+                        }
+                        code => self.scroll(code),
                     }
-                    code => self.scroll(code),
-                },
+                }
             }
         }
         Ok(())
@@ -421,6 +462,15 @@ impl App {
             self.reason.push_str(text);
             self.status.clear();
         }
+    }
+
+    fn required_ack(&self, outcome: ReleaseOutcome) -> Option<&'static str> {
+        if outcome != ReleaseOutcome::Approved {
+            return None;
+        }
+        let record = self.record.as_ref()?;
+        let scheme = record.request.recorded_scheme().ok()?;
+        scheme_requires_acknowledgement(scheme).then_some(scheme)
     }
 
     fn draw(&mut self, frame: &mut Frame) {
@@ -488,7 +538,9 @@ impl App {
             }
             Screen::Confirm(outcome) => {
                 if let Some(record) = &self.record {
-                    let lines = [
+                    let request_scheme = record.request.recorded_scheme().unwrap_or("unknown");
+                    let required = self.required_ack(outcome);
+                    let mut lines = vec![
                         format!(" Sign and import release {}?", outcome_label(outcome)),
                         format!(
                             " request {} / job {}",
@@ -496,8 +548,9 @@ impl App {
                             record.request.job
                         ),
                         format!(
-                            " destination {}",
-                            terminal_text(&record.request.input.destination)
+                            " destination {} / scheme {}",
+                            terminal_text(&record.request.input.destination),
+                            request_scheme
                         ),
                         format!(
                             " manifest digest {}",
@@ -507,10 +560,32 @@ impl App {
                             .into(),
                         format!(" reason {}", terminal_text(&self.reason)),
                     ];
+                    if let Some(scheme) = required {
+                        lines.push(format!(
+                            " acknowledge by typing the exact scheme {} (typed {})",
+                            scheme,
+                            if self.ack_input.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                terminal_text(&self.ack_input)
+                            }
+                        ));
+                    }
                     let count = render_document(frame, body, &lines, &mut self.scroll, false);
                     render_position(frame, position, self.scroll, self.page_height, count);
                 }
-                " y sign and record  n/Esc back  Up/Down/PgUp/PgDn scroll"
+                if self.required_ack(outcome).is_some() {
+                    if self
+                        .required_ack(outcome)
+                        .is_some_and(|scheme| self.ack_input == scheme)
+                    {
+                        " y sign and record  Esc back  Up/Down/PgUp/PgDn scroll"
+                    } else {
+                        " type the exact scheme to acknowledge, then y  Esc back  Up/Down scroll"
+                    }
+                } else {
+                    " y sign and record  n/Esc back  Up/Down/PgUp/PgDn scroll"
+                }
             }
         };
         let keys = if self.waiting.is_some() && matches!(self.screen, Screen::Confirm(_)) {
@@ -553,29 +628,39 @@ impl App {
         if self.entries.is_empty() && self.waiting.is_none() {
             lines.push(Line::from(" No requests shown. Press r to refresh."));
         }
-        let height = usize::from(area.height).saturating_sub(2).max(1);
+        let height = (usize::from(area.height).saturating_sub(2) / 2).max(1);
         lines.extend(
             self.entries
                 .iter()
                 .enumerate()
                 .skip(self.selected / height * height)
                 .take(height)
-                .map(|(i, entry)| {
-                    Line::styled(
-                        format!(
-                            " {}  request {}  job {}  uid {}  {}",
-                            if i == self.selected { '>' } else { ' ' },
-                            terminal_text(&entry.id),
-                            entry.job,
-                            entry.requested_by_uid,
-                            terminal_text(&entry.destination)
+                .flat_map(|(i, entry)| {
+                    let style = if i == self.selected {
+                        REVERSE
+                    } else {
+                        Style::default()
+                    };
+                    [
+                        Line::styled(
+                            format!(
+                                " {}  job {}  uid {}  request {}",
+                                if i == self.selected { '>' } else { ' ' },
+                                entry.job,
+                                entry.requested_by_uid,
+                                terminal_text(&entry.id)
+                            ),
+                            style,
                         ),
-                        if i == self.selected {
-                            REVERSE
-                        } else {
-                            Style::default()
-                        },
-                    )
+                        Line::styled(
+                            format!(
+                                "     scheme {} / destination {}",
+                                terminal_text(&entry.scheme),
+                                terminal_text(&entry.destination)
+                            ),
+                            style,
+                        ),
+                    ]
                 }),
         );
         frame.render_widget(Paragraph::new(lines), area);
@@ -650,8 +735,9 @@ fn details(record: &ReleaseRecord) -> Vec<String> {
         String::new(),
         " OPERATOR REQUEST (NOT VERIFIED)".into(),
         format!(
-            " destination: {}",
-            terminal_text(&request.input.destination)
+            " destination: {} / scheme: {}",
+            terminal_text(&request.input.destination),
+            request.recorded_scheme().unwrap_or("unknown")
         ),
         format!(
             " justification: {}",
@@ -678,6 +764,12 @@ fn details(record: &ReleaseRecord) -> Vec<String> {
                 decision.imported_unix
             ),
         ]);
+        if let Some(acknowledged) = &decision.decision.acknowledged_scheme {
+            lines.push(format!(
+                " acknowledged scheme {}",
+                terminal_text(acknowledged)
+            ));
+        }
     }
     if !record.status.detail.is_empty() {
         lines.extend([

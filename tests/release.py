@@ -39,10 +39,21 @@ from pipeline import Daemon, poll
 POLICY = 'release-policy-1'
 APPROVER = 'release-approver-fixture'
 DESTINATION = 's3://approved-release-fixture/releases'
+OCI_DESTINATION = 'oci+http://127.0.0.1:5000/approved/repo'
+NFS_DESTINATION = 'nfs:///srv/export/portstamp'
 REQUEST_FORMAT = 'portstamp-release-request/1'
-DECISION_FORMAT = 'portstamp-release-decision/1'
+DECISION_FORMAT = 'portstamp-release-decision/2'
+LEGACY_DECISION_FORMAT = 'portstamp-release-decision/1'
 DEFINITIONS_MAX_AGE = 3600
 PROFILE = 'lab-s3'
+AUTO = object()
+OMIT = object()
+
+
+def destination_scheme(destination):
+    if destination.startswith(('oci://', 'oci+http://')):
+        return 'oci'
+    return destination.split(':', 1)[0]
 
 
 class FakeUploader:
@@ -116,15 +127,18 @@ class FakeUploader:
                        or request['destination'] != self.destination
                        or request['nonce'] in self.nonces)
             self.nonces.add(request['nonce'])
+            scheme = destination_scheme(self.destination)
             evidence = json.dumps({
-                'scheme': 's3', 'destination': request['destination'],
-                'check': 'list_objects_v2', 'status': 200,
+                'scheme': scheme, 'destination': request['destination'],
+                'check': {'s3': 'list_objects_v2', 'oci': 'head_manifest',
+                          'nfs': 'stat_and_directory_read'}[scheme],
+                'status': 200,
             }, separators=(',', ':'))
             observed = max(0, now - self.preflight_lag)
             outcome = {
                 'nonce': request['nonce'],
                 'profile': request['profile'],
-                'scheme': 's3',
+                'scheme': scheme,
                 'destination': request['destination'],
                 'verdict': 'refused' if refused else 'pass',
                 'detail': 'fixture refused' if refused else '',
@@ -139,7 +153,11 @@ class FakeUploader:
         send(connection, {'Refused': {'detail': 'fixture uploader answers profiles and preflight only'}})
 
     def summary(self):
-        return {'name': self.profile, 'scheme': 's3', 'destination': self.destination}
+        return {
+            'name': self.profile,
+            'scheme': destination_scheme(self.destination),
+            'destination': self.destination,
+        }
 
     def close(self):
         self.closed = True
@@ -238,20 +256,35 @@ def capture_or_fail(daemon, job, **options):
 
 def decision_body(record, *, request_sha256=None, policy_id=None, issued=None, expires=None,
                   request_id=None, outcome='approved', destination=None,
-                  justification='Synthetic release approver fixture decision'):
+                  justification='Synthetic release approver fixture decision',
+                  format=DECISION_FORMAT, scheme=AUTO, acknowledged_scheme=AUTO):
     now = int(time.time())
-    return json.dumps({
-        'format': DECISION_FORMAT,
+    destination = (destination if destination is not None
+                   else record['request']['input']['destination'])
+    if scheme is AUTO:
+        scheme = destination_scheme(destination)
+    if acknowledged_scheme is AUTO:
+        acknowledged_scheme = (
+            scheme if outcome == 'approved' and scheme in ('s3', 'nfs') else None
+        )
+    document = {
+        'format': format,
         'request_id': request_id or record['request']['id'],
         'request_sha256': request_sha256 or record['request_sha256'],
         'policy_id': policy_id or POLICY,
         'outcome': outcome,
-        'destination': destination if destination is not None
-        else record['request']['input']['destination'],
+        'destination': destination,
+    }
+    if scheme is not OMIT:
+        document['scheme'] = scheme
+    if acknowledged_scheme is not OMIT:
+        document['acknowledged_scheme'] = acknowledged_scheme
+    document.update({
         'justification': justification,
         'issued_unix': now if issued is None else issued,
         'expires_unix': now + 3600 if expires is None else expires,
-    }, separators=(',', ':')).encode()
+    })
+    return json.dumps(document, separators=(',', ':')).encode()
 
 
 def import_decision(daemon, body, signature):
@@ -328,6 +361,7 @@ def prove_capture_and_import(daemon):
     source = (daemon.intake / 'oversized.bin').read_bytes()
     assert request['format'] == REQUEST_FORMAT, request
     assert request['job'] == job and request['policy_id'] == POLICY, request
+    assert request['scheme'] == 's3', request
     assert request['input'] == {'destination': DESTINATION,
                                 'justification': 'Synthetic release authorization proof'}, request
     assert len(request['id']) == 64 and len(request['approver_key_sha256']) == 64, request
@@ -359,6 +393,13 @@ def prove_capture_and_import(daemon):
         (decision_body(record, policy_id='other-policy'), 'policy'),
         (decision_body(record, request_id='f' * 64), 'unknown'),
         (decision_body(record, destination='s3://elsewhere'), 'destination'),
+        (decision_body(record, scheme=OMIT), 'requires a scheme'),
+        (decision_body(record, scheme='oci'), 'does not match'),
+        (decision_body(record, acknowledged_scheme=None), 'acknowledged_scheme'),
+        (decision_body(record, acknowledged_scheme='oci'), 'acknowledged_scheme'),
+        (decision_body(record, outcome='denied', acknowledged_scheme='s3'), 'denial'),
+        (decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=OMIT,
+                       acknowledged_scheme=OMIT), 'cannot acknowledge'),
     ):
         refused(daemon, foreign, keys.sign(foreign), needle)
     now = int(time.time())
@@ -376,6 +417,8 @@ def prove_capture_and_import(daemon):
     assert imported['decision']['approver'] == APPROVER, imported
     assert imported['decision']['decision']['outcome'] == 'approved', imported
     assert imported['decision']['decision']['destination'] == DESTINATION, imported
+    assert imported['decision']['decision']['scheme'] == 's3', imported
+    assert imported['decision']['decision']['acknowledged_scheme'] == 's3', imported
     assert imported['decision']['imported_by_uid'] == os.geteuid(), imported
     assert imported['status']['state'] in ('verifying', 'issued'), imported
     issued = poll_state(daemon, job, {'issued'})
@@ -399,6 +442,8 @@ def prove_capture_and_import(daemon):
     assert release['key_sha256'] == request['approver_key_sha256'], release
     assert release['policy_id'] == POLICY, release
     assert release['destination'] == DESTINATION, release
+    assert release['scheme'] == 's3', release
+    assert release['acknowledged_scheme'] == 's3', release
     assert release['manifest_sha256'] == request['manifest_sha256'], release
     assert release['expires_unix'] == expires, release
     after = daemon.status(job)
@@ -520,6 +565,37 @@ def prove_empty_digest(daemon):
           'lets the same request issue', flush=True)
 
 
+def prove_worker_rechecks_scheme_acknowledgement(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job)
+    request = record['request']
+    legacy = decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=OMIT,
+                           acknowledged_scheme=OMIT)
+    signature = keys.sign(legacy)
+    daemon.close()
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        db.execute(
+            'INSERT INTO release_decisions (request_id, request_sha256, decision_bytes, '
+            'signature_hex, approver, key_sha256, imported_by_uid, imported_unix) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (request['id'], record['request_sha256'], legacy.decode(), signature.hex(),
+             APPROVER, request['approver_key_sha256'], os.geteuid(), int(time.time())))
+        db.execute("UPDATE release_attempts SET state = 'verifying', "
+                   "detail = 'decision recorded; release verification starts' "
+                   'WHERE request_id = ?', (request['id'],))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    refused_status = poll_state(daemon, job, {'refused'})
+    assert 'acknowledge' in refused_status['detail'] or 'decision/2' in refused_status['detail'], \
+        refused_status
+    assert capability(daemon, request['id']) is None
+    assert attempt(daemon, request['id'])[0] == 'refused'
+    print('PASS: the verification worker rechecks the scheme acknowledgement and refuses a /1 '
+          's3 decision even when it was inserted durably', flush=True)
+
+
 def prove_restart_reconciliation(daemon):
     keys = Keys(daemon.root)
     trust = str(trust_file(daemon.root, keys))
@@ -547,6 +623,72 @@ def prove_restart_reconciliation(daemon):
     assert issued['request_id'] == request['id'], issued
     assert capability(daemon, request['id']) is not None
     print('PASS: a durable verifying intent resumes after a restart and issues once', flush=True)
+
+
+def prove_oci_default_and_legacy_decisions(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys, destinations=(OCI_DESTINATION,)))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    daemon.uploader.destination = OCI_DESTINATION
+    daemon.uploader.profile = 'lab-oci'
+
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job, destination=OCI_DESTINATION, profile='lab-oci')
+    request = record['request']
+    assert request['scheme'] == 'oci', request
+    refused(daemon, decision_body(record, scheme=OMIT), keys.sign(
+        decision_body(record, scheme=OMIT)), 'requires a scheme')
+    refused(daemon, decision_body(record, scheme='s3'), keys.sign(
+        decision_body(record, scheme='s3')), 'does not match')
+    acked = decision_body(record, acknowledged_scheme='oci')
+    refused(daemon, acked, keys.sign(acked), 'OCI release approval')
+    body = decision_body(record)
+    imported = import_decision(daemon, body, keys.sign(body))['ReleaseRecord']
+    assert imported['decision']['decision']['scheme'] == 'oci', imported
+    assert imported['decision']['decision']['acknowledged_scheme'] is None, imported
+    poll_state(daemon, job, {'issued'})
+    receipt = daemon.export(job)
+    assert receipt['release']['scheme'] == 'oci', receipt['release']
+    assert 'acknowledged_scheme' not in receipt['release'], receipt['release']
+    print('PASS: OCI needs no acknowledgement, rejects a spurious one, and its receipt names '
+          'the scheme', flush=True)
+
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job, destination=OCI_DESTINATION, profile='lab-oci')
+    legacy = decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=OMIT,
+                           acknowledged_scheme=OMIT)
+    imported = import_decision(daemon, legacy, keys.sign(legacy))['ReleaseRecord']
+    assert imported['decision']['decision']['format'] == LEGACY_DECISION_FORMAT, imported
+    assert imported['decision']['decision']['scheme'] is None, imported
+    poll_state(daemon, job, {'issued'})
+    print('PASS: a stored portstamp-release-decision/1 decision remains valid for OCI and a '
+          '/1 s3 decision is refused', flush=True)
+
+
+def prove_nfs_requires_acknowledgement(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys, destinations=(NFS_DESTINATION,)))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    daemon.uploader.destination = NFS_DESTINATION
+    daemon.uploader.profile = 'lab-nfs'
+
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job, destination=NFS_DESTINATION, profile='lab-nfs')
+    assert record['request']['scheme'] == 'nfs', record['request']
+    missing = decision_body(record, acknowledged_scheme=None)
+    refused(daemon, missing, keys.sign(missing), 'acknowledged_scheme nfs')
+    wrong = decision_body(record, acknowledged_scheme='s3')
+    refused(daemon, wrong, keys.sign(wrong), 'acknowledged_scheme nfs')
+    body = decision_body(record, acknowledged_scheme='nfs')
+    imported = import_decision(daemon, body, keys.sign(body))['ReleaseRecord']
+    assert imported['decision']['decision']['scheme'] == 'nfs', imported
+    assert imported['decision']['decision']['acknowledged_scheme'] == 'nfs', imported
+    poll_state(daemon, job, {'issued'})
+    receipt = daemon.export(job)
+    assert receipt['release']['scheme'] == 'nfs', receipt['release']
+    assert receipt['release']['acknowledged_scheme'] == 'nfs', receipt['release']
+    print('PASS: NFS approval requires acknowledged_scheme nfs and carries it into the '
+          'decision and receipt', flush=True)
 
 
 def prove_preflight_ordering_and_refusal(daemon):
@@ -784,6 +926,8 @@ def prove_roles(root):
 def main():
     proofs = [
         prove_disabled,
+        prove_oci_default_and_legacy_decisions,
+        prove_nfs_requires_acknowledgement,
         prove_preflight_ordering_and_refusal,
         prove_preflight_transport_failure_recorded,
         prove_preflight_capture_clock,
@@ -793,6 +937,7 @@ def main():
         prove_expired,
         prove_manifest_binding,
         prove_empty_digest,
+        prove_worker_rechecks_scheme_acknowledgement,
         prove_restart_reconciliation,
     ]
     for proof in proofs:

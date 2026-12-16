@@ -12,8 +12,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use portstamp::release::{
-    DECISION_FORMAT, MAX_DECISION_BYTES, MAX_DESTINATION_BYTES, MAX_JUSTIFICATION_BYTES,
-    ReleaseDecision, ReleaseTrustFile, bounded, is_lower_hex,
+    MAX_DECISION_BYTES, MAX_DESTINATION_BYTES, MAX_JUSTIFICATION_BYTES, ReleaseDecision,
+    ReleaseTrustFile, bounded, check_decision_scheme, is_lower_hex,
 };
 
 /// The trust file is one small JSON object; anything larger is refused unread.
@@ -162,10 +162,6 @@ impl ReleaseTrust {
 
     fn check(&self, decision: &ReleaseDecision) -> Result<()> {
         ensure!(
-            decision.format == DECISION_FORMAT,
-            "unsupported release decision format"
-        );
-        ensure!(
             decision.policy_id == self.policy_id,
             "release decision names policy {} but this approver is pinned to {}",
             decision.policy_id,
@@ -188,6 +184,9 @@ impl ReleaseTrust {
                     .any(|destination| destination == &decision.destination),
             "release decision names a destination the policy does not permit"
         );
+        let destination_scheme =
+            portstamp::preflight::validate_destination_syntax(&decision.destination)?;
+        check_decision_scheme(decision, destination_scheme)?;
         ensure!(
             bounded(&decision.justification, MAX_JUSTIFICATION_BYTES),
             "release justification must be nonempty, trimmed, at most {MAX_JUSTIFICATION_BYTES} bytes, and contain no control characters"
