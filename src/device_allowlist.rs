@@ -357,7 +357,11 @@ pub struct DeviceObservation {
     pub vendor_id: String,
     pub product_id: String,
     pub serial: String,
-    pub block_device: String,
+    /// The block node the broker could see, when it could see one. A device the USBGuard
+    /// baseline blocks has no block child until it is authorized, so this is absent for exactly
+    /// the device the flow exists for. It is evidence only: no signed entry carries it, and the
+    /// capture never authorizes a device to make it enumerate.
+    pub block_device: Option<String>,
 }
 
 impl DeviceObservation {
@@ -378,12 +382,14 @@ impl DeviceObservation {
             bounded_optional(&self.serial, MAX_SERIAL_BYTES),
             "device observation serial must be at most {MAX_SERIAL_BYTES} bytes without control characters"
         );
-        anyhow::ensure!(
-            self.block_device.len() <= MAX_BLOCK_DEVICE_BYTES
-                && self.block_device.starts_with('/')
-                && !self.block_device.chars().any(char::is_control),
-            "device observation block device must be an absolute path without control characters"
-        );
+        if let Some(block_device) = &self.block_device {
+            anyhow::ensure!(
+                block_device.len() <= MAX_BLOCK_DEVICE_BYTES
+                    && block_device.starts_with('/')
+                    && !block_device.chars().any(char::is_control),
+                "device observation block device must be an absolute path without control characters"
+            );
+        }
         Ok(())
     }
 }
@@ -832,8 +838,19 @@ mod tests {
             vendor_id: "0781".into(),
             product_id: "5567".into(),
             serial: "0123456789".into(),
-            block_device: "/dev/sda".into(),
+            block_device: Some("/dev/sda".into()),
         }
+    }
+
+    #[test]
+    fn a_blocked_device_without_a_block_node_is_valid_and_serializes_as_null() {
+        let mut evidence = observation();
+        evidence.block_device = None;
+        evidence
+            .validate()
+            .expect("an absent block node is valid evidence");
+        let json = serde_json::to_value(&evidence).expect("serializing the observation");
+        assert_eq!(json["block_device"], serde_json::Value::Null);
     }
 
     fn request() -> DeviceAllowlistRequest {

@@ -123,10 +123,13 @@ capability limits, USBGuard baseline) lives in the `portstamp-bootc` repository.
 ### Allowlist request and approve
 
 A request records what the broker reported about the one attached device that is not allowlisted
-yet — port, descriptor hash, vendor and product ids, serial and block device — bound to the pinned
-policy and approver key it was captured under, plus the exact entry JSON an approver may sign. The
-operator captures it with `w` on the job screen or `portstamp-device-allowlist request --job N`. A
-capture authorizes nothing and mounts nothing.
+yet — port, descriptor hash, vendor and product ids, serial and, when the broker can see one, the
+block device — bound to the pinned policy and approver key it was captured under, plus the exact
+entry JSON an approver may sign. A device the USBGuard baseline blocks has no block child until it
+is authorized, so the block device is normally absent for exactly the device this flow exists for;
+it is evidence only, no signed entry carries it, and the capture never authorizes a device to make
+it enumerate. The operator captures it with `w` on the job screen or
+`portstamp-device-allowlist request --job N`. A capture authorizes nothing and mounts nothing.
 
 The approver — a different account in the two-account workflow — reads the queue
 (`portstamp-device-allowlist queue`, or `show --id ID`), signs a complete
@@ -159,9 +162,11 @@ expired window is refused and nothing is recorded, idempotent re-import and the 
 different body, the receipt's `intake.device_allowlist_requests` evidence with the request's
 `policy_sha256` and `approver_key_sha256`, the refusal of both capabilities without
 `--device-trust`, that a signed body built from the broker's own device view admits that device,
-that the broker's device view classifies out hubs, composites, NICs and HID, and the operator
-console's `w` key in an 80×24 tmux pane. `tests/approval.py --roles` proves with three numeric
-UIDs that the operator captures,
+that a real broker's `Devices` answer for a blocked device with no block child is captured as a
+request with `block_device` null and the device is not authorized, that the broker's device view
+classifies out a composite interface, a network interface, HID and a device behind a hub, and the
+operator console's `w` key in an 80×24 tmux pane. `tests/approval.py --roles` proves with three
+numeric UIDs that the operator captures,
 the approver sees the queue, the operator cannot import a valid signed body and the approver cannot
 capture one, and that the approver's CLI import records the exact bytes with `imported_by_uid` the
 approver, while no mount is requested. It also restarts the daemon with the two accounts swapped

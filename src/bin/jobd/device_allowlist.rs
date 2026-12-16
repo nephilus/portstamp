@@ -2,7 +2,9 @@
 //!
 //! Two distinct capabilities, never one flow: an operator captures the attached device the broker
 //! reported, and an approver — a different account, holding the pinned key off this host — imports
-//! a signed `portstamp-device-allowlist/1` body. A capture authorizes nothing and mounts nothing.
+//! a signed `portstamp-device-allowlist/1` body. A capture authorizes nothing and mounts nothing;
+//! a device the USBGuard baseline blocks has no block child, which is why the observation records
+//! the block node only when the broker reports one.
 //! An import records evidence only: the broker verifies the provisioned body itself before any
 //! device is authorized or mounted, and this module never writes a USBGuard rule.
 
@@ -19,9 +21,11 @@ use crate::device_trust::DeviceTrust;
 use crate::ledger::Ledger;
 use portstamp::mediad::DeviceView;
 
-/// The single attached device the broker reports as unlisted but mountable. A hub, composite,
+/// The single attached device the broker reports as unlisted and not rejected. A hub, composite,
 /// network or non-storage device is refused here for the same reason the broker refuses it: a
-/// signed allowlist could never admit it, so no request is recorded for one.
+/// signed allowlist could never admit it, so no request is recorded for one. The device may have
+/// no block node yet — the USBGuard baseline blocks storage before authorization — and that is
+/// the state this captures; it is recorded as absent evidence, never authorized to enumerate.
 pub(crate) fn observation(
     devices: Vec<DeviceView>,
     trust: &DeviceTrust,
@@ -41,19 +45,13 @@ pub(crate) fn observation(
         "the pinned device policy does not permit port {}",
         device.via_port
     );
-    let Some(block_device) = device.block_device else {
-        bail!(
-            "the media broker reported no block device for port {}",
-            device.via_port
-        );
-    };
     let evidence = DeviceObservation {
         via_port: device.via_port,
         descriptor_sha256: device.descriptor_sha256,
         vendor_id: device.vendor_id,
         product_id: device.product_id,
         serial: device.serial,
-        block_device,
+        block_device: device.block_device,
     };
     evidence.validate()?;
     Ok(evidence)
@@ -246,7 +244,7 @@ mod tests {
             vendor_id: "0781".into(),
             product_id: "5567".into(),
             serial: "0123456789".into(),
-            block_device: "/dev/sda".into(),
+            block_device: Some("/dev/sda".into()),
         }
     }
 

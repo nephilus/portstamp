@@ -644,9 +644,9 @@ def prove_device_allowlist_requests(root):
                               allowlist=wrong_device.decode(),
                               signature=keys.sign(wrong_device).hex(), reply_timeout=10)
         assert 'does not name the requested port and device' in refused['Error'], refused
-        # Only the port differs from the request: the descriptor is the observed one, so this
-        # exercises the port binding and not the descriptor comparison.
-        observed = request['evidence']['descriptor_sha256']
+        # Only the port differs from the request: the fixture device's descriptor is `d` * 64, so
+        # this exercises the port binding and not the descriptor comparison.
+        observed = 'd' * 64
         permitted_port = allowlist_body([entry(port='1-4', descriptor=observed)])
         refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
                               allowlist=permitted_port.decode(),
@@ -757,6 +757,53 @@ def prove_jobd_without_broker(root):
         daemon.close()
 
 
+def prove_blocked_device_capture(root):
+    """A USBGuard-blocked stick has no block child; its first request must still be captured.
+
+    The real broker answers `Devices` for a sysfs device with an 08/06/50 interface and no block
+    child, exactly the default-block deployment's state, and that answer is fed to a real jobd's
+    capture. The observation must record the absent block node as null, never authorize the device
+    to make it enumerate.
+    """
+    keys = Keys(root)
+    sysfs, dev = root / 'sys', root / 'dev'
+    dev.mkdir()
+    attr(sysfs / 'bus/usb/devices/usb1/idVendor', '1d6b')
+    add_device(sysfs, '1-7', block=None)
+    usbguard, calls = fake_usbguard(root)
+    trust = trust_file(root, keys, ports=('1-7',))
+    process, sock, log = start_mediad(root, sysfs=sysfs, dev=dev, usbguard=usbguard)
+    daemon = Daemon(root)
+    try:
+        wait_socket(process, sock, log)
+        view = {device['via_port']: device
+                for device in jobd_client.call(sock, 'Devices')['Devices']['devices']}
+        assert view['1-7']['block_device'] is None, view['1-7']
+        assert view['1-7']['allowlisted'] is False, view['1-7']
+        assert view['1-7']['rejected'] is None, view['1-7']
+        daemon.start('--mediad-socket', str(sock), '--device-trust', str(trust),
+                     clamscan=fake_scanner(root), definitions_age=3600)
+        job = daemon.submit('notes.txt')
+        record = daemon.call('DeviceAllowlistRequest', job=job,
+                             reply_timeout=10)['DeviceAllowlistRecord']
+        request = record['request']
+        assert request['evidence']['via_port'] == '1-7', request['evidence']
+        assert request['evidence']['block_device'] is None, request['evidence']
+        assert (request['evidence']['descriptor_sha256']
+                == view['1-7']['descriptor_sha256']), request['evidence']
+        candidate = json.loads(request['candidate'])
+        assert 'block_device' not in candidate, candidate
+        # The fake USBGuard CLI is only reached by an authorization; a capture must never cause
+        # one, so the log is either absent or free of allow-device.
+        if calls.exists():
+            assert 'allow-device' not in calls.read_text(), calls.read_text()
+        print('PASS: a blocked device with no block node is captured as null evidence and is not '
+              'authorized', flush=True)
+    finally:
+        daemon.close()
+        stop_process(process)
+
+
 def prove_console_request(root):
     """The operator console's own surface: `w` on a job captures a request and says so."""
     keys = Keys(root)
@@ -819,6 +866,8 @@ def main():
         prove_jobd_without_broker(Path(directory))
     with tempfile.TemporaryDirectory(prefix='portstamp-usb-allowlist-') as directory:
         prove_device_allowlist_requests(Path(directory))
+    with tempfile.TemporaryDirectory(prefix='portstamp-usb-blocked-') as directory:
+        prove_blocked_device_capture(Path(directory))
     with tempfile.TemporaryDirectory(prefix='portstamp-usb-console-') as directory:
         prove_console_request(Path(directory))
     print('USB media broker proofs passed', flush=True)
