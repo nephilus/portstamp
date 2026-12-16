@@ -2,12 +2,19 @@
 
 The broker proofs run with a fake sysfs tree and a fake USBGuard CLI: no real USB device, no
 root, and no host policy is touched. They prove the signed allowlist is required and verified,
-that hubs, composites, network interfaces and non-storage interfaces are classified out, and
-that a selected device is authorized before a mount is attempted and re-blocked when the mount
-fails. The jobd proofs use a protocol-faithful fixture broker so the additive `device_grants`
+that a composite interface, a network interface, a non-storage interface and a device behind a hub
+are classified out, and that a selected device is authorized before a mount is attempted and
+re-blocked when the mount fails. The jobd proofs use a protocol-faithful fixture broker so the
+additive `device_grants`
 table, the operator RPCs and the receipt's intake evidence can be proved without a scanner or a
 privileged mount. The successful mount path itself is covered by the broker's Rust unit tests
 with an explicit fake mount backend; this file proves the refusals and the durable record.
+
+The device-allowlist half proves the request-and-approve conversation against the real daemon: a
+capture of the broker's own device view, its refusal cases, that a capture mounts nothing, the
+signature and body-binding refusals of an import, idempotent re-import, the receipt evidence, and
+that an operator-signed body built from that view admits the device. A private tmux pane drives the
+operator console's `w` key. The real keys are generated here with the fixed system OpenSSL.
 
 Run with `python3 -B tests/usb.py` after `cargo build --bins`.
 """
@@ -270,8 +277,8 @@ def prove_broker(root):
         assert 'hub' in by_port['1-6.1']['rejected'], by_port['1-6.1']
         for rejected in ('1-3', '1-4', '1-5', '1-6.1'):
             assert by_port[rejected]['allowlisted'] is False, by_port[rejected]
-        print('PASS: direct storage is selected while hubs, composites, NICs and HID are refused',
-              flush=True)
+        print('PASS: direct storage is selected while a composite interface, a network interface, '
+              'HID and a device behind a hub are refused', flush=True)
 
         reply = jobd_client.call(sock, 'Grant', grant_id='a' * 64, job=1,
                                  request_id='req-fixture', reply_timeout=10)
@@ -296,7 +303,32 @@ def prove_broker(root):
         reply = jobd_client.call(sock, 'Grant', grant_id='b' * 64, job=1,
                                  request_id='req-fixture', reply_timeout=5)
         assert 'Error' in reply and 'no signed device allowlist' in reply['Error'], reply
-        print('PASS: without a signed allowlist every grant is refused', flush=True)
+        # This view is exactly what a request capture records. A body an approver builds from it
+        # names the port and descriptor hash the daemon later re-reads.
+        view = next(device for device in
+                    jobd_client.call(sock, 'Devices')['Devices']['devices']
+                    if device['via_port'] == '1-2')
+        assert view['allowlisted'] is False and view['rejected'] is None, view
+    finally:
+        stop_process(process)
+    print('PASS: without a signed allowlist every grant is refused', flush=True)
+
+    from_view = root / 'from-view'
+    from_view.mkdir()
+    captured = entry(descriptor=view['descriptor_sha256'], serial=view['serial'])
+    captured_body = allowlist_body([captured])
+    body_path, sig_path = write_allowlist(
+        from_view, captured_body, keys.sign(captured_body))
+    process, sock, log = start_mediad(
+        from_view, trust=trust_file(from_view, keys), allowlist=body_path,
+        signature=sig_path, sysfs=sysfs, dev=dev, usbguard=usbguard)
+    try:
+        wait_socket(process, sock, log)
+        by_port = {device['via_port']: device for device in
+                   jobd_client.call(sock, 'Devices')['Devices']['devices']}
+        assert by_port['1-2']['allowlisted'] is True, by_port['1-2']
+        print('PASS: a signed body built from the broker-observed device admits that device',
+              flush=True)
     finally:
         stop_process(process)
 
@@ -359,6 +391,19 @@ def reply(conn, payload):
     conn.sendall(struct.pack('>I', len(body)) + body)
 
 
+def device_view(port='1-2', *, allowlisted=False, rejected=None):
+    return {
+        'via_port': port,
+        'vendor_id': '0781',
+        'product_id': '5567',
+        'serial': '0123456789',
+        'descriptor_sha256': 'd' * 64,
+        'block_device': '/dev/sda',
+        'allowlisted': allowlisted,
+        'rejected': rejected,
+    }
+
+
 def grant_record(grant_id, job, request_id, *, state='mounted', started=None, ended=None):
     return {
         'id': grant_id,
@@ -397,6 +442,7 @@ class FakeMediad(threading.Thread):
         self.listener.settimeout(0.2)
         self.deny_next = False
         self.grants = {}
+        self.devices = [device_view()]
         self.stop = False
         self.lock = threading.Lock()
 
@@ -417,6 +463,9 @@ class FakeMediad(threading.Thread):
         self.listener.close()
 
     def answer(self, payload):
+        if 'Devices' in payload:
+            with self.lock:
+                return {'Devices': {'devices': self.devices}}
         if 'Grant' in payload:
             request = payload['Grant']
             with self.lock:
@@ -525,6 +574,175 @@ def prove_jobd_grant_lifecycle(root):
         broker.close()
 
 
+def allowlist_decision_rows(daemon):
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as database:
+        return database.execute(
+            'SELECT request_id, allowlist_sha256, imported_by_uid '
+            'FROM device_allowlist_decisions').fetchall()
+
+
+def prove_device_allowlist_requests(root):
+    keys = Keys(root)
+    # Two permitted ports, so a body can name a different real port than the request observed.
+    trust = trust_file(root, keys, ports=('1-2', '1-4'))
+    broker = FakeMediad(root)
+    broker.start()
+    daemon = Daemon(root)
+    daemon.start('--mediad-socket', str(broker.sock), '--device-trust', str(trust),
+                 clamscan=fake_scanner(root), definitions_age=3600)
+    try:
+        job = daemon.submit('notes.txt')
+
+        # A capture needs exactly one attached, unlisted, not-rejected device on a permitted port.
+        broker.devices = []
+        refused = daemon.call('DeviceAllowlistRequest', job=job, reply_timeout=10)
+        assert 'no unlisted mass-storage device' in refused['Error'], refused
+        broker.devices = [device_view('1-2'), device_view('1-3')]
+        refused = daemon.call('DeviceAllowlistRequest', job=job, reply_timeout=10)
+        assert 'more than one unlisted device' in refused['Error'], refused
+        broker.devices = [device_view('1-3')]
+        refused = daemon.call('DeviceAllowlistRequest', job=job, reply_timeout=10)
+        assert 'does not permit port 1-3' in refused['Error'], refused
+        broker.devices = [device_view('1-2', rejected='composite device')]
+        refused = daemon.call('DeviceAllowlistRequest', job=job, reply_timeout=10)
+        assert 'no unlisted mass-storage device' in refused['Error'], refused
+        assert ledger_rows(daemon, job) == [], 'a refused capture wrote a grant row'
+        print('PASS: a capture is refused without exactly one unlisted device on a permitted port',
+              flush=True)
+
+        broker.devices = [device_view()]
+        record = daemon.call('DeviceAllowlistRequest', job=job,
+                             reply_timeout=10)['DeviceAllowlistRecord']
+        request = record['request']
+        assert record['state'] == 'pending', record
+        assert request['job'] == job and request['requested_by_uid'] == os.geteuid(), request
+        assert request['evidence'] == {
+            'via_port': '1-2', 'descriptor_sha256': 'd' * 64, 'vendor_id': '0781',
+            'product_id': '5567', 'serial': '0123456789', 'block_device': '/dev/sda',
+        }, request['evidence']
+        # Ratified by the owner on 2026-12-16: seven days from the observation.
+        assert request['expires_unix'] - request['observed_unix'] == 7 * 24 * 3600, request
+        candidate = json.loads(request['candidate'])
+        assert candidate['via_port'] == '1-2', candidate
+        assert candidate['descriptor_sha256'] == 'd' * 64, candidate
+        assert broker.grants == {}, 'a capture mounted a device'
+        assert ledger_rows(daemon, job) == [], 'a capture recorded a media grant'
+        print('PASS: the operator captures the attached unlisted device and nothing is mounted',
+              flush=True)
+
+        shown = daemon.call('DeviceAllowlistShow', id=request['id'])['DeviceAllowlistRecord']
+        assert shown['request'] == request, shown
+        listed = daemon.call('DeviceAllowlistList', job=job, offset=0)['DeviceAllowlistList']
+        assert listed['ids'] == [request['id']] and not listed['more'], listed
+        queue = daemon.call('DeviceAllowlistQueue', offset=0)['DeviceAllowlistQueue']
+        assert queue['entries'] == [{'id': request['id'], 'job': job,
+                                     'requested_by_uid': os.geteuid()}], queue
+        print('PASS: the request is listed for its job and queued for the approver', flush=True)
+
+        # Every refusal below leaves the request pending and the ledger undecided.
+        wrong_device = allowlist_body([entry(descriptor='e' * 64)])
+        refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
+                              allowlist=wrong_device.decode(),
+                              signature=keys.sign(wrong_device).hex(), reply_timeout=10)
+        assert 'does not name the requested port and device' in refused['Error'], refused
+        # Only the port differs from the request: the fixture device's descriptor is `d` * 64, so
+        # this exercises the port binding and not the descriptor comparison.
+        observed = 'd' * 64
+        permitted_port = allowlist_body([entry(port='1-4', descriptor=observed)])
+        refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
+                              allowlist=permitted_port.decode(),
+                              signature=keys.sign(permitted_port).hex(), reply_timeout=10)
+        assert 'does not name the requested port and device' in refused['Error'], refused
+        wrong_port = allowlist_body([entry(port='1-3', descriptor=observed)])
+        refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
+                              allowlist=wrong_port.decode(),
+                              signature=keys.sign(wrong_port).hex(), reply_timeout=10)
+        assert 'does not permit' in refused['Error'] and '1-3' in refused['Error'], refused
+        impostor = allowlist_body([entry(descriptor='d' * 64)])
+        refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
+                              allowlist=impostor.decode(),
+                              signature=keys.sign(impostor, keys.impostor).hex(),
+                              reply_timeout=10)
+        assert 'signature verification failed' in refused['Error'], refused
+        now = int(time.time())
+        stale = allowlist_body([entry(descriptor='d' * 64)], issued=now - 7200,
+                              expires=now - 3600)
+        refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
+                              allowlist=stale.decode(),
+                              signature=keys.sign(stale).hex(), reply_timeout=10)
+        assert 'has expired' in refused['Error'], refused
+        assert allowlist_decision_rows(daemon) == [], 'a refused import was recorded'
+        print('PASS: a wrong-device, permitted-other-port, unpermitted-port, impostor-signed or '
+              'stale body is refused and nothing is recorded', flush=True)
+
+        body = allowlist_body([entry(descriptor='d' * 64)])
+        signature = keys.sign(body)
+        imported = daemon.call('DeviceAllowlistImport', request_id=request['id'],
+                               allowlist=body.decode(), signature=signature.hex(),
+                               reply_timeout=10)['DeviceAllowlistRecord']
+        assert imported['state'] == 'imported', imported
+        decision = imported['decision']
+        assert decision['allowlist_sha256'] == hashlib.sha256(body).hexdigest(), decision
+        assert decision['signature_hex'] == signature.hex(), decision
+        assert decision['policy_id'] == POLICY and decision['approver'] == APPROVER, decision
+        assert decision['entries'] == 1 and decision['imported_by_uid'] == os.geteuid(), decision
+        rows = allowlist_decision_rows(daemon)
+        assert len(rows) == 1 and rows[0][1] == decision['allowlist_sha256'], rows
+        print('PASS: the signed body is recorded as the decision with its digest and signer',
+              flush=True)
+
+        again = daemon.call('DeviceAllowlistImport', request_id=request['id'],
+                             allowlist=body.decode(), signature=signature.hex(),
+                             reply_timeout=10)['DeviceAllowlistRecord']
+        assert again['decision'] == decision, again
+        assert len(allowlist_decision_rows(daemon)) == 1, 'a duplicate import was recorded twice'
+        changed = allowlist_body([entry(descriptor='d' * 64, serial='other')])
+        refused = daemon.call('DeviceAllowlistImport', request_id=request['id'],
+                              allowlist=changed.decode(),
+                              signature=keys.sign(changed).hex(), reply_timeout=10)
+        assert 'a different decision was already imported' in refused['Error'], refused
+        assert allowlist_decision_rows(daemon)[0][1] == decision['allowlist_sha256']
+        print('PASS: re-importing the same signed bytes is idempotent and a different body is '
+              'refused', flush=True)
+
+        daemon.await_terminal(job)
+        receipt = daemon.export(job)
+        evidence = receipt['intake']['device_allowlist_requests']
+        assert len(evidence) == 1, evidence
+        assert evidence[0]['id'] == request['id'], evidence
+        assert evidence[0]['state'] == 'imported', evidence
+        assert evidence[0]['evidence']['via_port'] == '1-2', evidence
+        assert evidence[0]['policy_sha256'] == request['policy_sha256'], evidence
+        assert evidence[0]['approver_key_sha256'] == request['approver_key_sha256'], evidence
+        assert evidence[0]['decision']['allowlist_sha256'] == decision['allowlist_sha256'], evidence
+        assert evidence[0]['decision']['imported_by_uid'] == os.geteuid(), evidence
+        print('PASS: the receipt carries the request, the device evidence and the decision',
+              flush=True)
+    finally:
+        daemon.close()
+        broker.close()
+
+    # Without a pinned trust file neither capability exists.
+    without = root / 'without-trust'
+    without.mkdir()
+    quiet = FakeMediad(without)
+    quiet.start()
+    daemon = Daemon(without)
+    daemon.start('--mediad-socket', str(quiet.sock), clamscan=fake_scanner(without),
+                 definitions_age=3600)
+    try:
+        job = daemon.submit('notes.txt')
+        refused = daemon.call('DeviceAllowlistRequest', job=job, reply_timeout=5)
+        assert 'no device allowlist trust file' in refused['Error'], refused
+        refused = daemon.call('DeviceAllowlistImport', request_id='0' * 32,
+                              allowlist='{}', signature='0' * 128, reply_timeout=5)
+        assert 'no device allowlist trust file' in refused['Error'], refused
+        print('PASS: without --device-trust both capture and import are refused', flush=True)
+    finally:
+        daemon.close()
+        quiet.close()
+
+
 def prove_jobd_without_broker(root):
     daemon = Daemon(root)
     daemon.start('--mediad-socket', str(root / 'missing.sock'),
@@ -540,6 +758,104 @@ def prove_jobd_without_broker(root):
         daemon.close()
 
 
+def prove_blocked_device_capture(root):
+    """A USBGuard-blocked stick has no block child; its first request must still be captured.
+
+    The real broker answers `Devices` for a sysfs device with an 08/06/50 interface and no block
+    child — a simulation of the interface-visible blocked state the broker's code describes, not a
+    verified hardware state — and that answer is fed to a real jobd's capture. The observation must
+    record the absent block node as null, never authorize the device to make it enumerate.
+    """
+    keys = Keys(root)
+    sysfs, dev = root / 'sys', root / 'dev'
+    dev.mkdir()
+    attr(sysfs / 'bus/usb/devices/usb1/idVendor', '1d6b')
+    add_device(sysfs, '1-7', block=None)
+    usbguard, calls = fake_usbguard(root)
+    trust = trust_file(root, keys, ports=('1-7',))
+    process, sock, log = start_mediad(root, sysfs=sysfs, dev=dev, usbguard=usbguard)
+    daemon = Daemon(root)
+    try:
+        wait_socket(process, sock, log)
+        view = {device['via_port']: device
+                for device in jobd_client.call(sock, 'Devices')['Devices']['devices']}
+        assert view['1-7']['block_device'] is None, view['1-7']
+        assert view['1-7']['allowlisted'] is False, view['1-7']
+        assert view['1-7']['rejected'] is None, view['1-7']
+        daemon.start('--mediad-socket', str(sock), '--device-trust', str(trust),
+                     clamscan=fake_scanner(root), definitions_age=3600)
+        job = daemon.submit('notes.txt')
+        record = daemon.call('DeviceAllowlistRequest', job=job,
+                             reply_timeout=10)['DeviceAllowlistRecord']
+        request = record['request']
+        assert request['evidence']['via_port'] == '1-7', request['evidence']
+        assert request['evidence']['block_device'] is None, request['evidence']
+        assert (request['evidence']['descriptor_sha256']
+                == view['1-7']['descriptor_sha256']), request['evidence']
+        candidate = json.loads(request['candidate'])
+        assert 'block_device' not in candidate, candidate
+        # The fake USBGuard CLI is only reached by an authorization; a capture must never cause
+        # one, so the log is either absent or free of allow-device.
+        if calls.exists():
+            assert 'allow-device' not in calls.read_text(), calls.read_text()
+        print('PASS: a blocked device with no block node is captured as null evidence and is not '
+              'authorized', flush=True)
+    finally:
+        daemon.close()
+        stop_process(process)
+
+
+def prove_console_request(root):
+    """The operator console's own surface: `w` on a job captures a request and says so."""
+    keys = Keys(root)
+    trust = trust_file(root, keys)
+    broker = FakeMediad(root)
+    broker.start()
+    daemon = Daemon(root)
+    daemon.start('--mediad-socket', str(broker.sock), '--device-trust', str(trust),
+                 clamscan=fake_scanner(root), definitions_age=3600)
+    base = ['tmux', '-L', f'pstamp-usb-{os.getpid()}', '-f', '/dev/null']
+    env = dict(os.environ, TMUX_TMPDIR=str(root))
+    try:
+        daemon.submit('notes.txt')
+
+        def tmux(*args):
+            return subprocess.run([*base, *args], check=True, capture_output=True, text=True,
+                                  env=env).stdout
+
+        tmux('new-session', '-d', '-s', 'operator', '-c', str(root), '-x', '80', '-y', '24',
+             str(pipeline.BINS / 'portstamp-tui'), '--socket', str(daemon.socket))
+        try:
+            def rendered():
+                return tmux('capture-pane', '-t', 'operator', '-p')
+
+            def visible(*needles):
+                screen = rendered()
+                return screen if all(needle in screen for needle in needles) else None
+
+            poll(lambda: visible('PORTSTAMP'))
+            tmux('send-keys', '-t', 'operator', 'h')
+
+            def listed():
+                screen = rendered()
+                if ' job history' not in screen or ' no jobs recorded' in screen:
+                    return None
+                return screen
+
+            poll(listed)
+            tmux('send-keys', '-t', 'operator', 'Enter')
+            poll(lambda: visible(' active job'))
+            tmux('send-keys', '-t', 'operator', 'w')
+            poll(lambda: visible('device allowlist request', 'recorded;'))
+        finally:
+            tmux('kill-server')
+        print('PASS: the operator console captures the request from the job screen and names it',
+              flush=True)
+    finally:
+        daemon.close()
+        broker.close()
+
+
 def main():
     for binary in (MEDIAD, JOBD):
         assert binary.is_file(), f'{binary} is missing; run cargo build --bins first'
@@ -549,6 +865,12 @@ def main():
         prove_jobd_grant_lifecycle(Path(directory))
     with tempfile.TemporaryDirectory(prefix='portstamp-usb-nobroker-') as directory:
         prove_jobd_without_broker(Path(directory))
+    with tempfile.TemporaryDirectory(prefix='portstamp-usb-allowlist-') as directory:
+        prove_device_allowlist_requests(Path(directory))
+    with tempfile.TemporaryDirectory(prefix='portstamp-usb-blocked-') as directory:
+        prove_blocked_device_capture(Path(directory))
+    with tempfile.TemporaryDirectory(prefix='portstamp-usb-console-') as directory:
+        prove_console_request(Path(directory))
     print('USB media broker proofs passed', flush=True)
 
 

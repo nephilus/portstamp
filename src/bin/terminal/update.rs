@@ -163,6 +163,15 @@ fn active(app: &mut App, client: &mut Client, key: KeyEvent) {
             app.release.notice = None;
             client.send(Request::ReleaseStatus { job });
         }
+        // Captures a request for the attached device the media broker reports as unlisted. The
+        // console only shows the recorded request; the approver imports the signed decision from
+        // its own account, and the broker still verifies the installed allowlist itself.
+        KeyCode::Char('w') if app.active.job > 0 => {
+            app.active.notice = None;
+            client.send(Request::DeviceAllowlistRequest {
+                job: app.active.job,
+            });
+        }
         _ => {}
     }
 }
@@ -693,6 +702,12 @@ pub fn apply(
             let notice = format!("receipt exported: {}", terminal_text(&name));
             app.active.notice = Some(notice.clone());
             app.results.notice = Some(notice);
+        }
+        (ReplyKind::Device, Reply::DeviceAllowlistRecord(record)) => {
+            app.active.notice = Some(format!(
+                "device allowlist request {} recorded; the approver imports the signed allowlist separately",
+                terminal_text(&record.request.id)
+            ));
         }
         (ReplyKind::Release, Reply::ReleaseRecord(record)) => {
             if app.screen == Screen::Release && record.request.job == app.release.job {

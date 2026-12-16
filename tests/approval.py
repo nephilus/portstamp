@@ -11,8 +11,12 @@ namespace must map three distinct non-root uids. The daemon runs as the service 
 2750 setgid directory of the shared group, the operator scans a real oversized leaf and captures
 the waiver, and the approver console runs in the real approver uid. Every request is authorised
 by SO_PEERCRED, so the proof checks that neither account can use the other's requests and that a
-valid signed decision is refused to the operator. Nothing here changes an account, the name
-service or host security, and every job stays partial and held.
+valid signed decision is refused to the operator. The same three accounts then carry the USB
+allowlist conversation: the operator captures the device a test-only broker reports, the approver
+sees it queued, the operator cannot import a valid signed body, the approver cannot capture, and
+the approver imports through `portstamp-device-allowlist` — which never asks the broker for a
+mount. Nothing here changes an account, the name service or host security, and every job stays
+partial and held.
 
   python3 -B tests/approval.py            # console proof
   python3 -B tests/approval.py --roles    # both; needs root in a user namespace
@@ -45,6 +49,7 @@ sys.path.insert(0, str(PROJECT / 'dev-harness'))
 import pipeline
 from pipeline import BINS, Daemon, assert_held, poll
 import jobd_client
+import usb
 import waiver
 from waiver import APPROVED_CLASS, POLICY, Keys, decision_body, trust_file
 
@@ -370,6 +375,72 @@ def call_as(path, uid, gid, cmd, **fields):
     return json.loads(reply)
 
 
+class DeviceBroker:
+    """A test-only media broker: one unlisted device, and no mount ever attempted.
+
+    It is not the product and never ships. The daemon checks that its peer is the account owning
+    thesocket and its directory, so this runs in its own process as the service account rather
+    than as a thread of the root test process. It answers `Devices` so the operator can capture a
+    request, and appends one line to `grants.log` for every `Grant` it is asked for.
+    """
+
+    def __init__(self, directory, uid, gid, view):
+        self.directory = directory
+        self.uid, self.gid, self.view = uid, gid, view
+        self.socket = directory / 'mediad.sock'
+        self.log = directory / 'grants.log'
+        self.pid = None
+
+    def start(self):
+        self.pid = os.fork()
+        if self.pid == 0:  # pragma: no cover - the child never returns
+            try:
+                drop_to(self.uid, self.gid)()
+                listener = socket.socket(socket.AF_UNIX)
+                listener.bind(os.fspath(self.socket))
+                self.socket.chmod(0o600)
+                listener.listen(4)
+                while True:
+                    conn, _ = listener.accept()
+                    with conn:
+                        try:
+                            (size,) = struct.unpack('>I', jobd_client.read_exact(conn, 4))
+                            payload = json.loads(
+                                jobd_client.read_exact(conn, size))['payload']
+                        except (EOFError, ValueError, KeyError, OSError):
+                            continue
+                        if 'Devices' in payload:
+                            answer = {'Devices': {'devices': [self.view]}}
+                        elif 'Grant' in payload:
+                            with self.log.open('a', encoding='utf-8') as stream:
+                                stream.write('grant\n')
+                            answer = {'Error': 'fixture broker does not mount'}
+                        else:
+                            answer = {'Error': 'unsupported fixture request'}
+                        body = json.dumps({'version': jobd_client.VERSION,
+                                           'payload': answer}).encode()
+                        conn.sendall(struct.pack('>I', len(body)) + body)
+            finally:
+                os._exit(0)
+
+        def listening():
+            return True if self.socket.exists() else None
+
+        poll(listening)
+
+    def grants(self):
+        return len(self.log.read_text().splitlines()) if self.log.exists() else 0
+
+    def close(self):
+        if self.pid is not None:
+            try:
+                os.kill(self.pid, 15)
+            except ProcessLookupError:
+                pass
+            os.waitpid(self.pid, 0)
+            self.pid = None
+
+
 class RoleDaemon(Daemon):
     """The real daemon as the service account, on a 2750 setgid directory of the shared group.
 
@@ -412,16 +483,22 @@ def prove_roles(root):
     binaries = root / 'bin'
     binaries.mkdir(mode=0o755)
     for name in ('portstamp-jobd', 'portstamp-tui', 'portstamp-waiver',
-                 'portstamp-worker-extract'):
+                 'portstamp-device-allowlist', 'portstamp-worker-extract'):
         shutil.copy2(BINS / name, binaries / name)
         (binaries / name).chmod(0o755)
     keys = Keys(root)
     trust = trust_file(root, keys)
     trust.chmod(0o644)
+    device_trust = usb.trust_file(root, keys)
+    device_trust.chmod(0o644)
     daemon = RoleDaemon(root, service, gid, operator, binaries)
+    broker = DeviceBroker(daemon.socket.parent, service, gid, usb.device_view())
+    broker.start()
     try:
         daemon.start('--waiver-trust', str(trust), '--operator-uid', str(operator),
-                     '--approver-uid', str(approver), timeout=30)
+                     '--approver-uid', str(approver),
+                     '--device-trust', str(device_trust),
+                     '--mediad-socket', str(broker.socket), timeout=30)
         path = daemon.socket
         page = call_as(path, operator, gid, 'Intake', offset=0)['Intake']
         token = next(row['token'] for row in page['entries'] if row['name'] == 'oversized.bin')
@@ -479,6 +556,65 @@ def prove_roles(root):
         assert 'only the approver' in reply.get('Error', ''), reply
         print('PASS: the operator cannot import even a valid signed decision', flush=True)
 
+        # Device allowlist: the operator captures, the approver decides, and the capture alone
+        # never asks the broker for a grant.
+        capture = call_as(path, operator, gid, 'DeviceAllowlistRequest', job=job)
+        assert 'DeviceAllowlistRecord' in capture, capture
+        device_record = capture['DeviceAllowlistRecord']
+        device_request = device_record['request']
+        assert device_record['state'] == 'pending', device_record
+        assert device_request['requested_by_uid'] == operator, device_request
+        assert device_request['evidence']['via_port'] == '1-2', device_request
+        assert broker.grants() == 0, broker.grants()
+        device_queue = call_as(path, approver, gid, 'DeviceAllowlistQueue',
+                               offset=0)['DeviceAllowlistQueue']
+        assert device_queue['entries'] == [{'id': device_request['id'], 'job': job,
+                                            'requested_by_uid': operator}], device_queue
+        device_shown = call_as(path, operator, gid, 'DeviceAllowlistShow',
+                               id=device_request['id'])['DeviceAllowlistRecord']
+        assert device_shown['request'] == device_request, device_shown
+        print('PASS: the operator captures the unlisted device and the approver sees it queued',
+              flush=True)
+
+        allowlist_body = usb.allowlist_body([usb.entry(descriptor='d' * 64)])
+        device_signature = keys.sign(allowlist_body)
+        reply = call_as(path, operator, gid, 'DeviceAllowlistImport',
+                        request_id=device_request['id'], allowlist=allowlist_body.decode(),
+                        signature=device_signature.hex())
+        assert 'only the approver' in reply.get('Error', ''), reply
+        reply = call_as(path, approver, gid, 'DeviceAllowlistRequest', job=job)
+        assert 'only review queue entries' in reply.get('Error', ''), reply
+        print('PASS: only the approver may import a device allowlist decision or capture a '
+              'request', flush=True)
+
+        allowlist_file = root / 'device-allowlist.json'
+        signature_file = root / 'device-allowlist.sig'
+        allowlist_file.write_bytes(allowlist_body)
+        signature_file.write_bytes(device_signature)
+        allowlist_file.chmod(0o644)
+        signature_file.chmod(0o644)
+        result = subprocess.run(
+            [str(binaries / 'portstamp-device-allowlist'), '--socket', str(path), 'import',
+             '--request', device_request['id'], '--allowlist', str(allowlist_file),
+             '--signature', str(signature_file)],
+            capture_output=True, text=True, preexec_fn=drop_to(approver, gid), cwd='/')
+        assert result.returncode == 0, result.stderr
+        imported = json.loads(result.stdout)
+        assert imported['decision']['imported_by_uid'] == approver, imported
+        assert imported['decision']['allowlist_sha256'] == hashlib.sha256(
+            allowlist_body).hexdigest(), imported
+        with sqlite3.connect(root / 'state' / 'ledger.sqlite3') as db:
+            stored = db.execute(
+                'SELECT request_id, allowlist_sha256, signature_hex, imported_by_uid, approver '
+                'FROM device_allowlist_decisions').fetchall()
+        assert len(stored) == 1, stored
+        assert stored[0][0] == device_request['id'] and stored[0][3] == approver, stored
+        assert stored[0][1] == hashlib.sha256(allowlist_body).hexdigest(), stored
+        assert stored[0][2] == device_signature.hex(), stored
+        assert broker.grants() == 0, 'the decision asked the broker for a mount'
+        print('PASS: the approver imports the signed body through the CLI and the exact bytes '
+              'are recorded; no mount was requested', flush=True)
+
         # The console runs in the approver's own uid, so its key is its own regular 0600 file.
         key = root / 'console.key'
         shutil.copyfile(keys.signing, key)
@@ -522,8 +658,38 @@ def prove_roles(root):
         assert_held(after)
         print('PASS: the exact signed decision is recorded with imported_by_uid the approver, '
               'and the job stays partial and held', flush=True)
+
+        # Role rotation with the same trust: the account that captured a request must not be able
+        # to decide it by ID after it moves to the approver seat, and the check must precede any
+        # already-recorded decision.
+        rotation = call_as(path, operator, gid, 'DeviceAllowlistRequest', job=job)
+        assert 'DeviceAllowlistRecord' in rotation, rotation
+        rotation_id = rotation['DeviceAllowlistRecord']['request']['id']
+        daemon.close()
+        # The intake root follows the operator seat, as provisioning would.
+        os.chown(daemon.intake, approver, service)
+        daemon.start('--waiver-trust', str(trust), '--operator-uid', str(approver),
+                     '--approver-uid', str(operator), '--device-trust', str(device_trust),
+                     '--mediad-socket', str(broker.socket), timeout=30)
+        rotated_at = int(time.time())
+        rotated = usb.allowlist_body([usb.entry(descriptor='d' * 64)],
+                                     issued=rotated_at - 60)
+        rotated_signature = keys.sign(rotated)
+        reply = call_as(path, operator, gid, 'DeviceAllowlistImport', request_id=rotation_id,
+                        allowlist=rotated.decode(), signature=rotated_signature.hex())
+        assert 'not the current operator' in reply.get('Error', ''), reply
+        reply = call_as(path, approver, gid, 'DeviceAllowlistImport', request_id=rotation_id,
+                        allowlist=rotated.decode(), signature=rotated_signature.hex())
+        assert 'only the approver' in reply.get('Error', ''), reply
+        with sqlite3.connect(root / 'state' / 'ledger.sqlite3') as db:
+            recorded = db.execute(
+                'SELECT COUNT(*) FROM device_allowlist_decisions').fetchone()[0]
+        assert recorded == 1, recorded
+        print('PASS: after a role rotation the former operator cannot decide its own request by '
+              'ID, and the new operator cannot import either', flush=True)
     finally:
         daemon.close()
+        broker.close()
 
 
 def main():

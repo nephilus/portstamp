@@ -115,6 +115,32 @@ pub enum Request {
         job: i64,
         offset: u32,
     },
+    /// Captures one request for the attached, non-allowlisted device the media broker reports.
+    /// The request records the observation, the pinned policy and the entry an approver may sign;
+    /// it authorizes nothing and mounts nothing.
+    DeviceAllowlistRequest {
+        job: i64,
+    },
+    /// Imports a detached Ed25519-signed `portstamp-device-allowlist/1` body as the decision for
+    /// one captured request. `allowlist` is the exact JSON text the approver signed (UTF-8) and
+    /// `signature` its 64-byte detached signature in hex. It records evidence; the broker still
+    /// verifies the provisioned body itself before any mount.
+    DeviceAllowlistImport {
+        request_id: String,
+        allowlist: String,
+        signature: String,
+    },
+    DeviceAllowlistShow {
+        id: String,
+    },
+    DeviceAllowlistList {
+        job: i64,
+        offset: u32,
+    },
+    /// Captured requests the authenticated approver may decide now, newest first.
+    DeviceAllowlistQueue {
+        offset: u32,
+    },
     /// The appliance-wide audit health, warning and open durable hold. Read-only, and available
     /// in every role so the console can stay up and explain why work is stopped.
     Audit,
@@ -187,6 +213,16 @@ pub enum Reply {
     DeviceGrant(Box<crate::device_allowlist::DeviceGrant>),
     DeviceGrants {
         grants: Vec<crate::device_allowlist::DeviceGrant>,
+        more: bool,
+    },
+    /// Boxed: a record carries the request text and the exact signed body it decided.
+    DeviceAllowlistRecord(Box<crate::device_allowlist::DeviceAllowlistRecord>),
+    DeviceAllowlistList {
+        ids: Vec<String>,
+        more: bool,
+    },
+    DeviceAllowlistQueue {
+        entries: Vec<crate::device_allowlist::DeviceAllowlistQueueEntry>,
         more: bool,
     },
     /// The current health observation and any open durable hold.
@@ -372,8 +408,13 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Reply> {
         | Request::WaiverRequest { .. }
         | Request::WaiverImport { .. }
         | Request::ReleaseImport { .. } => Duration::from_secs(120),
-        // A grant authorizes the device, waits for its block node and mounts a filesystem.
-        Request::DeviceMount { .. } | Request::DeviceRelease { .. } => Duration::from_secs(30),
+        // An import verifies a detached signature with OpenSSL before answering.
+        Request::DeviceAllowlistImport { .. } => Duration::from_secs(30),
+        // A grant authorizes the device, waits for its block node and mounts a filesystem; a
+        // capture asks the broker to list attached devices.
+        Request::DeviceMount { .. }
+        | Request::DeviceRelease { .. }
+        | Request::DeviceAllowlistRequest { .. } => Duration::from_secs(30),
         _ => Duration::from_secs(2),
     };
     stream.set_read_timeout(Some(read_timeout))?;

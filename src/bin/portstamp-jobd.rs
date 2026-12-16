@@ -10,6 +10,10 @@ mod clamd;
 mod custody;
 #[path = "jobd/delivery.rs"]
 mod delivery;
+#[path = "jobd/device_allowlist.rs"]
+mod device_allowlist;
+#[path = "jobd/device_trust.rs"]
+mod device_trust;
 #[path = "jobd/extract.rs"]
 mod extract;
 #[path = "jobd/fsutil.rs"]

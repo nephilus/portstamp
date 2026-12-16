@@ -3,7 +3,9 @@ use serde::Serialize;
 
 use crate::custody;
 use crate::fsutil;
-use crate::lib_contract::device_allowlist::DeviceGrant;
+use crate::lib_contract::device_allowlist::{
+    DeviceAllowlistEvidence, DeviceAllowlistRecord, DeviceGrant,
+};
 use crate::lib_contract::{Extraction, ObjectKind};
 use crate::protocol::{Coverage, Disposition, HoldReason, JobSummary, ObjectRow, Processing};
 use crate::scan::ScanEvidence;
@@ -46,6 +48,9 @@ struct Receipt<'a> {
 #[derive(Serialize)]
 struct Intake<'a> {
     device_grants: &'a [DeviceGrant],
+    /// Every captured device-allowlist request of this job and its recorded decision, if any. A
+    /// request is not an allowlist and no request here changed what the broker may mount.
+    device_allowlist_requests: Vec<DeviceAllowlistEvidence>,
 }
 
 #[derive(Serialize)]
@@ -179,6 +184,7 @@ pub struct ExportSnapshot {
     record: ScanRecord,
     release: Option<portstamp::release::ReleaseRecord>,
     grants: Vec<DeviceGrant>,
+    allowlist: Vec<DeviceAllowlistRecord>,
     request: String,
     peer_uid: u32,
 }
@@ -214,6 +220,7 @@ impl ExportSnapshot {
                 .context("job has no recorded scan decision")?,
             release: ledger.latest_release(job)?,
             grants: ledger.device_grants(job)?,
+            allowlist: ledger.device_allowlist_requests(job)?,
             request: ledger.request_id(job)?,
             peer_uid: ledger.peer_uid(job)?,
         })
@@ -242,6 +249,7 @@ pub(crate) fn render(custody: &custody::Custody, snapshot: &ExportSnapshot) -> R
         record,
         release,
         grants,
+        allowlist,
         request,
         peer_uid,
     } = snapshot;
@@ -362,6 +370,7 @@ pub(crate) fn render(custody: &custody::Custody, snapshot: &ExportSnapshot) -> R
             .collect(),
         intake: Intake {
             device_grants: grants.as_slice(),
+            device_allowlist_requests: allowlist.iter().map(|record| record.evidence()).collect(),
         },
     };
     let mut out = serde_json::to_vec_pretty(&receipt)?;

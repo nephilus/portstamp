@@ -175,7 +175,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         Screen::Active if app.active_is_terminal() => {
             " l release  o objects  e export receipt  h history  r refresh  q quit"
         }
-        Screen::Active => " r refresh  c cancel  o objects  h history  q quit",
+        Screen::Active => " r refresh  c cancel  o objects  w allowlist request  q quit",
         Screen::History => {
             " up/down move  left/right page  r refresh  enter reattach  i intake  q quit"
         }
