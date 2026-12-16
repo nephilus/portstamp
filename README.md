@@ -190,8 +190,8 @@ not an automated gate.
 `tests/release.py --roles` (the two-account release proof) is a **CI gate**: CI runs
 `tests/release.py` for the single-account proofs and `tests/release.py --roles` with three numeric
 UIDs under `sudo --preserve-env=... unshare --net`, creating no accounts. The role proof proves
-only the operator account may capture a release request and trigger its preflight, the approver account
-cannot capture and cannot import as the operator, and the approver queue shows scheme, profile,
+only the operator account may capture a release request and trigger its preflight, the approver
+cannot capture, the operator cannot import, and the approver queue shows scheme, profile,
 destination and evidence digest while hiding a request whose live profile advertisement no longer
 matches; the approver imports the signed decision without supplying destination credentials, and
 the operator observes the issued capability. A local `tests/release.py` run without `--roles`
