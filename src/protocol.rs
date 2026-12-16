@@ -414,8 +414,11 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Reply> {
         | Request::WaiverRequest { .. }
         | Request::WaiverImport { .. }
         | Request::ReleaseImport { .. } => Duration::from_secs(120),
-        // A capture runs the bounded read-only preflight before it records anything. The
-        // uploader caps its preflight network check at 60 s, inside this 120 s deadline.
+        // A capture runs the read-only preflight before it records anything. The console's
+        // 120 s deadline is not a cumulative preflight bound: each HTTP request uses the
+        // uploader's --request-timeout-secs and jobd also waits 120 s on the uploader socket; a
+        // check that exceeds 120 s is recorded as a jobd-side refusal while the uploader may
+        // still finish its own attempt.
         Request::ReleaseRequest { .. } | Request::ReleaseProfiles => Duration::from_secs(120),
         // An import verifies a detached signature with OpenSSL before answering.
         Request::DeviceAllowlistImport { .. } => Duration::from_secs(30),

@@ -108,10 +108,15 @@ authentication already exercised by delivery. None writes, creates, uploads or c
 
 An unknown scheme is refused before any credential is used, as `destination.rs` refuses one today.
 Profile load validates the destination with this same scheme syntax before any profile can be
-advertised, so userinfo, query or fragment components are refused at startup. The uploader caps
-each preflight network check at 60 s (or the lower `--request-timeout-secs`), inside the 120 s
-jobd/console `ReleaseRequest` RPC deadline; a transport or uploader failure records a jobd-side
-refused row (`uploader_uid` 0, evidence source `jobd`) with the bounded reason. jobd releases its
+advertised, so userinfo, query or fragment components are refused at startup. Timeouts are per
+HTTP request, not cumulative: OCI uses `--request-timeout-secs` (default 3600 s) for each auth,
+token and `HEAD` HTTP request (including retries), and S3 uses the same value for each list/head
+request. A multi-step check can therefore exceed jobd's 120 s uploader-socket read
+timeout and the console's 120 s `ReleaseRequest` RPC deadline; jobd then records a jobd-side
+refused row with the timeout reason while the uploader may still finish, and the console may see
+the RPC timeout. Lower `--request-timeout-secs` to keep checks inside 120 s. Any transport or
+uploader failure records a jobd-side refused row (`uploader_uid` 0, evidence source `jobd`) with
+the bounded reason. jobd releases its
 engine lock across the network preflight; a concurrent job or custody change in that window is
 caught by `check_binding` at import and the worker's verification before any capability issues,
 though the request record may remain for the prepared manifest. The uploader's in-memory nonce set

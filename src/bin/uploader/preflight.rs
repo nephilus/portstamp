@@ -15,10 +15,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::options::Config;
 
-/// Upper bound for one read-only preflight network check. Kept below the 120 s jobd RPC
-/// deadline even when the uploader's per-request delivery timeout is larger.
-const MAX_PREFLIGHT_TIMEOUT_SECS: u64 = 60;
-
 pub fn run(config: &Config, request: &PreflightRequest) -> PreflightOutcome {
     let observed = now();
     let expires = observed.saturating_add(PREFLIGHT_TTL_SECS);
@@ -74,10 +70,10 @@ pub fn run(config: &Config, request: &PreflightRequest) -> PreflightOutcome {
             "profile {} names another destination",
             request.profile
         );
-        // The console/jobd RPC deadline is 120 s; cap the preflight network check below it so
-        // the uploader answers and jobd can record a refusal instead of timing out first.
-        let timeout =
-            Duration::from_secs(config.request_timeout_secs.min(MAX_PREFLIGHT_TIMEOUT_SECS));
+        // Each HTTP request of the check uses the uploader's configured per-request timeout;
+        // the whole preflight is not cumulatively bounded, so a slow multi-step check can exceed
+        // jobd's 120 s uploader-socket read timeout and be recorded as a jobd-side refusal.
+        let timeout = Duration::from_secs(config.request_timeout_secs);
         match scheme {
             "oci" => crate::registry::preflight(
                 &request.destination,

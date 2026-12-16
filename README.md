@@ -134,9 +134,14 @@ profile list or preflight frame, or fails a transport check: `uploader_uid` 0 an
 seen-nonce set is in-memory defense-in-depth; durable single-use is the ledger primary key and
 claim. A profile is loaded only after its destination passes the scheme's own syntax validation
 (userinfo, query and fragment rejected), so a credential embedded in a destination is a startup
-configuration error and is never advertised. The uploader caps its preflight network check at 60 s
-(when `--request-timeout-secs` is larger), inside the 120 s jobd/console `ReleaseRequest` RPC
-deadline, so a failure is recorded instead of the client timing out first.
+configuration error and is never advertised. Preflight timeouts are per HTTP request, not a
+cumulative deadline: OCI uses `--request-timeout-secs` (default 3600 s) for each authentication,
+token and `HEAD` HTTP request, including retries, and S3 uses the same value for each list/head
+request, so a slow multi-step check can exceed the 120 s
+jobd/uploader-socket read timeout and the console's 120 s `ReleaseRequest` RPC read timeout. When
+that happens jobd records a refused jobd-side attempt and the console may see the RPC timeout while
+the uploader's attempt finishes in the background; lower `--request-timeout-secs` to keep checks
+inside the RPC deadline.
 
 A passing result is embedded as the request's `preflight` block inside the request digest; the
 format tag stays `portstamp-release-request/1` and the field is optional on older stored records,
