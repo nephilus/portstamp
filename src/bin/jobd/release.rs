@@ -95,6 +95,7 @@ fn derived_from_frozen(files: &[FrozenFile]) -> Vec<ReleaseDerived> {
 pub(crate) struct Prepared {
     pub job: i64,
     pub input: contract::ReleaseInput,
+    pub scheme: String,
     pub job_request: String,
     pub uid: u32,
     pub requested_unix: u64,
@@ -138,7 +139,7 @@ pub(crate) fn prepare(
             .any(|destination| destination == &input.destination),
         "destination is not allowed by the release policy"
     );
-    portstamp::preflight::scheme_of(&input.destination)?;
+    let scheme = portstamp::preflight::validate_destination_syntax(&input.destination)?.to_owned();
     let summary = ledger.job(job)?.context("unknown job")?;
     ensure!(
         summary.processing == Processing::Reported,
@@ -158,6 +159,7 @@ pub(crate) fn prepare(
     Ok(Prepared {
         job,
         input,
+        scheme,
         job_request: ledger.request_id(job)?,
         uid,
         requested_unix,
@@ -191,7 +193,7 @@ pub(crate) fn capture(
         "the preflight names another destination"
     );
     ensure!(
-        preflight.scheme == portstamp::preflight::scheme_of(&prepared.input.destination)?,
+        preflight.scheme == prepared.scheme,
         "the preflight scheme does not match the destination"
     );
     // Freshness is judged at capture time: prepare()'s timestamp precedes the profile
@@ -217,6 +219,7 @@ pub(crate) fn capture(
         coverage: prepared.coverage,
         disposition: prepared.disposition,
         scan_decision: prepared.scan_decision,
+        scheme: Some(prepared.scheme),
         input: prepared.input,
         preflight: Some(preflight),
     };
@@ -235,6 +238,7 @@ pub(crate) fn check_binding(
         ledger.request_id(request.job)? == request.job_request,
         "the job request changed since the release request"
     );
+    request.recorded_scheme()?;
     let derived = derived_from_frozen(&custody.frozen_manifest(request.job)?);
     let observed = Evidence::capture(ledger, request.job, derived)?;
     ensure!(
@@ -292,6 +296,8 @@ pub(crate) fn check_decision(
         decision.destination == request.input.destination,
         "decision does not name the requested destination"
     );
+    let request_scheme = request.recorded_scheme()?;
+    contract::check_decision_scheme(decision, request_scheme)?;
     ensure!(
         request.requested_unix <= decision.issued_unix
             && decision.issued_unix <= at
@@ -463,6 +469,9 @@ fn run(
             .any(|destination| destination == &request.input.destination),
         "release destination is no longer permitted by the release policy"
     );
+    let request_scheme = request.recorded_scheme()?;
+    contract::check_decision_scheme_fields(&imported.signed_json, &imported.decision)?;
+    contract::check_decision_scheme(&imported.decision, request_scheme)?;
     let at = contract::now()?;
     ensure!(
         imported.decision.issued_unix <= at && at < imported.decision.expires_unix,
@@ -568,6 +577,7 @@ mod tests {
             coverage: crate::protocol::Coverage::CompleteConfiguredInspection,
             disposition: crate::protocol::Disposition::Held,
             scan_decision: "fresh".into(),
+            scheme: Some("s3".into()),
             input: ReleaseInput {
                 destination: "s3://approved".into(),
                 justification: "approved migration".into(),
@@ -605,6 +615,8 @@ mod tests {
             policy_id: "release-policy-1".into(),
             outcome: ReleaseOutcome::Approved,
             destination: "s3://approved".into(),
+            scheme: Some("s3".into()),
+            acknowledged_scheme: Some("s3".into()),
             justification: "approved".into(),
             issued_unix: 11,
             expires_unix: 100,

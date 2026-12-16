@@ -85,6 +85,9 @@ struct Release<'a> {
     policy_id: &'a str,
     policy_sha256: &'a str,
     destination: &'a str,
+    scheme: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acknowledged_scheme: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     issued_unix: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -326,6 +329,11 @@ pub(crate) fn render(custody: &custody::Custody, snapshot: &ExportSnapshot) -> R
         policy_id: &record.request.policy_id,
         policy_sha256: &record.request.policy_sha256,
         destination: &record.request.input.destination,
+        scheme: record.request.recorded_scheme().unwrap_or("unknown"),
+        acknowledged_scheme: record
+            .decision
+            .as_ref()
+            .and_then(|decision| decision.decision.acknowledged_scheme.as_deref()),
         issued_unix: record
             .decision
             .as_ref()

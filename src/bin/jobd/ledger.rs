@@ -3565,6 +3565,7 @@ mod tests {
             coverage: crate::protocol::Coverage::CompleteConfiguredInspection,
             disposition: crate::protocol::Disposition::Held,
             scan_decision: "fresh".into(),
+            scheme: Some("s3".into()),
             input: crate::lib_contract::release::ReleaseInput {
                 destination: "s3://approved".into(),
                 justification: "approved migration".into(),
@@ -3635,6 +3636,10 @@ mod tests {
             policy_id: request.policy_id.clone(),
             outcome,
             destination: request.input.destination.clone(),
+            scheme: Some("s3".into()),
+            acknowledged_scheme: (outcome
+                == crate::lib_contract::release::ReleaseOutcome::Approved)
+                .then(|| "s3".into()),
             justification: "approved".into(),
             issued_unix: 2,
             expires_unix: 100,

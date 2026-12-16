@@ -49,6 +49,7 @@ sys.path.insert(0, str(PROJECT / 'dev-harness'))
 import pipeline
 from pipeline import BINS, Daemon, assert_held, poll
 import jobd_client
+import release as release_ci
 import usb
 import waiver
 from waiver import APPROVED_CLASS, POLICY, Keys, decision_body, trust_file
@@ -162,6 +163,152 @@ class Peer:
         return {'Error': 'this peer answers only the approver queue, review and import'}
 
 
+class ReleasePeer:
+    """Test-only release peer: one canonical pending request and one recorded import."""
+
+    def __init__(self, directory, record, digest, keys):
+        self.record, self.digest, self.keys = record, digest, keys
+        self.imports = []
+        self.socket = directory / 'release-approval.sock'
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(os.fspath(self.socket))
+        self.listener.listen(8)
+        self.listener.settimeout(0.2)
+        self.stopped = False
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stopped = True
+        self.thread.join(timeout=5)
+        self.listener.close()
+        try:
+            self.socket.unlink()
+        except OSError:
+            pass
+
+    def serve(self):
+        while not self.stopped:
+            try:
+                conn, _ = self.listener.accept()
+            except (TimeoutError, socket.timeout):
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(5)
+                try:
+                    (size,) = struct.unpack('>I', jobd_client.read_exact(conn, 4))
+                    envelope = json.loads(jobd_client.read_exact(conn, size))
+                    reply = self.answer(envelope['payload'])
+                except (EOFError, ValueError, KeyError, OSError):
+                    continue
+                body = json.dumps({'version': jobd_client.VERSION, 'payload': reply}).encode()
+                conn.sendall(struct.pack('>I', len(body)) + body)
+
+    def answer(self, request):
+        id = self.record['request']['id']
+        if isinstance(request, dict) and 'ReleaseQueue' in request:
+            if self.record['decision']:
+                return {'ReleaseQueue': {'entries': [], 'more': False}}
+            preflight = self.record['request']['preflight']
+            entry = {
+                'id': id,
+                'job': self.record['request']['job'],
+                'requested_by_uid': self.record['request']['requested_by_uid'],
+                'destination': self.record['request']['input']['destination'],
+                'profile': preflight['profile'],
+                'scheme': preflight['scheme'],
+                'evidence_sha256': preflight['evidence_sha256'],
+                'observed_unix': preflight['observed_unix'],
+                'expires_unix': preflight['expires_unix'],
+            }
+            return {'ReleaseQueue': {'entries': [entry], 'more': False}}
+        if isinstance(request, dict) and request.get('ReleaseShow', {}).get('id') == id:
+            return {'ReleaseRecord': self.record}
+        if isinstance(request, dict) and 'ReleaseImport' in request:
+            decision, signature = request['ReleaseImport']['decision'], request[
+                'ReleaseImport']['signature']
+            self.imports.append((decision, signature))
+            parsed = json.loads(decision)
+            self.record['decision'] = {
+                'decision': parsed,
+                'signed_json': decision,
+                'signature_hex': signature,
+                'approver': release_ci.APPROVER,
+                'key_sha256': key_sha256(self.keys),
+                'imported_by_uid': os.geteuid(),
+                'imported_unix': int(time.time()),
+            }
+            self.record['status']['state'] = 'issued'
+            return {'ReleaseRecord': self.record}
+        if isinstance(request, dict) and 'ReleaseStatus' in request:
+            return {'ReleaseStatus': self.record['status']}
+        return {'Error': 'this peer answers only the release approver queue, review and import'}
+
+
+def canonical_release_record(keys, job, uid, now, scheme='s3', destination=None):
+    if destination is None:
+        destination = (release_ci.OCI_DESTINATION if scheme == 'oci'
+                       else release_ci.NFS_DESTINATION if scheme == 'nfs'
+                       else release_ci.DESTINATION)
+    preflight = {
+        'format': 'portstamp-release-preflight/1',
+        'nonce': 'a' * 32,
+        'profile': release_ci.PROFILE,
+        'scheme': scheme,
+        'destination': destination,
+        'verdict': 'pass',
+        'evidence_sha256': 'b' * 64,
+        'observed_unix': now,
+        'expires_unix': now + 900,
+    }
+    request = {
+        'format': 'portstamp-release-request/1',
+        'id': 'c' * 64,
+        'job': job,
+        'job_request': 'req-release-approval-fixture',
+        'requested_by_uid': uid,
+        'requested_unix': now,
+        'policy_id': release_ci.POLICY,
+        'policy_sha256': 'e' * 64,
+        'approver_key_sha256': key_sha256(keys),
+        'manifest_sha256': 'd' * 64,
+        'scan_sha256': 'f' * 64,
+        'definitions_digest': '1' * 64,
+        'original_count': 1,
+        'derived_count': 0,
+        'coverage': 'partial',
+        'disposition': 'held',
+        'scan_decision': 'fresh',
+        'scheme': scheme,
+        'input': {
+            'destination': destination,
+            'justification': 'Synthetic release approval console proof',
+        },
+        'preflight': preflight,
+    }
+    body = json.dumps(request, separators=(',', ':'))
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    status = {
+        'request_id': request['id'],
+        'job': job,
+        'state': 'pending',
+        'detail': '',
+        'manifest_sha256': request['manifest_sha256'],
+        'destination': destination,
+        'profile': release_ci.PROFILE,
+        'updated_unix': now,
+    }
+    return {
+        'request': request,
+        'request_sha256': digest,
+        'request_json': body,
+        'decision': None,
+        'status': status,
+    }, request, body, digest
+
+
 # Runs one command as a uid: the console's own account, never a login shell.
 DROP = ('import os,sys; uid,gid=map(int,sys.argv[1:3]); os.setgroups([]); os.setgid(gid); '
         'os.setuid(uid); os.execv(sys.argv[3], sys.argv[3:])')
@@ -174,10 +321,13 @@ class Pane:
     account can read, so it never depends on the caller's cwd or TMUX_TMPDIR.
     """
 
-    def __init__(self, root, binary, path, key, uid=None, gid=None):
+    def __init__(self, root, binary, path, key, uid=None, gid=None, release=False):
         self.base = ['tmux', '-L', f'pstamp-approval-{os.getpid()}', '-f', '/dev/null']
         self.env = dict(os.environ, TMUX_TMPDIR=str(root))
-        command = [str(binary), '--socket', str(path), '--approver-key', str(key)]
+        flag = '--release-approver-key' if release else '--approver-key'
+        command = [str(binary), '--socket', str(path), flag, str(key)]
+        self.header = (' PORTSTAMP / RELEASE APPROVER CONSOLE\n' if release
+                       else ' PORTSTAMP / APPROVER CONSOLE\n')
         if uid is not None:
             # The console runs in the approver's own uid, with no supplementary groups.
             command = [sys.executable, '-c', DROP, str(uid), str(gid), *command]
@@ -197,7 +347,7 @@ class Pane:
             rows = rendered.splitlines()
             if ready_row and (len(rows) != ready_row or 'a approve' not in rows[-3]):
                 return None
-            if not rendered.startswith(' PORTSTAMP / APPROVER CONSOLE\n'):
+            if not rendered.startswith(self.header):
                 return None  # tmux can expose the old scrolled buffer during a resize.
             return rendered if all(word in rendered for word in needles) else None
         try:
@@ -217,6 +367,174 @@ class Pane:
     def close(self):
         subprocess.run([*self.base, 'kill-server'], capture_output=True, check=False,
                        env=self.env)
+
+
+def prove_release_console(root):
+    keys = Keys(root)
+    record, request, body, digest = canonical_release_record(keys, 1, os.geteuid(), int(time.time()))
+    peer = ReleasePeer(root, record, digest, keys)
+    key = keys.signing
+    key.chmod(0o600)
+    pane = Pane(root, TUI, peer.socket, key, release=True)
+    try:
+        pane.wait('pending release requests', 'job 1',
+                  'scheme s3 / destination ' + release_ci.DESTINATION)
+        pane.keys('Enter')
+        pane.wait(f'request {request["id"]}', 'PENDING')
+        pane.keys('End')
+        pane.wait('destination: ' + release_ci.DESTINATION + ' / scheme: s3')
+        pane.keys('a')
+        pane.wait('reason for approval of release request')
+        reason = 'Synthetic release approver fixture approval'
+        pane.type(reason)
+        pane.keys('Enter')
+        pane.wait('Sign and import release approval?',
+                  'destination ' + release_ci.DESTINATION + ' / scheme s3',
+                  'acknowledge by typing the exact scheme s3 (typed -)')
+        pane.keys('y')
+        pane.wait('type the exact scheme s3 to acknowledge, then y')
+        assert not peer.imports, peer.imports
+        pane.type('oci')
+        pane.wait('(typed oci)')
+        pane.keys('y')
+        pane.wait('type the exact scheme s3 to acknowledge, then y', '(typed oci)')
+        assert not peer.imports, peer.imports
+        for _ in range(3):
+            pane.keys('BSpace')
+        pane.wait('(typed -)')
+        pane.type('s3')
+        pane.wait('(typed s3)')
+        pane.keys('y')
+        pane.wait('Release authorization recorded.', 'Verification is pending')
+        pane.keys('q')
+    finally:
+        pane.close()
+    assert len(peer.imports) == 1, peer.imports
+    decision_text, signature_hex = peer.imports[0]
+    decision = json.loads(decision_text)
+    assert decision['format'] == release_ci.DECISION_FORMAT, decision
+    assert decision['request_id'] == request['id'], decision
+    assert decision['request_sha256'] == digest, decision
+    assert decision['outcome'] == 'approved', decision
+    assert decision['destination'] == release_ci.DESTINATION, decision
+    assert decision['scheme'] == 's3' and decision['acknowledged_scheme'] == 's3', decision
+    assert decision['justification'] == reason, decision
+    assert decision['expires_unix'] - decision['issued_unix'] == VALIDITY_SECS, decision
+    assert decision_text.encode() == release_ci.decision_body(
+        record, justification=reason, issued=decision['issued_unix'],
+        expires=decision['expires_unix']), decision_text
+    assert signature_hex == keys.sign(decision_text.encode()).hex(), decision_text
+    peer.close()
+    print('PASS: the release approver console shows the scheme beside the destination, refuses '
+          'signing until the exact s3 scheme is typed on the confirmation screen, and signs '
+          'the exact decision/2 bytes with the pinned key', flush=True)
+
+    # OCI approval: no typed acknowledgement field, y signs immediately.
+    record, request, body, digest = canonical_release_record(
+        keys, 2, os.geteuid(), int(time.time()), scheme='oci')
+    peer = ReleasePeer(root, record, digest, keys)
+    pane = Pane(root, TUI, peer.socket, key, release=True)
+    try:
+        pane.wait('pending release requests', 'job 2',
+                  'scheme oci / destination ' + release_ci.OCI_DESTINATION)
+        pane.keys('Enter')
+        pane.wait(f'request {request["id"]}', 'PENDING')
+        pane.keys('End')
+        pane.wait('destination: ' + release_ci.OCI_DESTINATION + ' / scheme: oci')
+        pane.keys('a')
+        pane.wait('reason for approval of release request')
+        reason = 'Synthetic OCI release approval'
+        pane.type(reason)
+        pane.keys('Enter')
+        pane.wait('Sign and import release approval?',
+                  'destination ' + release_ci.OCI_DESTINATION + ' / scheme oci')
+        assert 'acknowledge by typing' not in pane.screen(), pane.screen()
+        assert 'y sign and record  n/Esc back' in pane.screen(), pane.screen()
+        pane.keys('y')
+        pane.wait('Release authorization recorded.', 'Verification is pending')
+        pane.keys('q')
+    finally:
+        pane.close()
+        peer.close()
+    assert len(peer.imports) == 1, peer.imports
+    decision = json.loads(peer.imports[0][0])
+    assert decision['scheme'] == 'oci' and decision['acknowledged_scheme'] is None, decision
+    assert peer.imports[0][1] == keys.sign(peer.imports[0][0].encode()).hex()
+    print('PASS: OCI approval needs no typed acknowledgement and signs decision/2 with null '
+          'acknowledged_scheme', flush=True)
+
+    # NFS approval: typing nfs must type the letters, including n, and then sign.
+    record, request, body, digest = canonical_release_record(
+        keys, 3, os.geteuid(), int(time.time()), scheme='nfs')
+    peer = ReleasePeer(root, record, digest, keys)
+    pane = Pane(root, TUI, peer.socket, key, release=True)
+    try:
+        pane.wait('pending release requests', 'job 3',
+                  'scheme nfs / destination ' + release_ci.NFS_DESTINATION)
+        pane.keys('Enter')
+        pane.wait(f'request {request["id"]}', 'PENDING')
+        pane.keys('End')
+        pane.wait('destination: ' + release_ci.NFS_DESTINATION + ' / scheme: nfs')
+        pane.keys('a')
+        pane.wait('reason for approval of release request')
+        reason = 'Synthetic NFS release approval'
+        pane.type(reason)
+        pane.keys('Enter')
+        pane.wait('Sign and import release approval?',
+                  'destination ' + release_ci.NFS_DESTINATION + ' / scheme nfs',
+                  'acknowledge by typing the exact scheme nfs (typed -)')
+        pane.type('nfs')
+        pane.wait('acknowledge by typing the exact scheme nfs (typed nfs)')
+        pane.keys('y')
+        pane.wait('Release authorization recorded.', 'Verification is pending')
+        pane.keys('q')
+    finally:
+        pane.close()
+        peer.close()
+    assert len(peer.imports) == 1, peer.imports
+    decision = json.loads(peer.imports[0][0])
+    assert decision['scheme'] == 'nfs' and decision['acknowledged_scheme'] == 'nfs', decision
+    assert peer.imports[0][1] == keys.sign(peer.imports[0][0].encode()).hex()
+    print('PASS: NFS approval accepts the typed letters nfs and signs acknowledged_scheme nfs',
+          flush=True)
+
+    # Denial: no acknowledgement prompt; y signs with null acknowledgement.
+    record, request, body, digest = canonical_release_record(
+        keys, 4, os.geteuid(), int(time.time()))
+    peer = ReleasePeer(root, record, digest, keys)
+    pane = Pane(root, TUI, peer.socket, key, release=True)
+    try:
+        pane.wait('pending release requests', 'job 4',
+                  'scheme s3 / destination ' + release_ci.DESTINATION)
+        pane.keys('Enter')
+        pane.wait(f'request {request["id"]}', 'PENDING')
+        pane.keys('d')
+        pane.wait('reason for denial of release request')
+        reason = 'Synthetic release denial'
+        pane.type(reason)
+        pane.keys('Enter')
+        pane.wait('Sign and import release denial?',
+                  'destination ' + release_ci.DESTINATION + ' / scheme s3')
+        assert 'acknowledge by typing' not in pane.screen(), pane.screen()
+        assert 'y sign and record  n/Esc back' in pane.screen(), pane.screen()
+        pane.keys('n')
+        pane.wait('reason for denial of release request')
+        assert not peer.imports, peer.imports
+        pane.keys('Enter')
+        pane.wait('Sign and import release denial?')
+        pane.keys('y')
+        pane.wait('Release authorization denied.', 'Nothing was transferred.')
+        pane.keys('q')
+    finally:
+        pane.close()
+        peer.close()
+    assert len(peer.imports) == 1, peer.imports
+    decision = json.loads(peer.imports[0][0])
+    assert decision['outcome'] == 'denied' and decision['scheme'] == 's3', decision
+    assert decision['acknowledged_scheme'] is None, decision
+    assert peer.imports[0][1] == keys.sign(peer.imports[0][0].encode()).hex()
+    print('PASS: a release denial needs no acknowledgement and signs null acknowledged_scheme',
+          flush=True)
 
 
 def prove_console(root):
@@ -701,6 +1019,8 @@ def main():
         raise RuntimeError('tmux is required to drive the real approver console')
     with tempfile.TemporaryDirectory(prefix='pstamp-approval-') as temp:
         prove_console(Path(temp))
+    with tempfile.TemporaryDirectory(prefix='pstamp-release-approval-') as temp:
+        prove_release_console(Path(temp))
     if not args.roles:
         print('SKIP: the real two-account daemon proof needs --roles', flush=True)
         return
