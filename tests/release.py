@@ -254,6 +254,23 @@ def capture_or_fail(daemon, job, **options):
     return reply['ReleaseRecord']
 
 
+def insert_decision_and_restart(daemon, trust, record, body, signature):
+    """Simulate a durable decision whose worker verification starts on a fresh daemon."""
+    request = record['request']
+    daemon.close()
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        db.execute(
+            'INSERT INTO release_decisions (request_id, request_sha256, decision_bytes, '
+            'signature_hex, approver, key_sha256, imported_by_uid, imported_unix) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (request['id'], record['request_sha256'], body.decode(), signature.hex(),
+             APPROVER, request['approver_key_sha256'], os.geteuid(), int(time.time())))
+        db.execute("UPDATE release_attempts SET state = 'verifying', "
+                   "detail = 'decision recorded; release verification starts' "
+                   'WHERE request_id = ?', (request['id'],))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+
+
 def decision_body(record, *, request_sha256=None, policy_id=None, issued=None, expires=None,
                   request_id=None, outcome='approved', destination=None,
                   justification='Synthetic release approver fixture decision',
@@ -403,6 +420,8 @@ def prove_capture_and_import(daemon):
          'requires an acknowledged_scheme field'),
         (decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=OMIT,
                        acknowledged_scheme=OMIT), 'cannot acknowledge'),
+        (decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=None,
+                       acknowledged_scheme=None), 'cannot carry scheme fields'),
     ):
         refused(daemon, foreign, keys.sign(foreign), needle)
     now = int(time.time())
@@ -610,24 +629,50 @@ def prove_worker_requires_explicit_acknowledgement_field(daemon):
     request = record['request']
     body = decision_body(record, acknowledged_scheme=OMIT)
     signature = keys.sign(body)
-    daemon.close()
-    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
-        db.execute(
-            'INSERT INTO release_decisions (request_id, request_sha256, decision_bytes, '
-            'signature_hex, approver, key_sha256, imported_by_uid, imported_unix) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            (request['id'], record['request_sha256'], body.decode(), signature.hex(),
-             APPROVER, request['approver_key_sha256'], os.geteuid(), int(time.time())))
-        db.execute("UPDATE release_attempts SET state = 'verifying', "
-                   "detail = 'decision recorded; release verification starts' "
-                   'WHERE request_id = ?', (request['id'],))
-    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    insert_decision_and_restart(daemon, trust, record, body, signature)
     refused_status = poll_state(daemon, job, {'refused'})
     assert 'requires an acknowledged_scheme field' in refused_status['detail'], refused_status
     assert capability(daemon, request['id']) is None
     assert attempt(daemon, request['id'])[0] == 'refused'
     print('PASS: the verification worker requires the explicit acknowledged_scheme key even for '
           'OCI approval where null is allowed', flush=True)
+
+
+def prove_worker_scheme_field_presence_by_version(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys, destinations=(OCI_DESTINATION,)))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    daemon.uploader.destination = OCI_DESTINATION
+    daemon.uploader.profile = 'lab-oci'
+
+    # /2 OCI approval with explicit null acknowledgement: durable worker accepts and issues.
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job, destination=OCI_DESTINATION, profile='lab-oci')
+    body = decision_body(record, acknowledged_scheme=None)
+    insert_decision_and_restart(daemon, trust, record, body, keys.sign(body))
+    poll_state(daemon, job, {'issued'})
+    assert capability(daemon, record['request']['id']) is not None
+
+    # /1 with explicit null scheme fields: durable worker refuses both keys.
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job, destination=OCI_DESTINATION, profile='lab-oci')
+    body = decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=None,
+                         acknowledged_scheme=None)
+    insert_decision_and_restart(daemon, trust, record, body, keys.sign(body))
+    refused_status = poll_state(daemon, job, {'refused'})
+    assert 'cannot carry scheme fields' in refused_status['detail'], refused_status
+    assert capability(daemon, record['request']['id']) is None
+
+    # /1 with both keys absent: durable worker accepts the legacy OCI decision.
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job, destination=OCI_DESTINATION, profile='lab-oci')
+    body = decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=OMIT,
+                         acknowledged_scheme=OMIT)
+    insert_decision_and_restart(daemon, trust, record, body, keys.sign(body))
+    poll_state(daemon, job, {'issued'})
+    assert capability(daemon, record['request']['id']) is not None
+    print('PASS: durable worker accepts explicit null on /2 OCI, refuses explicit null fields on '
+          '/1, and accepts /1 with both keys absent', flush=True)
 
 
 def prove_restart_reconciliation(daemon):
@@ -697,8 +742,32 @@ def prove_oci_default_and_legacy_decisions(daemon):
     assert imported['decision']['decision']['format'] == LEGACY_DECISION_FORMAT, imported
     assert imported['decision']['decision']['scheme'] is None, imported
     poll_state(daemon, job, {'issued'})
-    print('PASS: a stored portstamp-release-decision/1 decision remains valid for OCI and a '
-          '/1 s3 decision is refused', flush=True)
+
+    # /1 with explicit null scheme fields is refused; the same request still accepts /1 omitted.
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job, destination=OCI_DESTINATION, profile='lab-oci')
+    legacy_null = decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=None,
+                                acknowledged_scheme=None)
+    refused(daemon, legacy_null, keys.sign(legacy_null), 'cannot carry scheme fields')
+    assert stored(daemon, record['request']['id'])[2] is None
+    legacy = decision_body(record, format=LEGACY_DECISION_FORMAT, scheme=OMIT,
+                           acknowledged_scheme=OMIT)
+    import_decision(daemon, legacy, keys.sign(legacy))
+    poll_state(daemon, job, {'issued'})
+
+    # /2 denial: omitted key refused, explicit null accepted.
+    job = daemon.scan('oversized.bin')['job']
+    record = capture_or_fail(daemon, job, destination=OCI_DESTINATION, profile='lab-oci')
+    denied_omitted = decision_body(record, outcome='denied', acknowledged_scheme=OMIT)
+    refused(daemon, denied_omitted, keys.sign(denied_omitted),
+            'requires an acknowledged_scheme field')
+    denied_null = decision_body(record, outcome='denied', acknowledged_scheme=None)
+    imported = import_decision(daemon, denied_null, keys.sign(denied_null))['ReleaseRecord']
+    assert imported['decision']['decision']['outcome'] == 'denied', imported
+    assert imported['decision']['decision']['acknowledged_scheme'] is None, imported
+    poll_state(daemon, job, {'denied'})
+    print('PASS: stored /1 OCI decisions remain valid with fields absent, /1 explicit null fields '
+          'are refused, and /2 denial requires an explicit null acknowledgement key', flush=True)
 
 
 def prove_nfs_requires_acknowledgement(daemon):
@@ -977,6 +1046,7 @@ def main():
         prove_empty_digest,
         prove_worker_rechecks_scheme_acknowledgement,
         prove_worker_requires_explicit_acknowledgement_field,
+        prove_worker_scheme_field_presence_by_version,
         prove_restart_reconciliation,
     ]
     for proof in proofs:

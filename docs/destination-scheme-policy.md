@@ -92,7 +92,12 @@ Automated and CI-run:
     spurious, denied-without-key and `/1` decisions are refused; a matching decision issues and
     its receipt carries both fields.
   - The verification worker refuses a durably inserted `/2` OCI decision whose
-    `acknowledged_scheme` key is omitted, proving the explicit presence check runs there too.
+    `acknowledged_scheme` key is omitted, accepts one with explicit null, refuses a durably
+    inserted `/1` decision with explicit null scheme fields, and accepts a `/1` OCI decision
+    with both scheme keys absent.
+  - Import rejects a `/2` denial with the acknowledgement key omitted and accepts explicit null;
+    it rejects `/1` OCI decisions carrying explicit null scheme fields while accepting `/1` OCI
+    decisions with both keys absent.
 - `tests/approval.py` (CI runs the console proof): drives the real release approver TUI in an
   80x24 tmux pane against a protocol-faithful peer. It proves the queue and review screens show
   the scheme beside the destination; `y` without typing `s3` is refused locally; typing `oci` and

@@ -239,8 +239,9 @@ inserted durably; NFS approval requires `acknowledged_scheme: nfs` and carries i
 decision and receipt; S3 approval requires `acknowledged_scheme: s3`, refuses missing, wrong,
 mismatched, spurious and `/1` decisions, and carries both fields into the decision and receipt.
 The same tests prove an omitted `acknowledged_scheme` key is refused for S3/NFS approval, OCI
-approval and denial, and the worker refuses a durably inserted `/2` OCI decision with the key
-omitted even though null would be accepted.
+approval and denial; the worker accepts a durably inserted `/2` OCI decision with explicit null,
+refuses one with the key omitted, refuses a `/1` decision carrying explicit null scheme fields,
+and accepts a `/1` OCI decision with both keys absent.
 `tests/approval.py` drives the real release approver console in an 80x24 tmux pane against a
 protocol-faithful peer and proves the scheme beside the destination in queue and review, local
 refusal of `y` before typing the exact scheme, local refusal of a wrong typed scheme, exact
