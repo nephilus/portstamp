@@ -22,7 +22,7 @@ reason; it stops the run until the operator retries it after freeing space or ca
 - `root-cancel` cancels a held or active child; cancelling a held child closes it and lets the run advance.
 - `root-advance` advances after a child's delivery receipt is recorded, a release is denied/refused/expired, or a waiver is resolved (recording `delivered`, `denied`, `refused`, `expired`, `waived_approved` or `waived_denied`).
 - `root-delivery-cleanup` deletes only the delivered job's expanded derived output files for deliveries with a committed Delivered result, records `derived_cleanups`, keeps originals and derived hashes/ancestry in ledger and receipt, and shows `deleted_after_delivery` on a later receipt export.
-- `root-explicit-cleanup` leaves pre-upgrade delivered output trees untouched on startup/reap/root advance; `portstamp-cleanup --socket <jobd.sock>` reports candidates without deleting and `--apply` deletes only those output trees, recording any per-job failure without stopping later candidates.
+- `root-explicit-cleanup` leaves pre-upgrade delivered output trees untouched on startup/reap/root advance; `portstamp-cleanup --socket <jobd.sock>` reports candidates without deleting and `--apply` deletes only those output trees, recording any per-job failure (including unreadable custody/frozen-manifest candidates listed as `unreadable`) without stopping later candidates.
 - `root-restart` keeps the durable run and held child across a jobd restart; restart does not auto-retry a held child.
 
 ## How to get to it (user POV)
@@ -70,10 +70,10 @@ Preconditions:
   PASS lines for loose-file refusal, the flat strict formula, capacity hold/retry/cancel,
   restart-without-auto-retry, denied/refused/expired-release advance, active-worker release
   blocking, and waiver-resolved advance; run
-  `python3 -B tests/oci.py --only prove_root_run_delivery_cleanup,prove_late_delivery_result_after_expiry_keeps_output,prove_explicit_cleanup_of_pre_upgrade_delivery,prove_pending_delivered_root_child_without_obligation_keeps_output,prove_cleanup_failure_does_not_stop_later_jobs`
+  `python3 -B tests/oci.py --only prove_root_run_delivery_cleanup,prove_late_delivery_result_after_expiry_keeps_output,prove_explicit_cleanup_of_pre_upgrade_delivery,prove_pending_delivered_root_child_without_obligation_keeps_output,prove_explicit_cleanup_handles_unreadable_candidate,prove_cleanup_failure_does_not_stop_later_jobs`
   and observe the PASS lines for delivered cleanup, late-success output preservation, explicit
-  report-only/`--apply` cleanup, obligationless root-child advancement, and per-job failure
-  continuation.
+  report-only/`--apply` cleanup, obligationless root-child advancement, unreadable-candidate
+  continuation, and per-job failure continuation.
 - **Explicit cleanup command.** For a delivered job whose output tree has no cleanup row, run
   `portstamp-cleanup --socket <SOCKET>` for a report-only JSON listing (job, request, output tree
   path, files, bytes, manifest digest), then `portstamp-cleanup --socket <SOCKET> --apply` to
@@ -101,7 +101,9 @@ Preconditions:
   outputs are untouched by startup/reap/root advance and require the explicit `portstamp-cleanup`
   dry run then `--apply`; a pending delivered root child without an obligation is marked
   delivered and advances without deletion. A late Delivered arriving after expiry is recorded
-  Failed with no digest and leaves output intact. A cleanup failure is recorded per job, surfaced
-  in the operator report, and does not stop later jobs from cleaning.
+  Failed with no digest and leaves output intact. A cleanup failure, including an unreadable
+  candidate whose custody/frozen manifest cannot be opened, is recorded per job and listed in the
+  report (`unreadable` on the candidate) without stopping later candidates from being listed or
+  cleaned.
 - The active screen prints the detail on one 80-column line and truncates it; the full formula
   values are in the job's `Status` reply and ledger row.

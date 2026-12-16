@@ -278,6 +278,11 @@ pub struct CleanupCandidate {
     pub files: u64,
     pub bytes: u64,
     pub manifest_sha256: String,
+    /// Present when the candidate could not be prepared (for example a missing custody
+    /// directory or frozen manifest). The entry is still listed in a dry run and its failure is
+    /// recorded per job; `files`, `bytes` and `manifest_sha256` are empty/zero in that case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
 }
 
 /// One per-job recorded cleanup failure. The entry stays in the report until a later cleanup

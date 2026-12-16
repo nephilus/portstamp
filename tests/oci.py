@@ -2102,6 +2102,84 @@ def prove_pending_delivered_root_child_without_obligation_keeps_output(daemon, r
           'child output intact', flush=True)
 
 
+def prove_explicit_cleanup_handles_unreadable_candidate(daemon, registry):
+    keys = release.Keys(daemon.root)
+    start(daemon, keys, registry)
+    jobs = []
+    for _ in range(2):
+        job = daemon.scan('nested.zip')['job']
+        before = daemon.export(job)
+        assert before['derived']['status'] == 'verified' and before['derived']['files'], before
+        job_dir = daemon.root / 'state' / 'jobs' / str(job)
+        output_dir = job_dir / 'output'
+        snapshot = copy_tree_files(output_dir)
+        record = authorize(daemon, keys, job, registry.destination)
+        reply = deliver(daemon, job, record['request']['id'])
+        assert 'Error' not in reply, reply
+        delivery(daemon, job, {'delivered'})
+
+        def cleaned(target=job):
+            with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+                row = db.execute(
+                    'SELECT job FROM derived_cleanups WHERE job = ?', (target,)).fetchone()
+            return True if row is not None else None
+
+        pipeline.poll(cleaned, timeout=30, interval=0.05)
+        jobs.append((job, job_dir, output_dir, snapshot))
+    valid, valid_dir, valid_output, valid_snapshot = jobs[0]
+    broken, broken_dir, broken_output, broken_snapshot = jobs[1]
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        for job, *_ in jobs:
+            db.execute('DELETE FROM derived_cleanups WHERE job = ?', (job,))
+            db.execute('DELETE FROM derived_cleanup_obligations WHERE job = ?', (job,))
+            db.execute('DELETE FROM derived_cleanup_failures WHERE job = ?', (job,))
+    for _, _, output_dir, snapshot in jobs:
+        restore_tree_files(output_dir, snapshot)
+    (broken_dir / 'frozen.json').unlink()
+
+    code, report, error = run_cleanup_cli(daemon, False)
+    assert code == 0, (code, report, error)
+    assert [item['job'] for item in report['candidates']] == [valid, broken], report
+    valid_candidate, broken_candidate = report['candidates']
+    assert valid_candidate.get('unreadable') is None, valid_candidate
+    assert valid_candidate['files'] > 0 and valid_candidate['bytes'] > 0, valid_candidate
+    assert broken_candidate.get('unreadable'), broken_candidate
+    assert 'frozen' in broken_candidate['unreadable'].lower(), broken_candidate
+    assert any(item['job'] == broken for item in report['failures']), report
+    assert all(item['job'] != valid for item in report['failures']), report
+    assert copy_tree_files(valid_output) == valid_snapshot
+    assert copy_tree_files(broken_output) == broken_snapshot
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        failure = db.execute(
+            'SELECT detail, attempts FROM derived_cleanup_failures WHERE job = ?',
+            (broken,)).fetchone()
+        assert failure is not None and failure[0], failure
+
+    code, report, error = run_cleanup_cli(daemon, True)
+    assert code != 0, (code, report, error)
+    assert report['apply'] is True, report
+    assert [item['job'] for item in report['cleaned']] == [valid], report
+    assert any(item['job'] == broken for item in report['failures']), report
+    assert not any(path.is_file() for path in valid_output.rglob('*'))
+    assert copy_tree_files(broken_output) == broken_snapshot
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        valid_row = db.execute(
+            'SELECT job FROM derived_cleanups WHERE job = ?', (valid,)).fetchone()
+        broken_row = db.execute(
+            'SELECT job FROM derived_cleanups WHERE job = ?', (broken,)).fetchone()
+        failure = db.execute(
+            'SELECT detail, attempts FROM derived_cleanup_failures WHERE job = ?',
+            (broken,)).fetchone()
+    assert valid_row == (valid,), valid_row
+    assert broken_row is None, broken_row
+    assert failure is not None and failure[0] and failure[1] >= 2, failure
+    assert (valid_dir / 'frozen.json').is_file()
+    assert len(list((valid_dir / 'original').iterdir())) == 1
+    print('PASS: an unreadable cleanup candidate is listed as unreadable with a recorded per-job '
+          'failure while the valid delivered candidate is still reported and cleaned on --apply, '
+          'leaving the unreadable candidate output intact', flush=True)
+
+
 def nexus_request(base, user, password, method, path, body=None, headers=None):
     basic = 'Basic ' + base64.b64encode(f'{user}:{password}'.encode()).decode()
 
@@ -2269,6 +2347,7 @@ def main():
         prove_late_delivery_result_after_expiry_keeps_output,
         prove_explicit_cleanup_of_pre_upgrade_delivery,
         prove_pending_delivered_root_child_without_obligation_keeps_output,
+        prove_explicit_cleanup_handles_unreadable_candidate,
         prove_cleanup_failure_does_not_stop_later_jobs,
     ]
     only = set()

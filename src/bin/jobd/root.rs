@@ -406,11 +406,48 @@ pub fn cleanup_pending_flat(engine: &mut Engine) -> Result<()> {
 pub fn derived_cleanup(engine: &mut Engine, apply: bool) -> Result<DerivedCleanupReport> {
     let mut candidates = Vec::new();
     for (job, request_id) in engine.ledger.delivered_jobs_pending_cleanup()? {
-        candidates.push(cleanup_candidate(engine, job, &request_id)?);
+        match cleanup_candidate(engine, job, &request_id) {
+            Ok(candidate) => candidates.push(candidate),
+            Err(error) => {
+                let run = engine
+                    .ledger
+                    .root_run_for_job(job)
+                    .ok()
+                    .flatten()
+                    .map(|(run, _)| run);
+                let reason = crate::protocol::terminal_text(&format!("{error:#}"));
+                if let Err(record) = engine.ledger.record_derived_cleanup_failure(
+                    job,
+                    run,
+                    &request_id,
+                    &reason,
+                    fsutil::unix_now().max(0) as u64,
+                ) {
+                    eprintln!(
+                        "portstamp-jobd: could not record the derived cleanup preparation failure for job {job}: {record:#}"
+                    );
+                }
+                candidates.push(CleanupCandidate {
+                    job,
+                    run,
+                    request_id,
+                    output: crate::custody::output_dir(&engine.config, job)
+                        .display()
+                        .to_string(),
+                    files: 0,
+                    bytes: 0,
+                    manifest_sha256: String::new(),
+                    unreadable: Some(reason),
+                });
+            }
+        }
     }
     let mut cleaned = Vec::new();
     if apply {
         for candidate in &candidates {
+            if candidate.unreadable.is_some() {
+                continue;
+            }
             if cleanup_delivered(
                 &engine.custody,
                 &mut engine.ledger,
@@ -457,6 +494,7 @@ fn cleanup_candidate(engine: &Engine, job: i64, request_id: &str) -> Result<Clea
         files,
         bytes,
         manifest_sha256,
+        unreadable: None,
     })
 }
 

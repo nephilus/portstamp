@@ -288,7 +288,11 @@ manifest digest. `portstamp-cleanup --socket <jobd.sock> --apply` performs the d
 report's candidates. The daemon verifies the delivery for each exact job and request is committed
 `Delivered` before clearing its output. Cleanup failures are recorded per job in the additive
 `derived_cleanup_failures` table and surfaced in the command report and stderr; later candidates
-still clean, and a later successful cleanup clears that job's failure row.
+still clean, and a later successful cleanup clears that job's failure row. If candidate
+preparation fails for one job (for example its custody directory, output directory or
+`frozen.json` is missing or unreadable), that job's failure is recorded, the dry-run report still
+lists the candidate with `unreadable` set to the reason with zero files/bytes and an empty manifest
+digest, and the command continues to list and, on `--apply`, clean the remaining valid candidates.
 
 Evidence (CI-run unless noted): `tests/root.py` runs the real jobd on root-folder fixtures and
 proves that a loose first-level file refuses startup (`prove_loose_file_refused`); flat `Start`
@@ -327,7 +331,10 @@ path and byte count without deleting, and `--apply` deletes only the output whil
 frozen manifest, ledger rows and receipt survive. `prove_cleanup_failure_does_not_stop_later_jobs`
 makes one delivered job's output undeletable, proves its failure is recorded per job while the
 later delivered job still cleans and the report surfaces the failure, and then proves a later
-successful cleanup clears the failure row. `prove_pending_delivered_root_child_without_obligation_keeps_output`
+successful cleanup clears the failure row. `prove_explicit_cleanup_handles_unreadable_candidate`
+removes one candidate's `frozen.json`, proves the report lists that candidate as `unreadable`
+with its per-job failure while the valid earlier candidate is still reported, and proves
+`--apply` still cleans the valid candidate and leaves the unreadable candidate's output intact. `prove_pending_delivered_root_child_without_obligation_keeps_output`
 restarts with a pending delivered root child whose cleanup/obligation rows were removed, proves
 root advance marks the child delivered and starts the next child without deleting its output,
 and proves only the explicit dry run and `--apply` delete that first child's output while the next
