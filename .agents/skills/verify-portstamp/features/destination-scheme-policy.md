@@ -67,8 +67,11 @@ Preconditions:
   worker refusal, NFS acknowledgement, S3 acknowledgement and receipt fields. Run
   `python3 -B tests/approval.py` (CI) and observe the PASS line for the real release console
   queue/review scheme display, local refusal of missing and wrong typed schemes, and the exact
-  `/2` signed bytes. `python3 -B tests/release.py --roles` under the two-account namespace setup
-  proves the operator/approver queue and import path and is operator/verify-run, not a CI gate.
+  `/2` signed bytes. `python3 -B tests/release.py --roles` proves the two-account queue-change
+  (live profile destination hiding) and operator/approver queue and import path; CI runs
+  `tests/release.py` unprivileged and `tests/release.py --roles` as a gate with numeric UIDs
+  under `sudo --preserve-env=... unshare --net`. Locally `--roles` needs root in a user namespace
+  mapping three uids (or `sudo`), like `tests/approval.py --roles`.
 
 ## Gotchas
 
