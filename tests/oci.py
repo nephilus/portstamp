@@ -1423,6 +1423,8 @@ def prove_preflight_read_only(daemon, registry):
         assert TOKEN_PASSCODE.encode() not in cmdline, pid
         assert b'wrong-passcode-fixture' not in cmdline, pid
     assert TOKEN_PASSCODE.encode() not in provenance(daemon)
+    log_bytes = (daemon.root / 'jobd.log').read_bytes() + (daemon.root / 'uploader.log').read_bytes()
+    assert TOKEN_PASSCODE.encode() not in log_bytes, log_bytes
     with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
         rows = db.execute(
             'SELECT nonce, profile, destination, verdict FROM release_preflights').fetchall()

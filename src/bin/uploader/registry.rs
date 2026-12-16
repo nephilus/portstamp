@@ -50,6 +50,7 @@ pub struct Destination {
 
 impl Destination {
     pub fn parse(text: &str) -> Result<Self> {
+        portstamp::preflight::validate_destination_syntax(text)?;
         let (rest, tls) = if let Some(rest) = text.strip_prefix(OCI_SCHEME) {
             (rest, true)
         } else if let Some(rest) = text.strip_prefix(OCI_HTTP_SCHEME) {

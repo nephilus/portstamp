@@ -38,7 +38,7 @@ from pipeline import Daemon, poll
 
 POLICY = 'release-policy-1'
 APPROVER = 'release-approver-fixture'
-DESTINATION = 's3://approved-release-fixture'
+DESTINATION = 's3://approved-release-fixture/releases'
 REQUEST_FORMAT = 'portstamp-release-request/1'
 DECISION_FORMAT = 'portstamp-release-decision/1'
 DEFINITIONS_MAX_AGE = 3600
@@ -64,6 +64,8 @@ class FakeUploader:
         self.destination = destination
         self.profile = profile
         self.refuse = set()
+        self.refuse_profiles = False
+        self.refuse_preflight = False
         self.profile_delay = 0.0
         self.preflight_lag = 0
         self.connections = 0
@@ -97,9 +99,15 @@ class FakeUploader:
         if frame == 'Profiles':
             if self.profile_delay:
                 time.sleep(self.profile_delay)
+            if self.refuse_profiles:
+                send(connection, {'Refused': {'detail': 'fixture profile list unavailable'}})
+                return
             send(connection, {'ProfilesList': {'profiles': [self.summary()]}})
             return
         if isinstance(frame, dict) and 'Preflight' in frame:
+            if self.refuse_preflight:
+                send(connection, {'Refused': {'detail': 'fixture preflight unavailable'}})
+                return
             request = frame['Preflight']
             self.requests.append(request)
             now = int(time.time())
@@ -566,7 +574,7 @@ def prove_preflight_ordering_and_refusal(daemon):
 
     # A profile whose advertisement names another destination is refused by jobd after the
     # policy check and before any preflight request is sent to the uploader.
-    daemon.uploader.destination = 's3://changed-destination'
+    daemon.uploader.destination = 's3://changed-destination/releases'
     reply = capture(daemon, job)
     assert 'Error' in reply and 'does not advertise' in reply['Error'], reply
     assert daemon.uploader.requests == [], daemon.uploader.requests
@@ -583,8 +591,9 @@ def prove_preflight_ordering_and_refusal(daemon):
             'SELECT verdict, destination, profile, request_id FROM release_preflights'
         ).fetchall()
         requests = db.execute('SELECT COUNT(*) FROM release_requests').fetchone()[0]
-    assert len(rows) == 1 and rows[0][0] == 'refused' and rows[0][3] is None, rows
-    assert rows[0][1] == DESTINATION and rows[0][2] == PROFILE, rows
+    assert len(rows) == 2, rows
+    assert all(row[0] == 'refused' and row[1] == DESTINATION and row[2] == PROFILE
+               and row[3] is None for row in rows), rows
     assert requests == 0, requests
     queue = daemon.call('ReleaseQueue', offset=0)
     assert 'ReleaseQueue' in queue and queue['ReleaseQueue']['entries'] == [], queue
@@ -604,6 +613,49 @@ def prove_preflight_ordering_and_refusal(daemon):
     assert claimed == (record['request']['id'], preflight['evidence_sha256']), claimed
     print('PASS: a passing preflight is embedded in the request digest and claimed once',
           flush=True)
+
+
+def prove_preflight_transport_failure_recorded(daemon):
+    keys = Keys(daemon.root)
+    trust = str(trust_file(daemon.root, keys))
+    daemon.start('--release-trust', trust, definitions_age=DEFINITIONS_MAX_AGE)
+    job = daemon.scan('oversized.bin')['job']
+
+    daemon.uploader.refuse_profiles = True
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'preflight refused' in reply['Error'], reply
+    assert 'uploader profile list failed' in reply['Error'], reply
+    daemon.uploader.refuse_profiles = False
+    daemon.uploader.refuse_preflight = True
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'preflight refused' in reply['Error'], reply
+    assert 'uploader preflight failed' in reply['Error'], reply
+    daemon.uploader.refuse_preflight = False
+    daemon.uploader.close()
+    reply = capture(daemon, job)
+    assert 'Error' in reply and 'preflight refused' in reply['Error'], reply
+    assert 'uploader profile list failed' in reply['Error'], reply
+
+    with sqlite3.connect(daemon.root / 'state' / 'ledger.sqlite3') as db:
+        rows = db.execute(
+            'SELECT nonce, verdict, profile, scheme, destination, detail, evidence, '
+            'uploader_uid, observed_unix, expires_unix, request_id '
+            'FROM release_preflights ORDER BY rowid'
+        ).fetchall()
+        requests = db.execute('SELECT COUNT(*) FROM release_requests').fetchone()[0]
+    assert len(rows) == 3, rows
+    assert len({row[0] for row in rows}) == 3, rows
+    for row, reason in zip(rows, ('profile list failed', 'preflight failed', 'profile list failed')):
+        nonce, verdict, profile, scheme, destination, detail, evidence, uid, observed, expires, request_id = row
+        assert verdict == 'refused' and profile == PROFILE and scheme == 's3', row
+        assert destination == DESTINATION, row
+        assert reason in detail, row
+        assert '"source":"jobd"' in evidence, row
+        assert uid == 0 and request_id is None, row
+        assert expires - observed == 900, row
+    assert requests == 0, requests
+    print('PASS: uploader transport failures are recorded as refused jobd-side attempts '
+          'and never captured', flush=True)
 
 
 def prove_preflight_capture_clock(daemon):
@@ -698,7 +750,7 @@ def prove_roles(root):
         assert 'only the approver' in refused.get('Error', ''), refused
         # A request is not presented while its profile or destination no longer matches the
         # uploader's live advertisement.
-        uploader.destination = 's3://changed-destination'
+        uploader.destination = 's3://changed-destination/releases'
         hidden = approval.call_as(path, approver, gid, 'ReleaseQueue', offset=0)['ReleaseQueue']
         assert hidden['entries'] == [], hidden
         uploader.destination = DESTINATION
@@ -733,6 +785,7 @@ def main():
     proofs = [
         prove_disabled,
         prove_preflight_ordering_and_refusal,
+        prove_preflight_transport_failure_recorded,
         prove_preflight_capture_clock,
         prove_capture_and_import,
         prove_custody_drift,

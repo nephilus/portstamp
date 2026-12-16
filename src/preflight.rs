@@ -53,6 +53,195 @@ pub fn scheme_of(destination: &str) -> Result<&'static str> {
     anyhow::bail!("release destination scheme {scheme:?} is not a supported transport")
 }
 
+/// Validates a destination's scheme-specific syntax before it can cross a nonsecret boundary
+/// (profile load, advertisement, or preflight request). This is the same syntax the delivery
+/// transports parse; it rejects embedded credentials/userinfo, query and fragment components,
+/// relative or empty S3 prefixes and non-NFS local path forms.
+pub fn validate_destination_syntax(text: &str) -> Result<&'static str> {
+    let scheme = scheme_of(text)?;
+    ensure!(
+        crate::release::bounded(text, crate::release::MAX_DESTINATION_BYTES),
+        "destination is not bounded"
+    );
+    match scheme {
+        "oci" => validate_oci_syntax(text)?,
+        "s3" => validate_s3_syntax(text)?,
+        "nfs" => validate_nfs_syntax(text)?,
+        _ => anyhow::bail!("unsupported destination scheme"),
+    }
+    Ok(scheme)
+}
+
+fn validate_oci_syntax(text: &str) -> Result<()> {
+    let (rest, tls) = if let Some(rest) = text.strip_prefix(OCI_PREFIX) {
+        (rest, true)
+    } else if let Some(rest) = text.strip_prefix(OCI_HTTP_PREFIX) {
+        (rest, false)
+    } else {
+        anyhow::bail!("release destination is not an oci:// registry destination")
+    };
+    let (authority, repository) = rest
+        .split_once('/')
+        .context("release destination must name a registry and repository")?;
+    ensure!(
+        !authority.is_empty() && !repository.is_empty(),
+        "release destination must name a registry and repository"
+    );
+    ensure!(
+        !authority.contains('@')
+            && !authority.contains('?')
+            && !authority.contains('#')
+            && !repository.contains('?')
+            && !repository.contains('#'),
+        "release destination contains unsupported URL components"
+    );
+    if !tls {
+        let host = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            match authority.rsplit_once(':') {
+                Some((host, port))
+                    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    host
+                }
+                _ => authority,
+            }
+        };
+        ensure!(
+            matches!(host, "127.0.0.1" | "::1" | "localhost"),
+            "plaintext OCI destinations are limited to a loopback test registry"
+        );
+    }
+    ensure!(
+        repository.len() <= crate::uploader::MAX_REPOSITORY_BYTES,
+        "repository name exceeds {} bytes",
+        crate::uploader::MAX_REPOSITORY_BYTES
+    );
+    for component in repository.split('/') {
+        ensure!(
+            !component.is_empty(),
+            "repository name has an empty component"
+        );
+        ensure!(
+            component.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'_' | b'-')
+            }),
+            "repository name must be lowercase alphanumerics with . _ or -"
+        );
+        ensure!(
+            component
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric()),
+            "repository components must start with an alphanumeric"
+        );
+    }
+    Ok(())
+}
+
+fn validate_s3_syntax(text: &str) -> Result<()> {
+    let rest = text
+        .strip_prefix(S3_PREFIX)
+        .context("release destination is not an s3:// destination")?;
+    let (bucket, prefix) = rest
+        .split_once('/')
+        .context("an s3:// destination must name a bucket and a key prefix")?;
+    ensure!(
+        (3..=63).contains(&bucket.len()),
+        "an S3 bucket name must be 3 to 63 bytes"
+    );
+    let bytes = bucket.as_bytes();
+    ensure!(
+        bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            && bytes
+                .last()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric()),
+        "an S3 bucket name must start and end with a letter or digit"
+    );
+    ensure!(
+        bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-'),
+        "an S3 bucket name must be lowercase letters, digits and hyphens"
+    );
+    let prefix = prefix.trim_end_matches('/');
+    ensure!(
+        !prefix.is_empty(),
+        "an s3:// destination must name a key prefix, not the bucket root"
+    );
+    ensure!(prefix.len() <= 512, "the S3 key prefix exceeds 512 bytes");
+    ensure!(
+        !prefix.bytes().any(|byte| byte.is_ascii_control()),
+        "the S3 key prefix contains control characters"
+    );
+    for component in prefix.split('/') {
+        ensure!(
+            !component.is_empty(),
+            "the S3 key prefix has an empty component"
+        );
+        ensure!(
+            component != "." && component != "..",
+            "the S3 key prefix has a relative component"
+        );
+        ensure!(
+            component.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~')
+            }),
+            "the S3 key prefix must be alphanumerics with . _ - or ~"
+        );
+    }
+    Ok(())
+}
+
+fn validate_nfs_syntax(text: &str) -> Result<()> {
+    let rest = text
+        .strip_prefix("nfs://")
+        .context("release destination is not an nfs:// destination")?;
+    ensure!(
+        rest.starts_with('/'),
+        "an nfs:// destination must name the local mount path as nfs:///absolute/path"
+    );
+    ensure!(
+        !rest.bytes().any(|byte| {
+            byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || matches!(byte, b'?' | b'#' | b'@' | b'\\')
+        }),
+        "the nfs:// destination contains unsupported characters"
+    );
+    let path = rest.trim_end_matches('/');
+    ensure!(
+        !path.is_empty(),
+        "an nfs:// destination must name a directory below the filesystem root"
+    );
+    ensure!(
+        path.len() <= 512,
+        "the nfs:// destination path exceeds 512 bytes"
+    );
+    for component in path.split('/').skip(1) {
+        ensure!(
+            !component.is_empty(),
+            "the nfs:// destination path has an empty component"
+        );
+        ensure!(
+            component != "." && component != "..",
+            "the nfs:// destination path has a relative component"
+        );
+        ensure!(
+            component.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~')
+            }),
+            "the nfs:// destination path must be alphanumerics with . _ - or ~"
+        );
+    }
+    Ok(())
+}
+
 pub fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_PROFILE_NAME_BYTES
@@ -84,7 +273,7 @@ impl ProfileSummary {
             "profile name is not a lowercase identifier of at most {MAX_PROFILE_NAME_BYTES} bytes"
         );
         ensure!(
-            self.scheme == scheme_of(&self.destination)?,
+            self.scheme == validate_destination_syntax(&self.destination)?,
             "profile scheme does not match its destination"
         );
         ensure!(
@@ -132,7 +321,9 @@ impl DestinationProfile {
             crate::release::bounded(&profile.destination, crate::release::MAX_DESTINATION_BYTES),
             "profile destination is not bounded"
         );
-        let scheme = scheme_of(&profile.destination)?;
+        // Validate the actual scheme syntax before this profile can ever be advertised: a
+        // destination carrying userinfo or a query is a configuration error, not a summary.
+        let scheme = validate_destination_syntax(&profile.destination)?;
         for field in [
             &profile.username,
             &profile.secret,
@@ -412,6 +603,41 @@ pub struct PreflightRow {
 }
 
 impl PreflightRow {
+    /// A refused attempt recorded by jobd when the uploader could not be contacted or did not
+    /// answer with an outcome. `uploader_uid` 0 marks that no uploader verdict exists.
+    pub fn jobd_refusal(
+        job: i64,
+        nonce: &str,
+        profile: &str,
+        scheme: &str,
+        destination: &str,
+        detail: &str,
+        observed_unix: u64,
+    ) -> Self {
+        let evidence = serde_json::json!({
+            "scheme": scheme,
+            "result": "refused",
+            "source": "jobd",
+        })
+        .to_string();
+        let evidence_sha256 = hex::encode(Sha256::digest(evidence.as_bytes()));
+        Self {
+            nonce: nonce.to_owned(),
+            job,
+            profile: profile.to_owned(),
+            scheme: scheme.to_owned(),
+            destination: destination.to_owned(),
+            verdict: PreflightVerdict::Refused,
+            detail: bounded_detail(detail),
+            evidence,
+            evidence_sha256,
+            uploader_uid: 0,
+            observed_unix,
+            expires_unix: observed_unix.saturating_add(PREFLIGHT_TTL_SECS),
+            request_id: None,
+        }
+    }
+
     pub fn from_outcome(job: i64, outcome: &PreflightOutcome) -> Self {
         Self {
             nonce: outcome.nonce.clone(),
@@ -472,15 +698,15 @@ mod tests {
 
     #[test]
     fn a_profile_file_is_bound_to_one_scheme_and_destination() {
-        let text = r#"{"format":"portstamp-destination-profile/1","destination":"oci://registry.example/team/app:1","username":"u","secret":"s"}"#;
+        let text = r#"{"format":"portstamp-destination-profile/1","destination":"oci://registry.example/team/app","username":"u","secret":"s"}"#;
         let profile = DestinationProfile::load(text, "lab-oci").expect("profile");
         assert_eq!(profile.credential(), "u:s");
         assert_eq!(profile.summary("lab-oci").unwrap().scheme, "oci");
-        let wrong = text.replace("team/app:1", "team/other:1");
+        let wrong = text.replace("team/app", "team/other");
         // Shape-valid but a different destination is still a valid file; the binding is checked
         // against the requested destination by the uploader and jobd.
         assert!(DestinationProfile::load(&wrong, "lab-oci").is_ok());
-        let missing = r#"{"format":"portstamp-destination-profile/1","destination":"oci://registry.example/team/app:1","username":"u"}"#;
+        let missing = r#"{"format":"portstamp-destination-profile/1","destination":"oci://registry.example/team/app","username":"u"}"#;
         assert!(DestinationProfile::load(missing, "lab-oci").is_err());
         let nfs = r#"{"format":"portstamp-destination-profile/1","destination":"nfs:///mnt/export","export":"server:/srv/export"}"#;
         assert!(DestinationProfile::load(nfs, "lab-nfs").is_ok());

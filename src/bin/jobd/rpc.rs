@@ -294,6 +294,55 @@ pub fn serve(config: crate::options::Config) -> Result<()> {
     }
 }
 
+/// Keeps only approver-queue entries whose exact scheme, destination and profile name are still
+/// advertised by the uploader's live configuration.
+fn filter_live_profiles(
+    entries: Vec<portstamp::release::ReleaseQueueEntry>,
+    live: &[portstamp::preflight::ProfileSummary],
+) -> Vec<portstamp::release::ReleaseQueueEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            live.iter().any(|profile| {
+                profile.name == entry.profile
+                    && profile.destination == entry.destination
+                    && profile.scheme == entry.scheme
+            })
+        })
+        .collect()
+}
+
+/// Records a refused jobd-side attempt for a transport or uploader failure, then returns the
+/// refusal error. `uploader_uid` 0 in the row marks that no uploader verdict exists.
+fn record_jobd_preflight_refusal(
+    controller: &Controller,
+    job: i64,
+    nonce: &str,
+    profile: &str,
+    scheme: &str,
+    destination: &str,
+    detail: &str,
+) -> Result<()> {
+    let observed = portstamp::release::now()?;
+    let row = portstamp::preflight::PreflightRow::jobd_refusal(
+        job,
+        nonce,
+        profile,
+        scheme,
+        destination,
+        detail,
+        observed,
+    );
+    {
+        let mut engine = controller
+            .engine
+            .lock()
+            .map_err(|_| anyhow::anyhow!("controller unavailable"))?;
+        engine.ledger.insert_release_preflight(&row)?;
+    }
+    bail!("preflight refused: {}", row.detail)
+}
+
 fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
     let role = match controller.access.admit(uid, &request) {
         Ok(role) => role,
@@ -457,27 +506,69 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     )?;
                     (prepared, engine.config.uploader_socket.clone())
                 };
-                // The read-only preflight runs without the engine lock held. The uploader's
-                // advertised nonsecret profile list is checked first: the named profile must
-                // currently advertise exactly this destination and scheme, so an unknown or
-                // mismatched profile never reaches the network probe.
+                // The read-only preflight runs without the engine lock held. A concurrent job
+                // or custody change in this window is caught later by check_binding at import
+                // and by the worker's verification before any capability issues; the request
+                // record can survive for the prepared manifest and a new request is captured
+                // for a changed one.
                 drop(engine);
                 let destination = prepared.destination().to_owned();
                 let scheme = portstamp::preflight::scheme_of(&destination)?;
-                let live = crate::uploader::profiles(&socket)?;
-                ensure!(
-                    live.iter().any(|advertised| advertised.name == profile
-                        && advertised.destination == destination
-                        && advertised.scheme == scheme),
-                    "the uploader does not advertise profile {profile} for {destination}"
-                );
                 let nonce = crate::fsutil::random_hex(16);
-                let request = portstamp::preflight::PreflightRequest {
-                    nonce,
-                    profile: profile.clone(),
-                    destination,
+                let live = match crate::uploader::profiles(&socket) {
+                    Ok(live) => live,
+                    Err(error) => {
+                        record_jobd_preflight_refusal(
+                            controller,
+                            prepared.job,
+                            &nonce,
+                            &profile,
+                            scheme,
+                            &destination,
+                            &format!("uploader profile list failed: {error:#}"),
+                        )?;
+                        unreachable!("record_jobd_preflight_refusal returns an error")
+                    }
                 };
-                let outcome = crate::uploader::preflight(&socket, &request)?;
+                if !live.iter().any(|advertised| {
+                    advertised.name == profile
+                        && advertised.destination == destination
+                        && advertised.scheme == scheme
+                }) {
+                    let detail = format!(
+                        "the uploader does not advertise profile {profile} for {destination}"
+                    );
+                    record_jobd_preflight_refusal(
+                        controller,
+                        prepared.job,
+                        &nonce,
+                        &profile,
+                        scheme,
+                        &destination,
+                        &detail,
+                    )?;
+                    unreachable!("record_jobd_preflight_refusal returns an error")
+                }
+                let request = portstamp::preflight::PreflightRequest {
+                    nonce: nonce.clone(),
+                    profile: profile.clone(),
+                    destination: destination.clone(),
+                };
+                let outcome = match crate::uploader::preflight(&socket, &request) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        record_jobd_preflight_refusal(
+                            controller,
+                            prepared.job,
+                            &nonce,
+                            &profile,
+                            scheme,
+                            &destination,
+                            &format!("uploader preflight failed: {error:#}"),
+                        )?;
+                        unreachable!("record_jobd_preflight_refusal returns an error")
+                    }
+                };
                 let row = portstamp::preflight::PreflightRow::from_outcome(prepared.job, &outcome);
                 let mut engine = controller
                     .engine
@@ -543,16 +634,7 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                 // A request is executable only while its exact destination and profile still
                 // match the uploader's live configuration.
                 let live = crate::uploader::profiles(&socket)?;
-                let entries = entries
-                    .into_iter()
-                    .filter(|entry| {
-                        live.iter().any(|profile| {
-                            profile.name == entry.profile
-                                && profile.destination == entry.destination
-                                && profile.scheme == entry.scheme
-                        })
-                    })
-                    .collect();
+                let entries = filter_live_profiles(entries, &live);
                 Ok(Reply::ReleaseQueue { entries, more })
             })();
             result
@@ -643,21 +725,9 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                     Role::Uploader => bail!("the release uploader may not start a delivery"),
                     Role::Maintenance => bail!("the ST account may not start a delivery"),
                 }
-                ensure!(
-                    record
-                        .request
-                        .presents_preflight(portstamp::release::now()?),
-                    "the request has no fresh passing preflight"
-                );
-                let preflight = record
-                    .request
-                    .preflight
-                    .as_ref()
-                    .context("the request carries no preflight")?;
-                ensure!(
-                    preflight.profile == profile,
-                    "the delivery profile differs from the request's preflight profile"
-                );
+                // Profile match only: the preflight lifetime governs queue admission, not a
+                // delivery whose issued capability is still valid.
+                record.request.delivery_profile(&profile)?;
                 match record.status.state {
                     ReleaseState::Issued => {}
                     ReleaseState::Expired => {
@@ -2051,5 +2121,67 @@ mod tests {
         let record = record(OPERATOR, POLICY, KEY);
         waiver::check_requester(&record, OPERATOR).expect("requester");
         assert!(waiver::check_requester(&record, APPROVER).is_err());
+    }
+    #[test]
+    fn queue_entries_hide_when_the_live_profile_changes() {
+        let entries = vec![
+            portstamp::release::ReleaseQueueEntry {
+                id: "release-a".into(),
+                job: 1,
+                requested_by_uid: OPERATOR,
+                destination: "s3://bucket/prefix".into(),
+                profile: "lab-s3".into(),
+                scheme: "s3".into(),
+                evidence_sha256: "a".repeat(64),
+                observed_unix: 100,
+                expires_unix: 1000,
+            },
+            portstamp::release::ReleaseQueueEntry {
+                id: "release-b".into(),
+                job: 2,
+                requested_by_uid: OPERATOR,
+                destination: "s3://bucket/prefix".into(),
+                profile: "lab-s3".into(),
+                scheme: "s3".into(),
+                evidence_sha256: "b".repeat(64),
+                observed_unix: 100,
+                expires_unix: 1000,
+            },
+            portstamp::release::ReleaseQueueEntry {
+                id: "release-c".into(),
+                job: 3,
+                requested_by_uid: OPERATOR,
+                destination: "s3://bucket/prefix".into(),
+                profile: "lab-s3".into(),
+                scheme: "s3".into(),
+                evidence_sha256: "c".repeat(64),
+                observed_unix: 100,
+                expires_unix: 1000,
+            },
+        ];
+        let live = vec![portstamp::preflight::ProfileSummary {
+            name: "lab-s3".into(),
+            scheme: "s3".into(),
+            destination: "s3://bucket/prefix".into(),
+        }];
+        assert_eq!(filter_live_profiles(entries.clone(), &live).len(), 3);
+        let changed_destination = vec![portstamp::preflight::ProfileSummary {
+            name: "lab-s3".into(),
+            scheme: "s3".into(),
+            destination: "s3://changed-destination/prefix".into(),
+        }];
+        assert!(filter_live_profiles(entries.clone(), &changed_destination).is_empty());
+        let changed_scheme = vec![portstamp::preflight::ProfileSummary {
+            name: "lab-s3".into(),
+            scheme: "oci".into(),
+            destination: "s3://bucket/prefix".into(),
+        }];
+        assert!(filter_live_profiles(entries.clone(), &changed_scheme).is_empty());
+        let renamed = vec![portstamp::preflight::ProfileSummary {
+            name: "renamed".into(),
+            scheme: "s3".into(),
+            destination: "s3://bucket/prefix".into(),
+        }];
+        assert!(filter_live_profiles(entries, &renamed).is_empty());
     }
 }

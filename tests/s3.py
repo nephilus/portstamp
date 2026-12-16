@@ -1542,9 +1542,38 @@ def prove_preflight_read_only(root, mock):
         assert profile_stat_mode(profile) == 0o600, oct(profile_stat_mode(profile))
         print('PASS: a refused profile credential fails the S3 preflight without reaching a log '
               'or the evidence', flush=True)
+
+        # Startup refuses a group/world-readable profile and a destination carrying userinfo
+        # before any advertisement exists.
+        mode_bad = uploader.write_profile('mode-bad', ACCESS_KEY, 'wrong-secret-fixture')
+        mode_bad.chmod(0o644)
+        text = expect_start_refused(uploader, '0600 or 0400', 'wrong-secret-fixture')
+        assert 'wrong-secret-fixture' not in text, text
+        mode_bad.chmod(0o600)
+        mode_bad.unlink()
+        dest_bad = uploader.write_profile(
+            'dest-bad', ACCESS_KEY, 'wrong-secret-fixture',
+            destination='oci://user:wrong-secret-fixture@registry.example/repo')
+        text = expect_start_refused(uploader, 'unsupported URL components', 'wrong-secret-fixture')
+        assert 'wrong-secret-fixture' not in text, text
+        dest_bad.unlink()
+        uploader.start()
+        print('PASS: uploader startup refuses a 0644 profile and a destination carrying userinfo '
+              'without advertising or logging the secret', flush=True)
     finally:
         uploader.close()
         jobd.close()
+
+
+def expect_start_refused(uploader, needle, secret):
+    uploader.close()
+    try:
+        uploader.start()
+    except AssertionError as error:
+        text = str(error)
+        assert needle in text, text
+        return text
+    raise AssertionError(f'uploader started despite {needle}')
 
 
 def profile_stat_mode(path):

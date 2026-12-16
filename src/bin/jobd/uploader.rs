@@ -173,8 +173,8 @@ pub fn handoff(
     }
 }
 
-/// The header carries the packed registry credential; cloning it for the wire keeps the original
-/// available for the caller's wipe. No constructor or formatter is derived for the type.
+/// The header carries only the nonsecret profile name and authorization metadata; no credential
+/// is present in it. No constructor or formatter is derived for the type.
 fn copy_header(header: &DeliveryHeader) -> DeliveryHeader {
     DeliveryHeader {
         job: header.job,

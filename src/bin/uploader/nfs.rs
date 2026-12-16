@@ -86,6 +86,7 @@ pub struct NfsDestination {
 
 impl NfsDestination {
     pub fn parse(text: &str) -> Result<Self> {
+        portstamp::preflight::validate_destination_syntax(text)?;
         let rest = text
             .strip_prefix(NFS_SCHEME)
             .context("release destination is not an nfs:// destination")?;

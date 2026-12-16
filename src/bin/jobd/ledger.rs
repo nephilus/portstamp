@@ -973,14 +973,67 @@ impl Ledger {
                 preflight.destination == request.input.destination,
                 "the preflight names another destination"
             );
+            let stored = tx
+                .query_row(
+                    "SELECT job, profile, scheme, destination, verdict, evidence_sha256,
+                            observed_unix, expires_unix, request_id
+                     FROM release_preflights WHERE nonce = ?1",
+                    params![preflight.nonce],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
+                            row.get::<_, Option<String>>(8)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                job,
+                profile,
+                scheme,
+                destination,
+                verdict,
+                evidence_sha256,
+                observed_unix,
+                expires_unix,
+                request_id,
+            )) = stored
+            else {
+                bail!("the preflight nonce is unknown");
+            };
+            ensure!(
+                verdict == "pass",
+                "the recorded preflight attempt is not a passing verdict"
+            );
+            ensure!(
+                request_id.is_none(),
+                "the preflight nonce was already claimed by another request"
+            );
+            ensure!(
+                job == request.job
+                    && profile == preflight.profile
+                    && scheme == preflight.scheme
+                    && destination == preflight.destination
+                    && evidence_sha256 == preflight.evidence_sha256
+                    && observed_unix == preflight.observed_unix as i64
+                    && expires_unix == preflight.expires_unix as i64,
+                "the preflight block does not match the recorded attempt"
+            );
             let claimed = tx.execute(
                 "UPDATE release_preflights SET request_id = ?1
-                 WHERE nonce = ?2 AND request_id IS NULL",
+                 WHERE nonce = ?2 AND request_id IS NULL AND verdict = 'pass'",
                 params![request.id, preflight.nonce],
             )?;
             ensure!(
                 claimed == 1,
-                "the preflight nonce is unknown, refused or already claimed by another request"
+                "the preflight nonce was already claimed by another request"
             );
         }
         tx.execute(
@@ -3329,6 +3382,41 @@ mod tests {
         assert!(
             format!("{error:#}").contains("already claimed")
                 || format!("{error:#}").contains("already recorded"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn claiming_a_preflight_requires_a_matching_passing_row() {
+        let (_dir, mut ledger) = ledger();
+        let job = job(&mut ledger, 1);
+        let (mut refused_row, refused_block) = passing_preflight(&"4".repeat(32));
+        refused_row.verdict = portstamp::preflight::PreflightVerdict::Refused;
+        ledger
+            .insert_release_preflight(&refused_row)
+            .expect("recording refused preflight");
+        let mut refused_request = release_request("release-refused-preflight", job);
+        refused_request.preflight = Some(refused_block);
+        let error = ledger
+            .insert_release_request(&refused_request)
+            .expect_err("claiming a refused preflight row");
+        assert!(
+            format!("{error:#}").contains("not a passing verdict"),
+            "{error:#}"
+        );
+
+        let (passing_row, mut tampered_block) = passing_preflight(&"5".repeat(32));
+        ledger
+            .insert_release_preflight(&passing_row)
+            .expect("recording passing preflight");
+        tampered_block.evidence_sha256 = "f".repeat(64);
+        let mut tampered_request = release_request("release-tampered-preflight", job);
+        tampered_request.preflight = Some(tampered_block);
+        let error = ledger
+            .insert_release_request(&tampered_request)
+            .expect_err("claiming with a mismatched block");
+        assert!(
+            format!("{error:#}").contains("does not match the recorded attempt"),
             "{error:#}"
         );
     }

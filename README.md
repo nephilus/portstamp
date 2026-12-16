@@ -118,7 +118,8 @@ and runs one bounded read-only check with its stored credential:
 - **S3:** a SigV4 `ListObjectsV2` on the bucket/prefix, with `HeadBucket` as fallback; no
   `CreateMultipartUpload`, `UploadPart`, `PutObject` or manifest commit.
 - **NFS:** the uploader mounts nothing and needs no privilege. It opens the destination directory
-  read-only with `O_DIRECTORY`, takes its mount id via `statx`, and requires an exact-id entry in
+  read-only with `O_DIRECTORY`, reads that descriptor's mount id from `/proc/self/fdinfo/<fd>`
+  (`mnt_id:`), and requires an exact-id entry in
   the mount table (default `/proc/self/mountinfo`, override with `--mountinfo`) whose filesystem
   type is `nfs` or `nfs4`, whose source and root compose to the profile's expected export, and
   whose mount point is the destination or an ancestor. Only then does it `stat` and read the
@@ -127,38 +128,64 @@ and runs one bounded read-only check with its stored credential:
 
 Each attempt is recorded in `release_preflights` (nonce, job, profile, scheme, destination,
 verdict, detail, evidence JSON and SHA-256, uploader uid, observed/expires, and the request id when
-claimed). A passing result is embedded as the request's `preflight` block inside the request
-digest; the format tag stays `portstamp-release-request/1` and the field is optional on older
-stored records, while capture requires a fresh passing block and claims its nonce once. The
-approver queue shows scheme, destination, profile name, observation/expiry times and the evidence
-digest, and admits only requests whose preflight passed, is unexpired (`PREFLIGHT_TTL_SECS` = 900,
-the single named constant the owner approved) and still matches the live profile, destination and
-pinned policy/key. A passing preflight authorizes nothing: the approver decision, issued
-capability and delivery rules are unchanged, and the preflight cannot prove write permission.
+claimed). That includes a jobd-side refused row when the uploader cannot be reached, refuses the
+profile list or preflight frame, or fails a transport check: `uploader_uid` 0 and evidence source
+`jobd` mark that no uploader verdict exists, and the bounded reason is in `detail`. The uploader's
+seen-nonce set is in-memory defense-in-depth; durable single-use is the ledger primary key and
+claim. A profile is loaded only after its destination passes the scheme's own syntax validation
+(userinfo, query and fragment rejected), so a credential embedded in a destination is a startup
+configuration error and is never advertised. The uploader caps its preflight network check at 60 s
+(when `--request-timeout-secs` is larger), inside the 120 s jobd/console `ReleaseRequest` RPC
+deadline, so a failure is recorded instead of the client timing out first.
 
-Evidence: `tests/release.py` proves an out-of-policy destination and an unsupported scheme are
-refused without contacting the uploader; a profile not advertising the requested destination is
-refused before a preflight is sent; a refused preflight is recorded as an attempt and never
-captured or queued; a passing preflight observed after a delayed profile advertisement is
-accepted at capture, while a delayed pass returned past its lifetime is refused at capture and
-records no second request; a passing preflight is embedded in the request digest and its nonce
-claimed once; a profile/destination change hides the request from the approver queue; and in the
-two-account proof only the operator captures/preflights while the approver sees scheme, profile,
-destination and evidence digest and imports the decision without supplying credentials. The
-ledger unit tests cover a stale preflight hidden from the queue and nonce reuse refused at
-capture. `tests/oci.py` proves the OCI preflight sends only `GET`/`HEAD` (with a `HEAD` of
-`portstamp-preflight`), writes nothing, records a refused credential without capturing, refuses
-an untrusted token issuer at preflight, refuses a delivery naming another profile, and fails a
-credential refused after the preflight closed; the credential is absent from process arguments,
-ledger and logs. `tests/s3.py` proves the S3 preflight's signed requests are only `LIST`/`HEAD`
-with no multipart init, put or manifest, refuses a profile for another destination, refuses a
-reused nonce and an unknown scheme before any credential or endpoint is touched, refuses a bad
-credential without leaking it into logs or evidence, and checks the profile file is 0600. The
-`src/bin/uploader/nfs.rs` unit tests cover export composition, a matching `nfs4` fixture entry,
-mismatched filesystem/server/export/mount point/missing id refusals, and a readable local
-directory against the real `/proc/self/mountinfo` refused with entries and mtimes unchanged. No
-real NFS server is exercised by these tests; reachability and mounting on the appliance remain an
-operator-run check, not an automated gate.
+A passing result is embedded as the request's `preflight` block inside the request digest; the
+format tag stays `portstamp-release-request/1` and the field is optional on older stored records,
+while capture requires a fresh passing block and claims its nonce once, checking the stored row is
+a matching passing attempt. The approver queue shows scheme, destination, profile name,
+observation/expiry times and the evidence digest, and admits only requests whose preflight passed,
+is unexpired (`PREFLIGHT_TTL_SECS` = 900, the single named constant the owner approved) and still
+matches the live profile, destination and pinned policy/key. A passing preflight authorizes
+nothing: the approver decision and issued capability rules are unchanged, and the preflight cannot
+prove write permission. Delivery matches the request's preflight profile and destination but
+deliberately does not re-check the 15-minute preflight lifetime: that lifetime governs queue
+admission, while the issued capability's expiry bounds delivery. jobd drops its engine lock across
+the network preflight; a concurrent job or custody change in that window is caught by
+`check_binding` at import and the worker's verification before any capability issues.
+
+Evidence (CI-run): `tests/release.py` proves an out-of-policy destination and an unsupported
+scheme are refused without contacting the uploader; a profile not advertising the requested
+destination is refused before a preflight is sent; an uploader refusing the profile list or
+preflight frame records a jobd-side refused attempt (`uploader_uid` 0, evidence source `jobd`) and
+captures nothing; a refused verdict is recorded and never captured or queued; a passing preflight
+observed after a delayed profile advertisement is accepted at capture, while a delayed pass
+returned past its lifetime is refused at capture and records no second request; a passing
+preflight is embedded in the request digest and its nonce claimed once; and capture records the
+exact bytes and digest. The ledger unit tests cover a stale preflight hidden from the queue, a
+claim against a refused or mismatched preflight row refused, and nonce reuse refused at capture.
+`src/bin/jobd/rpc.rs` unit tests cover a changed live profile destination, scheme or name hiding
+queue entries. `src/release.rs` unit tests cover delivery profile matching accepting a preflight
+past its queue lifetime and refusing a missing block or another profile. `src/bin/uploader/profiles.rs`
+unit tests cover 0644/0640 profile refusal and a userinfo/query destination refused at load
+without the secret reaching an error or advertisement. `tests/oci.py` proves the OCI preflight
+sends only `GET`/`HEAD` (with a `HEAD` of `portstamp-preflight`), writes nothing, records a
+refused credential without capturing, refuses an untrusted token issuer at preflight, refuses a
+delivery naming another profile, and fails a credential refused after the preflight closed; the
+credential is absent from process arguments, ledger and logs. `tests/s3.py` proves the S3
+preflight's signed requests are only `LIST`/`HEAD` with no multipart init, put or manifest, refuses
+a profile for another destination, refuses a reused nonce and an unknown scheme before any
+credential or endpoint is touched, refuses a bad credential without leaking it into logs or
+evidence, checks the profile file is 0600, and proves uploader startup refuses a 0644 profile and a
+destination carrying userinfo without advertising or logging the secret. The `src/bin/uploader/nfs.rs` unit tests cover
+export composition, a matching `nfs4` fixture entry, mismatched
+filesystem/server/export/mount point/missing id refusals, and a readable local directory against
+the real `/proc/self/mountinfo` refused with entries and mtimes unchanged. No real NFS server is
+exercised by these tests; reachability and mounting on the appliance remain an operator-run check,
+not an automated gate.
+
+`tests/release.py --roles` (the two-account release proof: only the operator captures/preflights,
+the approver sees scheme, profile, destination and evidence digest and imports without supplying
+credentials) is **operator/verify-run only and not a CI gate**: CI runs `tests/release.py` without
+`--roles` and that run prints SKIP for the two-account proof.
 
 Deferrals (v1 does not do these): no background/periodic re-preflight or caching across requests;
 no retry loop; no Option B secret ingress socket; no mounting privilege or mounting by the

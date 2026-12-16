@@ -104,3 +104,81 @@ impl Profiles {
         self.entries.get(name)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_profile(dir: &Path, destination: &str, mode: u32) -> std::path::PathBuf {
+        let path = dir.join("lab.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "format": "portstamp-destination-profile/1",
+                "destination": destination,
+                "username": "fixture-user",
+                "secret": "fixture-secret-value",
+            })
+            .to_string(),
+        )
+        .expect("writing profile fixture");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .expect("setting profile mode");
+        path
+    }
+
+    fn fixture_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("setting directory mode");
+        dir
+    }
+
+    #[test]
+    fn a_group_or_world_readable_profile_is_refused() {
+        for mode in [0o644, 0o640] {
+            let dir = fixture_dir();
+            write_profile(dir.path(), "https://registry.example/repo", mode);
+            let error = Profiles::load(Some(dir.path()))
+                .err()
+                .unwrap_or_else(|| panic!("mode {mode:o} was accepted"));
+            assert!(
+                format!("{error:#}").contains("0600 or 0400"),
+                "mode {mode:o}: {error:#}"
+            );
+        }
+        let dir = fixture_dir();
+        write_profile(dir.path(), "oci://registry.example/repo", 0o600);
+        Profiles::load(Some(dir.path())).expect("a 0600 profile is accepted");
+    }
+
+    #[test]
+    fn a_profile_destination_with_userinfo_or_query_is_refused_before_advertising() {
+        let secret = "fixture-secret-value";
+        for destination in [
+            "oci://user:fixture-secret-value@registry.example/repo:1",
+            "oci://registry.example/repo?credential=fixture-secret-value",
+            "s3://bucket/prefix?x=fixture-secret-value",
+            "nfs:///srv/export?x=fixture-secret-value",
+        ] {
+            let dir = fixture_dir();
+            write_profile(dir.path(), destination, 0o600);
+            let error = Profiles::load(Some(dir.path()))
+                .err()
+                .unwrap_or_else(|| panic!("insecure destination was accepted"));
+            let text = format!("{error:#}");
+            assert!(
+                !text.contains(secret),
+                "error leaked the secret for {destination}: {text}"
+            );
+        }
+        let dir = fixture_dir();
+        write_profile(dir.path(), "oci://registry.example/repo", 0o600);
+        let profiles = Profiles::load(Some(dir.path())).expect("valid profile");
+        let summaries = profiles.summaries().expect("summaries");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].destination, "oci://registry.example/repo");
+    }
+}

@@ -110,6 +110,7 @@ pub struct S3Destination {
 
 impl S3Destination {
     pub fn parse(text: &str) -> Result<Self> {
+        portstamp::preflight::validate_destination_syntax(text)?;
         let rest = text
             .strip_prefix(S3_SCHEME)
             .context("release destination is not an s3:// destination")?;

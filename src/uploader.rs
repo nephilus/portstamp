@@ -184,10 +184,6 @@ impl DeliveryFile {
     }
 }
 
-pub fn token_is_bounded(token: &str) -> bool {
-    crate::release::bounded(token, MAX_TOKEN_BYTES)
-}
-
 /// Removes raw request URLs from operator-facing failure text. Upload locations and token
 /// endpoints can embed transient session state, so a failure detail never carries one.
 pub fn redact_urls(text: &str) -> String {

@@ -414,7 +414,8 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Reply> {
         | Request::WaiverRequest { .. }
         | Request::WaiverImport { .. }
         | Request::ReleaseImport { .. } => Duration::from_secs(120),
-        // A capture runs the bounded read-only preflight before it records anything.
+        // A capture runs the bounded read-only preflight before it records anything. The
+        // uploader caps its preflight network check at 60 s, inside this 120 s deadline.
         Request::ReleaseRequest { .. } | Request::ReleaseProfiles => Duration::from_secs(120),
         // An import verifies a detached signature with OpenSSL before answering.
         Request::DeviceAllowlistImport { .. } => Duration::from_secs(30),

@@ -95,8 +95,8 @@ authentication already exercised by delivery. None writes, creates, uploads or c
   nothing itself and needs no privilege:
   1. Open the destination directory read-only, `O_DIRECTORY` (which triggers a deployment
      automount if one is configured), and keep the descriptor.
-  2. Ask that descriptor for its mount id (`statx` with `STATX_MNT_ID`), so the check follows the
-     inode's own mount rather than re-resolving a path that could be swapped.
+  2. Read that descriptor's mount id from `/proc/self/fdinfo/<fd>` (`mnt_id:`), so the check
+     follows the descriptor's own mount rather than re-resolving a path that could be swapped.
   3. Read `/proc/self/mountinfo` and require an entry with that exact id whose filesystem type is
      `nfs` or `nfs4`, whose source server and root compose to the profile's expected export, and
      whose mount point is the destination or its ancestor.
@@ -107,6 +107,15 @@ authentication already exercised by delivery. None writes, creates, uploads or c
   probe, a file creation or a rename.
 
 An unknown scheme is refused before any credential is used, as `destination.rs` refuses one today.
+Profile load validates the destination with this same scheme syntax before any profile can be
+advertised, so userinfo, query or fragment components are refused at startup. The uploader caps
+each preflight network check at 60 s (or the lower `--request-timeout-secs`), inside the 120 s
+jobd/console `ReleaseRequest` RPC deadline; a transport or uploader failure records a jobd-side
+refused row (`uploader_uid` 0, evidence source `jobd`) with the bounded reason. jobd releases its
+engine lock across the network preflight; a concurrent job or custody change in that window is
+caught by `check_binding` at import and the worker's verification before any capability issues,
+though the request record may remain for the prepared manifest. The uploader's in-memory nonce set
+is defense-in-depth; durable single-use is the ledger primary key and claim.
 
 ## Where the result is recorded, and what the approver sees
 
@@ -128,22 +137,20 @@ An unknown scheme is refused before any credential is used, as `destination.rs` 
 `PREFLIGHT_TTL_SECS = 900`), after which the request is not queued and the operator captures
 again.
 
-## Credential principal: the one thing this plan cannot promise by itself
-
-Preflight proves that *the profile's principal* can reach the destination now. Delivery today
-takes its credential from the operator's `ReleaseDeliver` (`src/protocol.rs`), so the delivery
-principal can differ from the profile's. A check about one identity does not vouch for another.
+## Credential principal
 
 Owner decision (2026-12-16): `ReleaseDeliver` names the same profile and the uploader uses its
 own stored credential, so preflight and delivery share one principal. jobd refuses a delivery
-whose profile is not the request's preflight profile; `tests/oci.py` proves that refusal and the
-delivery path with the same profile.
+whose profile is not the request's preflight profile and whose destination differs; delivery does
+not re-check the 15-minute preflight lifetime (that governs queue admission, and the issued
+capability's expiry bounds delivery). `tests/oci.py` proves the different-profile refusal and the
+same-profile delivery path.
 
 ## Proofs added and what they show
 
 Commands: `python3 -B tests/release.py`, `python3 -B tests/s3.py`, `python3 -B tests/oci.py`,
 `cargo test --locked` with the pinned ClamAV environment. The two-account `release.py --roles`
-proof requires a user namespace mapping three uids and is run as described in that file.
+proof requires a user namespace mapping three uids, is operator/verify-run, and is not a CI gate.
 
 - **OCI (`tests/oci.py::prove_preflight_read_only`, `prove_bad_token`,
   `prove_untrusted_token_issuer`, `prove_token_refusal`):** the fixture log shows only `GET`/`HEAD`
@@ -168,20 +175,30 @@ proof requires a user namespace mapping three uids and is run as described in th
   the pinned trust and a listed destination with an unknown scheme are refused before the fixture
   uploader records a connection; a profile not advertising the requested destination is refused
   before a preflight request is sent.
-- **Nonsecret boundary (`tests/oci.py::prove_preflight_read_only` and `prove_bad_token`):** the
-  request carries the profile name only; the jobd/uploader process arguments, logs, ledger and
-  receipt provenance contain neither fixture secret, and the profile file is 0600.
-- **Nonce, clock and queue (`tests/release.py` and `src/bin/jobd/ledger.rs` unit tests):** a
-  refused preflight is recorded as an attempt and never captured or queued; a passing preflight
-  observed after a 1.2-second delayed profile advertisement is accepted at capture, while a pass
-  returned 901 seconds after observation is refused as not fresh and records no second request;
-  a passing preflight is embedded in the request digest, its nonce claimed once, reuse refused, a
-  stale preflight hidden from the queue, and a changed live profile/destination hidden from the
-  queue.
-- **Roles (`tests/release.py` two-account proof and `tests/approval.py --roles`):** only the
-  operator captures and triggers the preflight; the approver account is refused capture, sees
-  scheme, destination, profile name and evidence digest in the queue, and imports the decision
-  without supplying destination credentials.
+- **Nonsecret boundary (`tests/oci.py::prove_preflight_read_only` and `prove_bad_token`,
+  `src/bin/uploader/profiles.rs` unit tests):** the request carries the profile name only; the
+  jobd/uploader process arguments, logs, ledger and receipt provenance contain neither fixture
+  secret; the profile file is 0600; 0644/0640 modes are refused; and a destination carrying
+  userinfo or a query is refused at load before it can be advertised, without leaking the secret;
+  `tests/s3.py` proves the real uploader process refuses to start on a 0644 profile or a
+  userinfo destination without advertising or logging the secret.
+- **Nonce, clock and queue (`tests/release.py`, `src/bin/jobd/ledger.rs` and
+  `src/bin/jobd/rpc.rs` unit tests):** a refused verdict, a refusing profile-list or preflight
+  frame, and a transport failure are recorded as attempts (`uploader_uid` 0 and evidence source
+  `jobd` for jobd-side refusals) and never captured or queued; a passing preflight observed after a
+  1.2-second delayed profile advertisement is accepted at capture, while a pass returned 901
+  seconds after observation is refused as not fresh and records no second request; a passing
+  preflight is embedded in the request digest, its nonce claimed once against a matching passing
+  row (refused or mismatched rows rejected), reuse refused, a stale preflight hidden from the
+  queue, and a changed live profile destination, scheme or name hidden from the queue.
+- **Delivery profile (`src/release.rs` unit tests and `tests/oci.py`):** delivery accepts a
+  request whose preflight is past its 15-minute queue lifetime, refuses a missing preflight block
+  or a delivery naming another profile, and uses the profile's stored credential.
+- **Roles (`tests/release.py --roles`, operator/verify-run, and CI-run
+  `tests/approval.py --roles`):** the release `--roles` proof shows only the operator captures and
+  triggers the preflight, and the approver sees scheme, destination, profile name and evidence
+  digest in the queue and imports the decision without supplying destination credentials. It is
+  not run by CI; the CI-run approval proof covers the waiver and device-allowlist role split.
 
 What is not proven: reachability of the real destination, write permission (no dry-run), a real
 NFS mount or export, and anything on the production appliance; those remain operator-run checks.

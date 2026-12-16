@@ -269,23 +269,10 @@ fn prepare(
             .any(|destination| destination == &record.request.input.destination),
         "release destination is no longer permitted by the release policy"
     );
-    ensure!(
-        record.request.presents_preflight(contract::now()?),
-        "the request has no fresh passing preflight"
-    );
-    let preflight = record
-        .request
-        .preflight
-        .as_ref()
-        .context("the request carries no preflight")?;
-    ensure!(
-        preflight.profile == profile,
-        "the delivery profile differs from the request's preflight profile"
-    );
-    ensure!(
-        preflight.destination == record.request.input.destination,
-        "the request preflight names another destination"
-    );
+    // Delivery matches the request's preflight profile and destination but does not re-check
+    // its 15-minute lifetime: that window governs queue admission, and the issued capability's
+    // own expiry bounds delivery.
+    record.request.delivery_profile(profile)?;
     let at = contract::now()?;
     ensure!(
         imported.decision.issued_unix <= at && at < imported.decision.expires_unix,
