@@ -59,8 +59,11 @@ jobs:
           # Use numeric UIDs on the ephemeral runner, without creating accounts or using runner subuids.
           sudo --preserve-env=PORTSTAMP_CLAMSCAN,PORTSTAMP_CLAMD,PORTSTAMP_LIB_DIR \
             unshare --net /usr/bin/python3 -B tests/approval.py --roles
-      - name: Release authorization and connection preflight proofs
+      - name: Release authorization, two-account and connection preflight proofs
         run: |
           python3 -B tests/release.py
+          # Use numeric UIDs on the ephemeral runner, without creating accounts or using runner subuids.
+          sudo --preserve-env=PORTSTAMP_CLAMSCAN,PORTSTAMP_CLAMD,PORTSTAMP_LIB_DIR \
+            unshare --net /usr/bin/python3 -B tests/release.py --roles
           python3 -B tests/s3.py
           python3 -B tests/oci.py

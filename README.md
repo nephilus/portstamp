@@ -187,10 +187,17 @@ the real `/proc/self/mountinfo` refused with entries and mtimes unchanged. No re
 exercised by these tests; reachability and mounting on the appliance remain an operator-run check,
 not an automated gate.
 
-`tests/release.py --roles` (the two-account release proof: only the operator captures/preflights,
-the approver sees scheme, profile, destination and evidence digest and imports without supplying
-credentials) is **operator/verify-run only and not a CI gate**: CI runs `tests/release.py` without
-`--roles` and that run prints SKIP for the two-account proof.
+`tests/release.py --roles` (the two-account release proof) is a **CI gate**: CI runs
+`tests/release.py` for the single-account proofs and `tests/release.py --roles` with three numeric
+UIDs under `sudo --preserve-env=... unshare --net`, creating no accounts. The role proof proves
+only the operator account may capture a release request and trigger its preflight, the approver account
+cannot capture and cannot import as the operator, and the approver queue shows scheme, profile,
+destination and evidence digest while hiding a request whose live profile advertisement no longer
+matches; the approver imports the signed decision without supplying destination credentials, and
+the operator observes the issued capability. A local `tests/release.py` run without `--roles`
+still prints SKIP for the two-account proof. Real destination reachability and write
+qualification, a real NFS server/export/mount, and hardware or production-appliance provisioning
+and human approver signing remain operator-run checks outside CI.
 
  Deferrals (v1 does not do these): no background/periodic re-preflight or caching across requests;
  no retry loop; no Option B secret ingress socket; no mounting privilege or mounting by the
@@ -249,8 +256,9 @@ refusal of `y` before typing the exact scheme, local refusal of a wrong typed sc
 the typed letters `nfs`, OCI approval signing with no typed prompt, and denial signing with no
 typed prompt and null acknowledgement. `src/release.rs`
 unit tests cover the scheme/acknowledgement matrix and legacy request scheme derivation, and
-`src/bin/jobd/release.rs` covers decision binding. `tests/release.py --roles` (operator/verify-run
-only, not a CI gate) proves the two-account queue shows `scheme: s3` and the approver imports `/2`.
+`src/bin/jobd/release.rs` covers decision binding. CI runs `tests/release.py --roles` with three
+numeric UIDs under `sudo --preserve-env=... unshare --net` and proves the two-account queue shows
+`scheme: s3` and the approver imports `/2`.
 
 Deferrals: no standing or global scheme acknowledgements, no per-scheme policy fields in the trust
 file, no warning wizard, no changes to preflight or uploader transport, no scheme-specific

@@ -77,7 +77,7 @@ advance delivery. Its `/2` decision still carries the required `acknowledged_sch
 
 Automated and CI-run:
 
-- `tests/release.py` (CI runs it without `--roles`):
+- `tests/release.py` (CI runs it, plus `--roles` for the two-account proof below):
   - OCI capture records `scheme: oci`; `/2` approval succeeds without acknowledgement; a `/2`
     OCI approval carrying `acknowledged_scheme` or omitting the key is refused; a `/2` decision
     missing or mixing up `scheme` is refused; OCI receipt names the scheme and omits
@@ -113,9 +113,12 @@ Automated and CI-run:
   spurious ack, denial with ack, `/1` OCI acceptance, `/1` S3/NFS refusal, and legacy request
   scheme derivation; `src/bin/jobd/release.rs` covers decision binding.
 
-Operator/verify-run, not a CI gate: `tests/release.py --roles` proves the two-account path
-(operator captures/preflights, approver queue shows `scheme: s3`, approver imports `/2`). CI runs
-`tests/release.py` without `--roles` and that run prints SKIP for the two-account proof.
+CI gate: `tests/release.py --roles` proves the two-account path (operator captures/preflights, the
+approver queue hides a request whose live profile destination changes, the approver queue shows
+`scheme: s3`, and the approver imports `/2`). CI runs `tests/release.py` unprivileged for the
+single-account proofs and `tests/release.py --roles` with three numeric UIDs under
+`sudo --preserve-env=... unshare --net`; a local run without `--roles` still prints SKIP for the
+two-account proof.
 
 No real S3/NFS/OCI endpoint is required for these fixtures. Real destination qualification and
 the appliance approver's human signing remain operator-run, not automated gates.

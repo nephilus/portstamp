@@ -154,8 +154,9 @@ same-profile delivery path.
 ## Proofs added and what they show
 
 Commands: `python3 -B tests/release.py`, `python3 -B tests/s3.py`, `python3 -B tests/oci.py`,
-`cargo test --locked` with the pinned ClamAV environment. The two-account `release.py --roles`
-proof requires a user namespace mapping three uids, is operator/verify-run, and is not a CI gate.
+`cargo test --locked` with the pinned ClamAV environment. CI also runs the two-account
+`release.py --roles` proof with three numeric UIDs under `sudo --preserve-env=... unshare --net`;
+a local run requires root in a user namespace mapping three uids.
 
 - **OCI (`tests/oci.py::prove_preflight_read_only`, `prove_bad_token`,
   `prove_untrusted_token_issuer`, `prove_token_refusal`):** the fixture log shows only `GET`/`HEAD`
@@ -199,11 +200,12 @@ proof requires a user namespace mapping three uids, is operator/verify-run, and 
 - **Delivery profile (`src/release.rs` unit tests and `tests/oci.py`):** delivery accepts a
   request whose preflight is past its 15-minute queue lifetime, refuses a missing preflight block
   or a delivery naming another profile, and uses the profile's stored credential.
-- **Roles (`tests/release.py --roles`, operator/verify-run, and CI-run
-  `tests/approval.py --roles`):** the release `--roles` proof shows only the operator captures and
-  triggers the preflight, and the approver sees scheme, destination, profile name and evidence
-  digest in the queue and imports the decision without supplying destination credentials. It is
-  not run by CI; the CI-run approval proof covers the waiver and device-allowlist role split.
+- **Roles (CI-run `tests/release.py --roles` and `tests/approval.py --roles`):** the release
+  `--roles` proof shows only the operator captures and triggers the preflight, the approver queue
+  hides a request whose live profile advertisement changes, and the approver sees scheme,
+  destination, profile name and evidence digest in the queue and imports the decision without
+  supplying destination credentials. The approval proof covers the waiver and device-allowlist
+  role split. Both run in CI with numeric UIDs.
 
 What is not proven: reachability of the real destination, write permission (no dry-run), a real
 NFS mount or export, and anything on the production appliance; those remain operator-run checks.

@@ -1031,6 +1031,17 @@ def prove_roles(root):
 
 
 def main():
+    if '--roles' in sys.argv:
+        import approval
+        if not approval.namespace_root():
+            raise SystemExit('--roles needs root in a user namespace; run '
+                             '`unshare --user --map-root-user --map-auto --net python3 -B '
+                             'tests/release.py --roles` or as real root')
+        with tempfile.TemporaryDirectory(prefix='pstamp-release-roles-') as temp:
+            root = Path(temp)
+            root.chmod(0o755)
+            prove_roles(root)
+        return
     proofs = [
         prove_disabled,
         prove_oci_default_and_legacy_decisions,
@@ -1063,18 +1074,7 @@ def main():
             finally:
                 daemon.close()
                 uploader.close()
-    if '--roles' in sys.argv:
-        import approval
-        if not approval.namespace_root():
-            raise SystemExit('--roles needs root in a user namespace; run '
-                             '`unshare --user --map-root-user --map-auto --net python3 -B '
-                             'tests/release.py --roles` or as real root')
-        with tempfile.TemporaryDirectory(prefix='pstamp-release-roles-') as temp:
-            root = Path(temp)
-            root.chmod(0o755)
-            prove_roles(root)
-    else:
-        print('SKIP: the real two-account release proof needs --roles', flush=True)
+    print('SKIP: the real two-account release proof needs --roles', flush=True)
 
 
 if __name__ == '__main__':
