@@ -1,0 +1,3 @@
+# Opt-in strict evidence for this repo, read by the global pstack pre-push hook.
+# strict: true means every non-merge commit must carry an Evidence: line.
+strict: true
