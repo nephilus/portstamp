@@ -304,10 +304,24 @@ existing flat-intake `Start`: free space must be **strictly greater than**
 `original_size + expanded_limit + audit_reserve + margin`. `audit_reserve` is the existing
 64 MiB headroom (`AUDIT_RESERVE`) and `margin` is one scan scratch chunk (`chunk_size`, default
 `min(64 MiB, --scan-limit)`, `SCAN_SCRATCH_MARGIN_CHUNKS = 1`); both are named code constants,
-not new CLI options. The mapping equals the previously reported reserve, so `Intake.reserve_bytes`
-values are unchanged; flat `Start` was tightened from admitting `free >= need` to requiring
-`free > need`, and the TUI preview uses the same strict comparison. Root child admission runs
-before that child's bytes are staged.
+not new CLI options. For a given configured `expanded_limit` the mapping equals the previously
+reported reserve; changing the default changes `Intake.reserve_bytes` for new default-configured
+daemons. Flat `Start` was tightened from admitting `free >= need` to requiring `free > need`, and
+the TUI preview uses the same strict comparison. Root child admission runs before that child's
+bytes are staged.
+
+The jobd default for `--expanded-limit` is **12 GiB** (`12 * 1024^3` = 12,884,901,888 bytes), an
+operator-overridable policy default (chief decision 2026-12-17, owner can override). It is an
+absolute job-wide derived-byte cap shared across all originals in one job and includes nested
+containers and decompressed streams; it is not an expansion ratio, a per-file limit, or a bound
+on staged originals, and it does not raise the 1.5 GB `--scan-limit` ceiling. With the default
+64 MiB `audit_reserve` and 64 MiB `margin`, the non-original admission reserve per job is
+13,019,119,616 bytes (12.125 GiB / ~13.02 GB), 0.65% of a 2 TB decimal disk; raising or lowering
+`--expanded-limit` changes that reserve one-for-one. The shared library
+`ExtractLimits::default()` remains 512 MiB for non-policy records; only the jobd CLI option
+default is 12 GiB. The 400 GiB bulk-transport qualification was raw-object transport with
+`MockJobd` and did not run jobd staging or extraction, so it does not establish archive expansion
+sizes; batch-scale archive expansion remains unqualified.
 
 When the gate fails at a child boundary, jobd records a durable job with processing
 `capacity_held` and a detail holding the observed free bytes, the required bytes and the four
