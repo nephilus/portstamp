@@ -19,6 +19,7 @@ pub enum ReplyKind {
     Waiver,
     Release,
     Device,
+    Cleanup,
     Audit,
 }
 
@@ -121,6 +122,7 @@ fn classify(request: &Request) -> ReplyKind {
         | Request::DeviceAllowlistShow { .. }
         | Request::DeviceAllowlistList { .. }
         | Request::DeviceAllowlistQueue { .. } => ReplyKind::Device,
+        Request::DerivedCleanup { .. } => ReplyKind::Cleanup,
         Request::Audit | Request::AuditClearanceImport { .. } => ReplyKind::Audit,
     }
 }

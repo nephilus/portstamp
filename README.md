@@ -263,16 +263,29 @@ jobd restart keeps the run and any held child durable and never retries it autom
 
 After a job's delivery receipt is committed, only that job's expanded derived output files
 (`state/jobs/<id>/output`; the empty output directory remains) are deleted as derived artifacts;
-this applies to each delivered root child and to a delivered flat-intake job. The staged originals, frozen manifest, ledger object rows
+this applies to each delivered root child and to a delivered flat-intake job. A committed
+`Delivered` delivery result atomically records an additive `derived_cleanup_obligations` row, and
+only deliveries with that obligation are cleaned automatically by the delivery worker, root
+advance, or the reaping pass. A late `Delivered` result that arrives at or after capability expiry
+is recorded as `Failed` with no registry digest (and acknowledged to the uploader so the uploader
+knows the durable result), and it creates no cleanup obligation; its expanded output stays
+intact. The staged originals, frozen manifest, ledger object rows
 (hashes and ancestry) and receipt evidence are retained; the deletion is recorded in the additive
 `derived_cleanups` table (`job`, `run` naming the root run or NULL for a flat job, `request_id`,
 file count, bytes, `manifest_sha256` over the compact frozen manifest, detail, deletion time). A
 later receipt export for that job reports `derived.status = "deleted_after_delivery"` with the
 frozen files, manifest digest and deletion time, while its objects and originals are unchanged.
-Intermediates are not compressed, and no other job's expanded tree is deleted. On the first
-start after upgrading to this version, the startup cleanup pass applies the same deletion to any
-previously delivered flat-intake job that has no `derived_cleanups` row, so expanded outputs from
-jobs delivered under an earlier version are deleted once on upgrade.
+Intermediates are not compressed, and no other job's expanded tree is deleted.
+
+Startup and reaping do not delete expanded outputs of delivered jobs from an earlier version:
+those rows have no `derived_cleanup_obligations` entry. Instead the explicit operator command
+`portstamp-cleanup --socket <jobd.sock>` is a report-only dry run that lists every delivered job
+whose cleanup row is missing, including its output tree path, frozen derived file count, bytes and
+manifest digest. `portstamp-cleanup --socket <jobd.sock> --apply` performs the deletion for that
+report's candidates. The daemon verifies the delivery for each exact job and request is committed
+`Delivered` before clearing its output. Cleanup failures are recorded per job in the additive
+`derived_cleanup_failures` table and surfaced in the command report and stderr; later candidates
+still clean, and a later successful cleanup clears that job's failure row.
 
 Evidence (CI-run unless noted): `tests/root.py` runs the real jobd on root-folder fixtures and
 proves that a loose first-level file refuses startup (`prove_loose_file_refused`); flat `Start`
@@ -299,7 +312,19 @@ child deletes that job's expanded output tree, records the `derived_cleanups` ro
 manifest digest (`run` NULL for flat, the run id for a root child), keeps
 originals/frozen manifest/object rows, exports a later receipt with `deleted_after_delivery` and
 unchanged objects/originals, and leaves the next child's output tree intact after it starts; the
-root proof also shows no cleanup row exists for the undelivered child. `src/bin/jobd/intake.rs` unit tests cover strict equality refused,
+root proof also shows no cleanup row exists for the undelivered child.
+`prove_late_delivery_result_after_expiry_keeps_output` holds the real uploader's final manifest
+confirmation past capability expiry so the uploader sends `Delivered` after expiry, and proves
+jobd acknowledges the durable result but records `Failed` with no digest, the uploader's
+checkpoint is cleared by the acknowledgement, the output tree and receipt stay verified, and no
+cleanup row or obligation is created. `prove_explicit_cleanup_of_pre_upgrade_delivery` simulates
+a pre-upgrade delivered row (delivery present, cleanup/obligation rows absent, output restored),
+proves startup and reap leave its output intact, the report-only command lists that job, output
+path and byte count without deleting, and `--apply` deletes only the output while originals,
+frozen manifest, ledger rows and receipt survive. `prove_cleanup_failure_does_not_stop_later_jobs`
+makes one delivered job's output undeletable, proves its failure is recorded per job while the
+later delivered job still cleans and the report surfaces the failure, and then proves a later
+successful cleanup clears the failure row. `src/bin/jobd/intake.rs` unit tests cover strict equality refused,
 formula saturation, root intake loose-file and loose-symlink refusal, recursive child file
 collection that skips nested symlinks, and empty-folder refusal, and
 `src/bin/jobd/ledger.rs` proves root-child cancellation rolls back on a mismatched child link

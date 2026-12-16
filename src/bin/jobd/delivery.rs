@@ -157,31 +157,33 @@ fn attempt(
     };
     match session.result() {
         Ok(crate::uploader::DeliveryResult::Delivered { digest }) => {
-            record_delivered(ledger, capability_id, &digest)?;
+            let committed_delivered = record_delivered(ledger, capability_id, &digest)?;
             session
                 .acknowledge()
                 .context("acknowledging the recorded delivery")?;
-            // A delivered root child's expanded output tree is a derived artifact. Delete it
-            // only after the delivery receipt is committed; if this fails, the root advance
-            // pass retries the idempotent cleanup before starting the next child.
-            match ledger.release(request_id) {
-                Ok(Some(record)) => {
-                    if let Err(error) = crate::root::cleanup_delivered(
-                        custody,
-                        ledger,
-                        record.request.job,
-                        request_id,
-                    ) {
-                        eprintln!(
-                            "portstamp-jobd: expanded tree cleanup for delivered job {} is pending: {error:#}",
-                            record.request.job
-                        );
+            if committed_delivered {
+                // A delivered job's expanded output tree is a derived artifact. Delete it only
+                // after a committed Delivered result; a late success recorded as Failed keeps
+                // the output untouched even though the uploader was acknowledged.
+                match ledger.release(request_id) {
+                    Ok(Some(record)) => {
+                        if let Err(error) = crate::root::cleanup_delivered(
+                            custody,
+                            ledger,
+                            record.request.job,
+                            request_id,
+                        ) {
+                            eprintln!(
+                                "portstamp-jobd: expanded tree cleanup for delivered job {} is pending: {error:#}",
+                                record.request.job
+                            );
+                        }
                     }
+                    Ok(None) => {}
+                    Err(error) => eprintln!(
+                        "portstamp-jobd: could not look up delivery {request_id} for cleanup: {error:#}"
+                    ),
                 }
-                Ok(None) => {}
-                Err(error) => eprintln!(
-                    "portstamp-jobd: could not look up delivery {request_id} for cleanup: {error:#}"
-                ),
             }
             Ok(())
         }
@@ -206,8 +208,10 @@ fn attempt(
 }
 
 /// Records a success only after rechecking the capability window, exactly as the terminal RPC
-/// did: a push that finished after expiry is stale evidence, not a delivered release.
-fn record_delivered(ledger: &mut Ledger, capability_id: &str, digest: &str) -> Result<()> {
+/// did: a push that finished after expiry is stale evidence, not a delivered release. Returns
+/// whether the durable result is a committed Delivered (true) or a recorded Failed (false); the
+/// caller acknowledges either durable terminal result but cleans derived output only on true.
+fn record_delivered(ledger: &mut Ledger, capability_id: &str, digest: &str) -> Result<bool> {
     let delivery = ledger
         .delivery_for_capability(capability_id)?
         .context("the delivery disappeared before its result was recorded")?;
@@ -220,7 +224,7 @@ fn record_delivered(ledger: &mut Ledger, capability_id: &str, digest: &str) -> R
         let detail = "release capability expired before delivery completed";
         ledger.record_delivery(capability_id, DeliveryState::Failed, None, detail, at)?;
         eprintln!("portstamp-jobd: delivery {capability_id} failed: {detail}");
-        return Ok(());
+        return Ok(false);
     }
     ledger.record_delivery(
         capability_id,
@@ -230,7 +234,7 @@ fn record_delivered(ledger: &mut Ledger, capability_id: &str, digest: &str) -> R
         at,
     )?;
     eprintln!("portstamp-jobd: delivery {capability_id} recorded {digest}");
-    Ok(())
+    Ok(true)
 }
 
 /// Best-effort failure record for errors that arrive outside a terminal result. The worker log

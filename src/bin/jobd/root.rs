@@ -10,7 +10,7 @@ use crate::custody::Custody;
 use crate::fsutil;
 use crate::intake::{self, FolderSelection, SelectedFile};
 use crate::ledger::{self, DerivedCleanup, Ledger};
-use crate::protocol::Processing;
+use crate::protocol::{CleanupCandidate, CleanupFailure, DerivedCleanupReport, Processing};
 use crate::state::JobFile;
 use crate::worker::{Engine, Worker};
 
@@ -366,37 +366,151 @@ pub fn retry_held(engine: &mut Engine, job: i64) -> Result<()> {
     Ok(())
 }
 
-/// Retries cleanup for any delivered flat job whose cleanup row is still missing, covering a
-/// crash between recording the delivery receipt and deleting the derived tree. Root children are
+/// Retries cleanup for any delivered flat job whose automatic cleanup obligation is still owed
+/// and whose cleanup row is missing, covering a crash between recording the delivery receipt and
+/// deleting the derived tree. Pre-upgrade delivered jobs have no obligation and are untouched.
+/// A failure is recorded per job and does not stop later jobs from cleaning. Root children are
 /// handled by `advance`, which must also mark the child outcome.
 pub fn cleanup_pending_flat(engine: &mut Engine) -> Result<()> {
+    let mut errors = Vec::new();
     for (job, request_id) in engine.ledger.delivered_flat_jobs_pending_cleanup()? {
-        cleanup_delivered(&engine.custody, &mut engine.ledger, job, &request_id)?;
+        if let Err(error) = cleanup_delivered(&engine.custody, &mut engine.ledger, job, &request_id)
+        {
+            errors.push(format!("job {job}: {error:#}"));
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "{} delivered flat cleanup job(s) failed: {}",
+            errors.len(),
+            errors.join("; ")
+        )
+    }
 }
 
-/// Deletes one delivered child's expanded output tree as a derived artifact before the root run
-/// advances. The original files, frozen manifest, object rows (hashes and ancestry) and delivery
-/// receipt stay; the deletion itself is recorded in `derived_cleanups` and surfaced in a later
-/// receipt export. Idempotent: an already recorded deletion is not repeated.
-pub fn cleanup_delivered(
-    custody: &Custody,
-    ledger: &mut Ledger,
-    job: i64,
-    request_id: &str,
-) -> Result<()> {
-    if ledger.derived_cleanup(job)?.is_some() {
-        return Ok(());
+/// Dry-run report of delivered jobs whose expanded output trees can be explicitly cleaned, or
+/// apply that deletion to every listed candidate. A per-job deletion failure is recorded and
+/// does not stop later candidates from cleaning.
+pub fn derived_cleanup(engine: &mut Engine, apply: bool) -> Result<DerivedCleanupReport> {
+    let mut candidates = Vec::new();
+    for (job, request_id) in engine.ledger.delivered_jobs_pending_cleanup()? {
+        candidates.push(cleanup_candidate(engine, job, &request_id)?);
     }
-    let run = ledger.root_run_for_job(job)?.map(|(run, _)| run);
+    let mut cleaned = Vec::new();
+    if apply {
+        for candidate in &candidates {
+            if cleanup_delivered(
+                &engine.custody,
+                &mut engine.ledger,
+                candidate.job,
+                &candidate.request_id,
+            )
+            .is_ok()
+            {
+                cleaned.push(candidate.clone());
+            }
+        }
+    }
+    let failures = engine
+        .ledger
+        .derived_cleanup_failures()?
+        .into_iter()
+        .map(|failure| CleanupFailure {
+            job: failure.job,
+            run: failure.run,
+            request_id: failure.request_id,
+            detail: failure.detail,
+            failed_unix: failure.failed_unix,
+            attempts: failure.attempts,
+        })
+        .collect();
+    Ok(DerivedCleanupReport {
+        apply,
+        candidates,
+        cleaned,
+        failures,
+    })
+}
+
+fn cleanup_candidate(engine: &Engine, job: i64, request_id: &str) -> Result<CleanupCandidate> {
+    let run = engine.ledger.root_run_for_job(job)?.map(|(run, _)| run);
+    let (files, bytes, manifest_sha256) = derived_manifest(&engine.custody, job)?;
+    Ok(CleanupCandidate {
+        job,
+        run,
+        request_id: request_id.to_owned(),
+        output: crate::custody::output_dir(&engine.config, job)
+            .display()
+            .to_string(),
+        files,
+        bytes,
+        manifest_sha256,
+    })
+}
+
+fn derived_manifest(custody: &Custody, job: i64) -> Result<(u64, u64, String)> {
     let files = custody.frozen_manifest(job)?;
     let count = files.len() as u64;
     let bytes = files
         .iter()
         .fold(0u64, |sum, file| sum.saturating_add(file.bytes));
     let canonical = serde_json::to_vec(&files).context("serializing frozen manifest")?;
-    let manifest_sha256 = hex(&Sha256::digest(&canonical));
+    Ok((count, bytes, hex(&Sha256::digest(&canonical))))
+}
+
+/// Deletes one delivered child's expanded output tree as a derived artifact before the root run
+/// advances. The original files, frozen manifest, object rows (hashes and ancestry) and delivery
+/// receipt stay; the deletion itself is recorded in `derived_cleanups` and surfaced in a later
+/// receipt export. Idempotent: an already recorded deletion is not repeated. The cleanup refuses
+/// unless the delivery for this exact job and request is durably committed Delivered.
+pub fn cleanup_delivered(
+    custody: &Custody,
+    ledger: &mut Ledger,
+    job: i64,
+    request_id: &str,
+) -> Result<()> {
+    match cleanup_delivered_inner(custody, ledger, job, request_id) {
+        Ok(()) => {
+            ledger.clear_derived_cleanup_failure(job)?;
+            Ok(())
+        }
+        Err(error) => {
+            let run = ledger
+                .root_run_for_job(job)
+                .ok()
+                .flatten()
+                .map(|(run, _)| run);
+            let detail = crate::protocol::terminal_text(&format!("{error:#}"));
+            if let Err(record) = ledger.record_derived_cleanup_failure(
+                job,
+                run,
+                request_id,
+                &detail,
+                fsutil::unix_now().max(0) as u64,
+            ) {
+                eprintln!(
+                    "portstamp-jobd: could not record the derived cleanup failure for job {job}: {record:#}"
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+fn cleanup_delivered_inner(
+    custody: &Custody,
+    ledger: &mut Ledger,
+    job: i64,
+    request_id: &str,
+) -> Result<()> {
+    ledger.verify_delivery_committed(job, request_id)?;
+    if ledger.derived_cleanup(job)?.is_some() {
+        return Ok(());
+    }
+    let run = ledger.root_run_for_job(job)?.map(|(run, _)| run);
+    let (count, bytes, manifest_sha256) = derived_manifest(custody, job)?;
     custody.clear_output(job)?;
     let cleanup = DerivedCleanup {
         job,

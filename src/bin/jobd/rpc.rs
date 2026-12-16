@@ -410,6 +410,12 @@ fn handle(controller: &Controller, uid: u32, request: Request) -> Reply {
                 Reply::Error("no matching active job".into())
             }
         }
+        Request::DerivedCleanup { apply } => {
+            match crate::root::derived_cleanup(&mut engine, apply) {
+                Ok(report) => Reply::DerivedCleanup(report),
+                Err(e) => Reply::Error(format!("derived cleanup unavailable: {e:#}")),
+            }
+        }
         Request::Export { job } => {
             let _export = match controller.export.try_lock() {
                 Ok(guard) => guard,
@@ -1701,6 +1707,7 @@ mod tests {
                 grant: "a".repeat(64),
             },
             Request::DeviceGrants { job: 1, offset: 0 },
+            Request::DerivedCleanup { apply: false },
         ]
     }
 

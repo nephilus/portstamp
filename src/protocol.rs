@@ -123,6 +123,11 @@ pub enum Request {
         job: i64,
         offset: u32,
     },
+    /// Report or perform explicit deletion of expanded derived output trees for delivered jobs.
+    /// Without `apply` it is a report-only dry run; `apply` deletes the listed output trees.
+    DerivedCleanup {
+        apply: bool,
+    },
     /// Captures one request for the attached, non-allowlisted device the media broker reports.
     /// The request records the observation, the pinned policy and the entry an approver may sign;
     /// it authorizes nothing and mounts nothing.
@@ -241,6 +246,7 @@ pub enum Reply {
         entries: Vec<crate::device_allowlist::DeviceAllowlistQueueEntry>,
         more: bool,
     },
+    DerivedCleanup(DerivedCleanupReport),
     /// The current health observation and any open durable hold.
     Audit(crate::audit::AuditStatus),
     /// The clearance was recorded and the hold is closed. `resumed` reports whether incomplete
@@ -258,6 +264,42 @@ pub struct IntakeEntry {
     pub token: String,
     pub name: String,
     pub bytes: u64,
+}
+
+/// One delivered job whose expanded derived output tree has no cleanup record yet.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CleanupCandidate {
+    pub job: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<i64>,
+    pub request_id: String,
+    /// The absolute path of the job's derived output tree.
+    pub output: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub manifest_sha256: String,
+}
+
+/// One per-job recorded cleanup failure. The entry stays in the report until a later cleanup
+/// succeeds for that job.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CleanupFailure {
+    pub job: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<i64>,
+    pub request_id: String,
+    pub detail: String,
+    pub failed_unix: u64,
+    pub attempts: u64,
+}
+
+/// The report-only or applied result of explicit derived-output cleanup.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DerivedCleanupReport {
+    pub apply: bool,
+    pub candidates: Vec<CleanupCandidate>,
+    pub cleaned: Vec<CleanupCandidate>,
+    pub failures: Vec<CleanupFailure>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -427,7 +469,8 @@ pub fn call(socket: &Path, request: &Request) -> io::Result<Reply> {
         Request::Export { .. }
         | Request::WaiverRequest { .. }
         | Request::WaiverImport { .. }
-        | Request::ReleaseImport { .. } => Duration::from_secs(120),
+        | Request::ReleaseImport { .. }
+        | Request::DerivedCleanup { .. } => Duration::from_secs(120),
         // A capture runs the read-only preflight before it records anything. The console's
         // 120 s deadline is not a cumulative preflight bound: each HTTP request uses the
         // uploader's --request-timeout-secs and jobd also waits 120 s on the uploader socket; a

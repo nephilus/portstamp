@@ -49,6 +49,16 @@ pub struct DerivedCleanup {
     pub deleted_unix: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct DerivedCleanupFailure {
+    pub job: i64,
+    pub run: Option<i64>,
+    pub request_id: String,
+    pub detail: String,
+    pub failed_unix: u64,
+    pub attempts: u64,
+}
+
 pub(crate) struct CapabilityRecord {
     pub id: String,
     pub manifest_sha256: String,
@@ -346,6 +356,19 @@ CREATE TABLE IF NOT EXISTS derived_cleanups (
     detail TEXT NOT NULL,
     deleted_unix INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS derived_cleanup_obligations (
+    job INTEGER PRIMARY KEY REFERENCES jobs (job),
+    request_id TEXT NOT NULL,
+    created_unix INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS derived_cleanup_failures (
+    job INTEGER PRIMARY KEY REFERENCES jobs (job),
+    run INTEGER,
+    request_id TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    failed_unix INTEGER NOT NULL,
+    attempts INTEGER NOT NULL
+);
 ";
 
 const VERSION: i64 = 3;
@@ -640,18 +663,115 @@ impl Ledger {
         Ok(())
     }
 
-    /// Delivered flat jobs whose expanded output tree has no cleanup row. Root-run children are
-    /// owned by the root advance pass, so only jobs outside `root_children` are returned here.
+    /// Delivered flat jobs whose automatic cleanup is still owed (recorded atomically with the
+    /// Delivered result) and whose cleanup row is missing. Pre-upgrade delivered rows have no
+    /// obligation and are intentionally excluded from startup/reap cleanup. Root-run children
+    /// are owned by the root advance pass, so only jobs outside `root_children` are returned.
     pub fn delivered_flat_jobs_pending_cleanup(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.job, o.request_id FROM derived_cleanup_obligations o
+             JOIN release_deliveries d
+               ON d.job = o.job AND d.request_id = o.request_id AND d.state = 'delivered'
+             LEFT JOIN derived_cleanups c ON c.job = o.job
+             WHERE c.job IS NULL
+               AND NOT EXISTS (SELECT 1 FROM root_children rc WHERE rc.job = o.job)
+             ORDER BY o.job",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Every delivered job whose cleanup row is missing, for the explicit operator command. This
+    /// includes pre-upgrade deliveries that have no automatic cleanup obligation.
+    pub fn delivered_jobs_pending_cleanup(&self) -> Result<Vec<(i64, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT d.job, d.request_id FROM release_deliveries d
              LEFT JOIN derived_cleanups c ON c.job = d.job
              WHERE d.state = 'delivered' AND c.job IS NULL
-               AND NOT EXISTS (SELECT 1 FROM root_children rc WHERE rc.job = d.job)
              ORDER BY d.job",
         )?;
         let rows = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn verify_delivery_committed(&self, job: i64, request_id: &str) -> Result<()> {
+        let row: Option<(i64, String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT job, state, oci_manifest_digest FROM release_deliveries WHERE request_id = ?1",
+                params![request_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((recorded_job, state, digest)) = row else {
+            bail!("refusing derived cleanup: no delivery is recorded for request {request_id}");
+        };
+        ensure!(
+            recorded_job == job,
+            "refusing derived cleanup: request {request_id} belongs to job {recorded_job}, not job {job}"
+        );
+        ensure!(
+            state == DeliveryState::Delivered.as_str(),
+            "refusing derived cleanup for job {job}: delivery {request_id} is {state}, not delivered"
+        );
+        ensure!(
+            digest.is_some(),
+            "refusing derived cleanup for job {job}: delivery {request_id} has no committed registry digest"
+        );
+        Ok(())
+    }
+
+    pub fn record_derived_cleanup_failure(
+        &mut self,
+        job: i64,
+        run: Option<i64>,
+        request_id: &str,
+        detail: &str,
+        at: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO derived_cleanup_failures
+                 (job, run, request_id, detail, failed_unix, attempts)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)
+             ON CONFLICT(job) DO UPDATE SET
+                 run = excluded.run,
+                 request_id = excluded.request_id,
+                 detail = excluded.detail,
+                 failed_unix = excluded.failed_unix,
+                 attempts = derived_cleanup_failures.attempts + 1",
+            params![job, run, request_id, clip(detail), at as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_derived_cleanup_failure(&mut self, job: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM derived_cleanup_failures WHERE job = ?1",
+            params![job],
+        )?;
+        Ok(())
+    }
+
+    pub fn derived_cleanup_failures(&self) -> Result<Vec<DerivedCleanupFailure>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT job, run, request_id, detail, failed_unix, attempts
+             FROM derived_cleanup_failures ORDER BY job",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(DerivedCleanupFailure {
+                    job: row.get(0)?,
+                    run: row.get(1)?,
+                    request_id: row.get(2)?,
+                    detail: row.get(3)?,
+                    failed_unix: row.get::<_, i64>(4)?.max(0) as u64,
+                    attempts: row.get::<_, i64>(5)?.max(0) as u64,
+                })
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2139,6 +2259,26 @@ impl Ledger {
                 Some(_) => bail!("a different delivery result is already recorded"),
                 None => bail!("no delivery is recorded for this capability"),
             }
+        }
+        if state == DeliveryState::Delivered {
+            tx.execute(
+                "INSERT OR IGNORE INTO derived_cleanup_obligations (job, request_id, created_unix)
+                 SELECT job, request_id, ?2 FROM release_deliveries
+                 WHERE capability_id = ?1 AND state = 'delivered'",
+                params![capability, at as i64],
+            )?;
+            let owed: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM derived_cleanup_obligations o
+                 JOIN release_deliveries d
+                   ON d.job = o.job AND d.request_id = o.request_id
+                 WHERE d.capability_id = ?1",
+                params![capability],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                owed == 1,
+                "the committed Delivered result did not create a cleanup obligation"
+            );
         }
         tx.commit()?;
         Ok(())
