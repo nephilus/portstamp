@@ -7,9 +7,11 @@ issuance. Every accepted authorization is an evidence record: it does not change
 not deliver content, and a refused verification issues no capability.
 
 Run with `python3 -B tests/release.py` after `cargo build --bins`, with PORTSTAMP_CLAMSCAN,
-PORTSTAMP_LIB_DIR and PORTSTAMP_CLAMD set for the pinned tools. The two-account proof is
-`python3 -B tests/release.py --roles` under root in a user namespace that maps three uids, like
-`tests/approval.py --roles`.
+PORTSTAMP_LIB_DIR and PORTSTAMP_CLAMD set for the pinned tools; that runs the single-account
+proofs and prints SKIP for the two-account proof. The two-account proof is
+`python3 -B tests/release.py --roles` (the role proof alone) under root in a user namespace that
+maps three uids, like `tests/approval.py --roles`; CI runs it with three numeric UIDs under sudo
+and `unshare --net`.
 
 This slice keeps the single-account development mode available exactly as waiver capture does:
 the daemon account may import a signed decision, because the signature by the pinned key is the
@@ -1003,6 +1005,8 @@ def prove_roles(root):
         hidden = approval.call_as(path, approver, gid, 'ReleaseQueue', offset=0)['ReleaseQueue']
         assert hidden['entries'] == [], hidden
         uploader.destination = DESTINATION
+        print('PASS: the approver queue hides a release request when the live profile destination '
+              'changes', flush=True)
         queue = approval.call_as(path, approver, gid, 'ReleaseQueue', offset=0)['ReleaseQueue']
         assert [entry['id'] for entry in queue['entries']] == [request['id']], queue
         assert queue['entries'][0]['profile'] == PROFILE, queue
