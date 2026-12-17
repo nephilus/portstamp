@@ -383,8 +383,11 @@ class Workspace:
         self.sysfs, self.dev = fixture_tree(self.scratch, self.usb)
         self.usbguard, self.usbguard_log = self.usb.fake_usbguard(self.scratch)
         self.mediad, self.mediad_sock, self.mediad_log = self.usb.start_mediad(
-            self.scratch, sysfs=self.sysfs, dev=self.dev, usbguard=self.usbguard
+            self.scratch, sysfs=self.sysfs, dev=self.dev, usbguard=self.usbguard,
+            new_session=True,
         )
+        self.mediad_pgid = os.getpgid(self.mediad.pid)
+        self.mediad_started_unix = time.time()
         self.usb.wait_socket(self.mediad, self.mediad_sock, self.mediad_log)
         start_extra = ("--intake-mode", "root-folders") if self.root_folders else ()
         expanded_limit = 262144
@@ -400,7 +403,10 @@ class Workspace:
             clamd=self.pipeline.CLAMD,
             timeout=30,
             definitions_age=3600,
+            preexec_fn=os.setsid,
         )
+        self.jobd_pgid = os.getpgid(self.daemon.proc.pid)
+        self.jobd_started_unix = time.time()
         self.tmux = Tmux(self.scratch)
         tui = str(self.pipeline.BINS / "portstamp-tui")
         self.tmux.new_session(
@@ -490,8 +496,12 @@ class Workspace:
             "uid": os.geteuid(),
             "jobd_socket": str(self.daemon.socket),
             "jobd_pid": self.daemon.proc.pid,
+            "jobd_pgid": self.jobd_pgid,
+            "jobd_started_unix": self.jobd_started_unix,
             "mediad_socket": str(self.mediad_sock),
             "mediad_pid": self.mediad.pid,
+            "mediad_pgid": self.mediad_pgid,
+            "mediad_started_unix": self.mediad_started_unix,
             "mediad_log": str(self.mediad_log),
             "usbguard_log": str(self.usbguard_log),
             "device_trust": str(self.device_trust),
@@ -1574,25 +1584,80 @@ def cmd_launch(args):
     return 0
 
 
-def stop_pid(pid, expected):
-    proc = Path(f"/proc/{pid}/cmdline")
-    if not proc.exists():
-        return
-    cmdline = proc.read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
-    if expected not in cmdline:
+def process_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_pid(pid, pgid):
+    """Stop a harness-launched process group without reading another process's procfs.
+
+    Each harness child is launched with setsid() so its pid, process-group id and session id
+    are the same value recorded in launch.json. Liveness uses kill(pid, 0) and the group is
+    signalled only when the live pid still reports that recorded group and session.
+    """
+    if not process_alive(pid):
         return
     try:
-        os.kill(pid, signal.SIGTERM)
+        if os.getpgid(pid) != pgid or os.getsid(pid) != pgid:
+            return
+    except (ProcessLookupError, PermissionError):
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         return
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and proc.exists():
+    while time.monotonic() < deadline and group_alive(pgid):
         time.sleep(0.05)
-    if proc.exists():
+    if group_alive(pgid):
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def validate_process_records(info):
+    """Validate the harness-launched process-group records before touching anything."""
+    processes = []
+    for pid_key, pgid_key, started_key, binary in (
+        ("jobd_pid", "jobd_pgid", "jobd_started_unix", "portstamp-jobd"),
+        ("mediad_pid", "mediad_pgid", "mediad_started_unix", "portstamp-mediad"),
+    ):
+        pid = info.get(pid_key)
+        if not pid:
+            continue
+        pgid = info.get(pgid_key)
+        started = info.get(started_key)
+        if (
+            not isinstance(pid, int)
+            or pid <= 0
+            or not isinstance(pgid, int)
+            or pgid != pid
+            or not isinstance(started, (int, float))
+            or started <= 0
+            or started > time.time() + 60
+        ):
+            raise TeardownRefused(
+                f"launch record has invalid process identity for {pid_key} ({binary})"
+            )
+        processes.append((pid, pgid))
+    return processes
 
 
 def cmd_teardown(args):
@@ -1606,6 +1671,7 @@ def cmd_teardown(args):
         raise SystemExit(f"TEARDOWN REFUSED: unreadable launch record: {error}") from error
     try:
         scratch, marker_dir, marker_file, nonce = validate_owner_marker(info)
+        processes = validate_process_records(info)
     except TeardownRefused as error:
         raise SystemExit(f"TEARDOWN REFUSED: {error}") from error
     tmux_base = ["tmux", "-L", info["tmux_socket"], "-f", "/dev/null"]
@@ -1621,10 +1687,8 @@ def cmd_teardown(args):
         )
     except subprocess.TimeoutExpired:
         pass
-    binaries = Path(args.root).resolve() / "target" / "debug"
-    for pid_key, binary in (("jobd_pid", "portstamp-jobd"), ("mediad_pid", "portstamp-mediad")):
-        if info.get(pid_key):
-            stop_pid(int(info[pid_key]), str(binaries / binary))
+    for pid, pgid in processes:
+        stop_pid(pid, pgid)
     workspace = info["workspace"]
     ws = Path(workspace)
     for source, name in (

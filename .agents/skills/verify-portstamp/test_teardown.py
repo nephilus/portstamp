@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -17,12 +18,15 @@ def run(argv, cwd):
     return subprocess.run(argv, cwd=str(cwd), text=True, capture_output=True)
 
 
-def process_runs(pid, needle):
-    cmdline = Path(f"/proc/{pid}/cmdline")
-    if not cmdline.exists():
+def process_runs(info, pid_key):
+    """Check a launched process by pid liveness and its recorded process group/session."""
+    pid = info[pid_key]
+    pgid = info[pid_key.replace("_pid", "_pgid")]
+    try:
+        os.kill(pid, 0)
+        return os.getpgid(pid) == pgid and os.getsid(pid) == pgid
+    except (ProcessLookupError, PermissionError):
         return False
-    text = cmdline.read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
-    return needle in text
 
 
 def main():
@@ -49,12 +53,24 @@ def main():
             raise AssertionError(f"unexpected marker dir: {marker_dir}")
         if marker_file.read_text(encoding="ascii").strip() != info["marker_nonce"]:
             raise AssertionError("marker nonce does not match launch.json")
+        for pid_key in ("jobd_pid", "mediad_pid"):
+            pgid_key = pid_key.replace("_pid", "_pgid")
+            started_key = pid_key.replace("_pid", "_started_unix")
+            if info.get(pgid_key) != info.get(pid_key):
+                raise AssertionError(f"launch record process group mismatch for {pid_key}")
+            if not isinstance(info.get(started_key), (int, float)):
+                raise AssertionError(f"launch record is missing the start for {pid_key}")
+            if not process_runs(info, pid_key):
+                raise AssertionError(f"{pid_key} is not running under its recorded group")
 
         cleaned = run([*teardown, "--evidence", str(evidence)], root)
         if cleaned.returncode != 0:
             raise AssertionError(f"first teardown failed:\n{cleaned.stdout}\n{cleaned.stderr}")
         if scratch.exists():
             raise AssertionError("first teardown left the scratch workspace behind")
+        for pid_key in ("jobd_pid", "mediad_pid"):
+            if process_runs(info, pid_key):
+                raise AssertionError(f"first teardown left {pid_key} running")
 
         # The old scratch path is now free for a replacement directory with a sentinel.
         scratch.mkdir()
@@ -89,9 +105,9 @@ def main():
             raise AssertionError(f"mismatched record was not refused:\n{mismatch_output}")
         if not scratch2.exists() or not Path(info2["marker_file"]).is_file():
             raise AssertionError("mismatched teardown changed scratch or marker before refusing")
-        for key, needle in (("jobd_pid", "portstamp-jobd"), ("mediad_pid", "portstamp-mediad")):
-            if not process_runs(int(info2[key]), needle):
-                raise AssertionError(f"mismatched teardown stopped {needle} before refusing")
+        for key in ("jobd_pid", "mediad_pid"):
+            if not process_runs(info2, key):
+                raise AssertionError(f"mismatched teardown stopped {key} before refusing")
         dead = run([*teardown, "--evidence", str(evidence2)], root)
         if dead.returncode == 0:
             raise AssertionError("mismatched teardown should still refuse while nonce is wrong")

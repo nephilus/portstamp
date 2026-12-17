@@ -82,9 +82,7 @@ pub fn run(config: &Config, request: &PreflightRequest) -> PreflightOutcome {
                 timeout,
             ),
             "s3" => crate::s3::preflight(&request.destination, &profile.credential(), config),
-            "nfs" => {
-                crate::nfs::preflight(&request.destination, &profile.export, &config.mountinfo)
-            }
+            "nfs" => crate::nfs::preflight(&request.destination, &profile.export, &config.mounts),
             _ => bail!("unsupported destination scheme"),
         }
     })();

@@ -857,10 +857,8 @@ fn hash_file(file: &File, size: u64) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// One parsed line of a mountinfo table.
+/// One parsed line of `/proc/self/mounts`.
 struct MountEntry {
-    id: u64,
-    root: String,
     mount_point: String,
     fstype: String,
     source: String,
@@ -887,25 +885,17 @@ fn unescape_mount_field(text: &str) -> String {
     out
 }
 
-fn parse_mountinfo(table: &str) -> Vec<MountEntry> {
+fn parse_mounts(table: &str) -> Vec<MountEntry> {
     let mut entries = Vec::new();
     for line in table.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let Some(separator) = fields.iter().position(|field| *field == "-") else {
-            continue;
-        };
-        if fields.len() < separator + 3 || separator < 5 {
+        if fields.len() < 4 {
             continue;
         }
-        let Ok(id) = fields[0].parse::<u64>() else {
-            continue;
-        };
         entries.push(MountEntry {
-            id,
-            root: unescape_mount_field(fields[3]),
-            mount_point: unescape_mount_field(fields[4]),
-            fstype: fields[separator + 1].to_owned(),
-            source: unescape_mount_field(fields[separator + 2]),
+            source: unescape_mount_field(fields[0]),
+            mount_point: unescape_mount_field(fields[1]),
+            fstype: fields[2].to_owned(),
         });
     }
     entries
@@ -929,9 +919,9 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
-/// The export a mount actually names: the source server plus the source path joined with the
-/// mount root, e.g. source `server:/srv` and root `/export` is `server:/srv/export`.
-fn compose_export(source: &str, root: &str) -> Result<String> {
+/// The export a mount names in `/proc/self/mounts`: the source server plus the normalized
+/// export path, e.g. `server:/srv/export`.
+fn normalize_export(source: &str) -> Result<String> {
     let (server, source_path) = source
         .split_once(':')
         .context("the mount source names no NFS server and export")?;
@@ -941,8 +931,7 @@ fn compose_export(source: &str, root: &str) -> Result<String> {
     } else {
         source_path
     };
-    let joined = normalize_path(&format!("{source_path}/{root}"));
-    Ok(format!("{server}:{joined}"))
+    Ok(format!("{server}:{}", normalize_path(source_path)))
 }
 
 fn path_covered(mount_point: &str, destination: &str) -> bool {
@@ -953,21 +942,63 @@ fn path_covered(mount_point: &str, destination: &str) -> bool {
         || destination.starts_with(&format!("{mount_point}/"))
 }
 
-fn mount_id_of(fd: &std::os::fd::RawFd) -> Result<u64> {
-    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
-        .context("reading the opened destination's mount id")?;
-    text.lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .context("the opened destination has no mount id")
+/// Reads a descriptor's mount id with `statx(STATX_MNT_ID)`, without procfs.
+fn statx_mount_id(fd: std::os::fd::RawFd) -> std::io::Result<u64> {
+    let mut buf: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `buf` is valid for the duration of the call and `""` with AT_EMPTY_PATH
+    // refers to `fd`.
+    let rc = unsafe {
+        libc::statx(
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            &mut buf,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if buf.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "statx did not report a mount id",
+        ));
+    }
+    Ok(buf.stx_mnt_id)
+}
+
+/// Reads a path's mount id with `statx(STATX_MNT_ID)`, without procfs.
+fn statx_mount_id_of_path(path: &str) -> Option<u64> {
+    let path = CString::new(path).ok()?;
+    let mut buf: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a valid NUL-terminated C string and `buf` is valid for the call.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            libc::STATX_MNT_ID,
+            &mut buf,
+        )
+    };
+    (rc == 0 && buf.stx_mask & libc::STATX_MNT_ID != 0).then_some(buf.stx_mnt_id)
+}
+
+fn mount_id_of(directory: &std::fs::File) -> Result<u64> {
+    use std::os::fd::AsRawFd;
+    statx_mount_id(directory.as_raw_fd())
+        .context("reading the opened destination's mount id with statx")
 }
 
 /// The NFS preflight. The deployment provides the mount or automount; the uploader mounts
 /// nothing and has no mount privilege. It opens the destination read-only (triggering a
-/// configured automount), takes the mount id of that exact descriptor, requires a mount table
-/// entry of that id whose type is `nfs` or `nfs4`, whose source and root compose to the
-/// profile's expected export and whose mount point covers the destination, and only then stats
-/// and reads the directory. A readable local directory in the mount's place fails closed.
+/// configured automount), reads that descriptor's mount id with `statx(STATX_MNT_ID)`, finds
+/// the `/proc/self/mounts` entry whose mount point resolves to that same mount id, requires its
+/// type to be `nfs` or `nfs4`, its source to name the profile's expected export and its mount
+/// point to cover the destination, and only then stats and reads the directory. Neither
+/// `/proc/self/mountinfo` nor another process's procfs entries are read. A readable local
+/// directory in the mount's place fails closed.
 ///
 /// Scope: this validates the existing deployment-provided mount before the stat; it does not
 /// mount or unmount the export. True mount-and-unmount remains deferred because the uploader has
@@ -975,9 +1006,9 @@ fn mount_id_of(fd: &std::os::fd::RawFd) -> Result<u64> {
 pub fn preflight(
     text: &str,
     expected_export: &str,
-    mountinfo: &std::path::Path,
+    mounts: &std::path::Path,
 ) -> Result<serde_json::Value> {
-    preflight_with_stat(text, expected_export, mountinfo, |directory| {
+    preflight_with_stat(text, expected_export, mounts, |directory| {
         directory.metadata()
     })
 }
@@ -987,7 +1018,7 @@ pub fn preflight(
 fn preflight_with_stat<F>(
     text: &str,
     expected_export: &str,
-    mountinfo: &std::path::Path,
+    mounts: &std::path::Path,
     stat: F,
 ) -> Result<serde_json::Value>
 where
@@ -1003,12 +1034,23 @@ where
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("opening the NFS destination root {path}"))?;
-    let mount_id = mount_id_of(&directory.as_raw_fd())?;
-    let table = std::fs::read_to_string(mountinfo)
-        .with_context(|| format!("reading the mount table {}", mountinfo.display()))?;
-    let entry = parse_mountinfo(&table)
-        .into_iter()
-        .find(|entry| entry.id == mount_id)
+    let mount_id = mount_id_of(&directory)?;
+    let table = std::fs::read_to_string(mounts)
+        .with_context(|| format!("reading the mount table {}", mounts.display()))?;
+    let entries = parse_mounts(&table);
+    let matching_id =
+        |entry: &&MountEntry| statx_mount_id_of_path(&entry.mount_point) == Some(mount_id);
+    let entry = entries
+        .iter()
+        .filter(|entry| path_covered(&entry.mount_point, path))
+        .filter(matching_id)
+        .max_by_key(|entry| normalize_path(&entry.mount_point).len())
+        .or_else(|| {
+            entries
+                .iter()
+                .filter(|entry| !path_covered(&entry.mount_point, path))
+                .find(matching_id)
+        })
         .with_context(|| {
             format!("the opened destination's mount id {mount_id} is not in the mount table")
         })?;
@@ -1017,7 +1059,7 @@ where
         "the opened destination is a {} filesystem, not an nfs mount",
         entry.fstype
     );
-    let observed_export = compose_export(&entry.source, &entry.root)?;
+    let observed_export = normalize_export(&entry.source)?;
     ensure!(
         observed_export == expected_export,
         "the destination mount is export {observed_export}, not the configured {expected_export}"
@@ -1052,44 +1094,39 @@ mod tests {
     use super::*;
 
     fn mount_id_of_path(path: &std::path::Path) -> u64 {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
         let dir = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(path)
             .expect("opening the fixture directory");
-        mount_id_of(&dir.as_raw_fd()).expect("mount id")
+        mount_id_of(&dir).expect("mount id")
     }
 
     #[test]
-    fn mountinfo_entries_compose_the_expected_export() {
-        let table = "36 35 0:34 / /mnt/export rw,relatime - nfs4 server:/srv rw,addr=10.0.0.1\n";
-        let entries = parse_mountinfo(table);
+    fn mounts_entries_and_statx_mount_ids_match_the_descriptor() {
+        let table = "server:/srv/export /mnt/export nfs4 rw,relatime 0 0\n";
+        let entries = parse_mounts(table);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].id, 36);
         assert_eq!(entries[0].fstype, "nfs4");
         assert_eq!(entries[0].mount_point, "/mnt/export");
+        assert_eq!(entries[0].source, "server:/srv/export");
         assert_eq!(
-            compose_export(&entries[0].source, &entries[0].root).unwrap(),
-            "server:/srv"
-        );
-        assert_eq!(
-            compose_export("server:/srv", "/export").unwrap(),
+            normalize_export(&entries[0].source).unwrap(),
             "server:/srv/export"
         );
-        assert_eq!(
-            compose_export("server:/", "/export").unwrap(),
-            "server:/export"
-        );
-        assert_eq!(
-            compose_export("server:", "/export").unwrap(),
-            "server:/export"
-        );
+        assert_eq!(normalize_export("server:/srv/").unwrap(), "server:/srv");
+        assert_eq!(normalize_export("server:").unwrap(), "server:/");
         assert!(path_covered("/mnt/export", "/mnt/export"));
         assert!(path_covered("/mnt/export", "/mnt/export/job-1"));
         assert!(!path_covered("/mnt/export", "/mnt/export-other"));
         assert!(path_covered("/", "/anything"));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let directory = File::open(temp.path()).expect("open fixture directory");
+        let descriptor_id = mount_id_of(&directory).expect("descriptor mount id");
+        let path = temp.path().to_str().expect("path");
+        assert_eq!(statx_mount_id_of_path(path), Some(descriptor_id));
     }
 
     #[test]
@@ -1110,7 +1147,7 @@ mod tests {
         let error = preflight(
             &destination,
             "server:/srv/export",
-            std::path::Path::new("/proc/self/mountinfo"),
+            std::path::Path::new("/proc/self/mounts"),
         )
         .expect_err("a local directory must be refused");
         let text = format!("{error:#}");
@@ -1147,25 +1184,24 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().to_str().expect("path");
         let destination = format!("nfs://{path}");
-        let mount_id = mount_id_of_path(temp.path());
-        let fixture = tempfile::tempdir().expect("mountinfo dir");
-        let table = fixture.path().join("mountinfo");
-        let line = |fstype: &str, id: u64| {
-            format!("{id} 1 0:34 / {path} rw - {fstype} server:/srv/export rw\n")
+        let fixture = tempfile::tempdir().expect("mounts dir");
+        let table = fixture.path().join("mounts");
+        let line = |fstype: &str, mount_point: &str| {
+            format!("server:/srv/export {mount_point} {fstype} rw 0 0\n")
         };
         for (case, content, expected) in [
             (
                 "wrong filesystem type",
-                line("ext4", mount_id),
+                line("ext4", path),
                 "not an nfs mount",
             ),
             (
                 "missing mount id",
-                line("nfs4", mount_id + 1),
+                line("nfs4", "/proc"),
                 "not in the mount table",
             ),
         ] {
-            std::fs::write(&table, content).expect("writing fixture mountinfo");
+            std::fs::write(&table, content).expect("writing fixture mounts");
             let stat_called = Cell::new(false);
             let error = preflight_with_stat(&destination, "server:/srv/export", &table, |dir| {
                 stat_called.set(true);
@@ -1189,19 +1225,20 @@ mod tests {
         let path = temp.path().to_str().expect("path");
         let destination = format!("nfs://{path}");
         let mount_id = mount_id_of_path(temp.path());
-        let fixture = tempfile::tempdir().expect("mountinfo dir");
-        let table = fixture.path().join("mountinfo");
-        let line = |fstype: &str, source: &str, mount_point: &str, root: &str| {
-            format!("{mount_id} 1 0:34 {root} {mount_point} rw - {fstype} {source} rw\n")
+        let fixture = tempfile::tempdir().expect("mounts dir");
+        let table = fixture.path().join("mounts");
+        let line = |fstype: &str, source: &str, mount_point: &str| {
+            format!("{source} {mount_point} {fstype} rw,relatime 0 0\n")
         };
-        std::fs::write(&table, line("nfs4", "server:/srv/export", path, "/"))
-            .expect("writing fixture mountinfo");
+        std::fs::write(&table, line("nfs4", "server:/srv/export", path))
+            .expect("writing fixture mounts");
         let evidence = preflight(&destination, "server:/srv/export", &table).expect("pass");
         assert_eq!(evidence["scheme"], "nfs");
         assert_eq!(evidence["fstype"], "nfs4");
         assert_eq!(evidence["mount_id"], mount_id);
         assert_eq!(evidence["export"], "server:/srv/export");
 
+        let elsewhere = fixture.path().to_str().expect("fixture path");
         for (fstype, source, mount_point, expected) in [
             ("ext4", "server:/srv/export", path, "not an nfs mount"),
             ("nfs4", "other:/srv/export", path, "export"),
@@ -1209,13 +1246,13 @@ mod tests {
             (
                 "nfs4",
                 "server:/srv/export",
-                "/somewhere/else",
+                elsewhere,
                 "outside the mount point",
             ),
             ("tmpfs", "/dev", path, "not an nfs mount"),
         ] {
-            std::fs::write(&table, line(fstype, source, mount_point, "/"))
-                .expect("writing fixture mountinfo");
+            std::fs::write(&table, line(fstype, source, mount_point))
+                .expect("writing fixture mounts");
             let error = preflight(&destination, "server:/srv/export", &table)
                 .expect_err("mismatched mount accepted");
             assert!(
@@ -1223,12 +1260,8 @@ mod tests {
                 "{expected}: {error:#}"
             );
         }
-        std::fs::write(
-            &table,
-            line("nfs4", "server:/srv/export", path, "/")
-                .replace(&format!("{mount_id} "), &format!("{} ", mount_id + 1)),
-        )
-        .expect("writing fixture mountinfo");
+        std::fs::write(&table, line("nfs4", "server:/srv/export", "/proc"))
+            .expect("writing fixture mounts");
         let error = preflight(&destination, "server:/srv/export", &table)
             .expect_err("missing mount id accepted");
         assert!(
