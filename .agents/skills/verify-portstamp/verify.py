@@ -1337,6 +1337,27 @@ def cmd_run(args):
         )
         build_binaries(root, evidence, recorder)
         check_binaries(root)
+        selftest = subprocess.run(
+            ["bash", str(SKILL_DIR / "test_teardown.sh")],
+            cwd=str(root),
+            text=True,
+            capture_output=True,
+        )
+        selftest_text = selftest.stdout + selftest.stderr
+        (evidence / "teardown-selftest.txt").write_text(selftest_text, encoding="utf-8")
+        recorder.record_exit(
+            "teardown-selftest",
+            "bash .agents/skills/verify-portstamp/test_teardown.sh",
+            selftest.returncode,
+            note="output in teardown-selftest.txt",
+        )
+        claims.check(
+            "teardown-marker",
+            "manual teardown rejects stale/mismatched owner markers before touching processes or paths",
+            selftest.returncode == 0
+            and "PASS: repeated teardown refuses stale record" in selftest.stdout,
+            {"exit_code": selftest.returncode, "output": selftest_text.strip()},
+        )
         usb, pipeline, jobd_client = load_helpers(root)
         workspace = Workspace(root, scratch, evidence, usb, pipeline, jobd_client)
         workspace.setup()
@@ -1359,6 +1380,74 @@ def cmd_run(args):
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+MARKER_DIR_NAME = ".verify-portstamp-owner"
+MARKER_FILE_NAME = "nonce"
+
+
+class TeardownRefused(RuntimeError):
+    pass
+
+
+def create_owner_marker(scratch):
+    """Create the harness-owned child marker that proves a scratch path belongs to this launch."""
+    marker_dir = scratch / MARKER_DIR_NAME
+    marker_dir.mkdir(mode=0o700)
+    nonce = os.urandom(32).hex()
+    marker_file = marker_dir / MARKER_FILE_NAME
+    marker_file.write_text(nonce + "\n", encoding="ascii")
+    marker_file.chmod(0o600)
+    return marker_dir, marker_file, nonce
+
+
+def validate_owner_marker(info):
+    """Refuse stale or mismatched teardown records before any process or path is touched."""
+    try:
+        scratch = Path(info["scratch"])
+        marker_dir = Path(info["marker_dir"])
+        marker_file = Path(info["marker_file"])
+        nonce = info["marker_nonce"]
+    except (KeyError, TypeError) as error:
+        raise TeardownRefused(f"launch record is missing owner marker fields: {error}") from error
+    if not (scratch.is_absolute() and marker_dir.is_absolute() and marker_file.is_absolute()):
+        raise TeardownRefused("launch record owner marker paths must be absolute")
+    if marker_dir != scratch / MARKER_DIR_NAME or marker_file != marker_dir / MARKER_FILE_NAME:
+        raise TeardownRefused("launch record owner marker paths do not match the scratch child")
+    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{64}", nonce):
+        raise TeardownRefused("launch record owner marker nonce is malformed")
+    uid = os.geteuid()
+    for label, path, kind in (
+        ("scratch", scratch, stat.S_ISDIR),
+        ("owner marker directory", marker_dir, stat.S_ISDIR),
+        ("owner marker file", marker_file, stat.S_ISREG),
+    ):
+        try:
+            meta = os.lstat(path)
+        except FileNotFoundError as error:
+            raise TeardownRefused(
+                f"{label} is missing at {path}; refusing stale teardown record"
+            ) from error
+        if not kind(meta.st_mode):
+            raise TeardownRefused(
+                f"{label} at {path} is not the expected harness-created object; refusing"
+            )
+        if meta.st_uid != uid:
+            raise TeardownRefused(
+                f"{label} at {path} is not owned by current uid {uid}; refusing"
+            )
+    meta = os.lstat(marker_file)
+    if meta.st_size > 128:
+        raise TeardownRefused(f"owner marker file {marker_file} is unexpectedly large; refusing")
+    try:
+        observed = marker_file.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError) as error:
+        raise TeardownRefused(f"owner marker file {marker_file} is unreadable: {error}") from error
+    if observed != nonce + "\n":
+        raise TeardownRefused(
+            f"owner marker nonce mismatch at {marker_file}; refusing stale or mismatched teardown record"
+        )
+    return scratch, marker_dir, marker_file, nonce
+
+
 def cmd_launch(args):
     root = Path(args.root).resolve()
     evidence = prepare_evidence_dir(root, args.artifacts_dir)
@@ -1371,22 +1460,33 @@ def cmd_launch(args):
         scratch.mkdir(parents=True, exist_ok=True)
     else:
         scratch = Path(tempfile.mkdtemp(prefix="portstamp-launch-"))
-    write_environment(evidence, root)
-    usb, pipeline, jobd_client = load_helpers(root)
-    if args.capacity_hold and not args.root_folders:
-        raise SystemExit("--capacity-hold requires --root-folders")
-    workspace = Workspace(
-        root, scratch, evidence, usb, pipeline, jobd_client,
-        root_folders=args.root_folders, capacity_hold=args.capacity_hold,
-    )
+    workspace = None
     try:
+        marker_dir, marker_file, nonce = create_owner_marker(scratch)
+        write_environment(evidence, root)
+        usb, pipeline, jobd_client = load_helpers(root)
+        if args.capacity_hold and not args.root_folders:
+            raise SystemExit("--capacity-hold requires --root-folders")
+        workspace = Workspace(
+            root, scratch, evidence, usb, pipeline, jobd_client,
+            root_folders=args.root_folders, capacity_hold=args.capacity_hold,
+        )
         workspace.setup()
     except BaseException:
-        workspace.close()
+        if workspace is not None:
+            workspace.close()
         shutil.rmtree(scratch, ignore_errors=True)
         raise
     info = workspace.launch_record()
+    info.update(
+        {
+            "marker_dir": str(marker_dir),
+            "marker_file": str(marker_file),
+            "marker_nonce": nonce,
+        }
+    )
     (evidence / "launch.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    print(f"SCRATCH: {scratch}")
     print(f"WORKSPACE: {workspace.ws}")
     print(f"EVIDENCE: {evidence}")
     print(f"SOCKET: {workspace.daemon.socket}")
@@ -1428,7 +1528,14 @@ def cmd_teardown(args):
     launch_file = evidence / "launch.json"
     if not launch_file.is_file():
         raise SystemExit(f"no launch.json in {evidence}")
-    info = json.loads(launch_file.read_text(encoding="utf-8"))
+    try:
+        info = json.loads(launch_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SystemExit(f"TEARDOWN REFUSED: unreadable launch record: {error}") from error
+    try:
+        scratch, marker_dir, marker_file, nonce = validate_owner_marker(info)
+    except TeardownRefused as error:
+        raise SystemExit(f"TEARDOWN REFUSED: {error}") from error
     tmux_base = ["tmux", "-L", info["tmux_socket"], "-f", "/dev/null"]
     subprocess.run(
         [*tmux_base, "kill-server"],
@@ -1459,9 +1566,18 @@ def cmd_teardown(args):
         for item in receipts.iterdir():
             if item.is_file():
                 shutil.copy2(item, target / item.name)
-    shutil.rmtree(info["scratch"], ignore_errors=True)
+    shutil.rmtree(scratch, ignore_errors=False)
     (evidence / "teardown.json").write_text(
-        json.dumps({"workspace": workspace, "removed": info["scratch"]}, indent=2) + "\n",
+        json.dumps(
+            {
+                "workspace": workspace,
+                "removed": str(scratch),
+                "marker_file": str(marker_file),
+                "marker_nonce_sha256": hashlib.sha256(nonce.encode("ascii")).hexdigest(),
+            },
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
     print(f"TEARDOWN COMPLETE: scratch removed; evidence preserved at {evidence}")
