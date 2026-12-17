@@ -1,6 +1,6 @@
 # Destination scheme policy
 
-Status: implementation specification for item 3 of `PORTSTAMP-HANDOFF-2026-12-16.md`, built to the
+Status: implementation specification for item 3 of the 2026-12-16 work handoff, built to the
 chief decisions of 2026-12-17 that the owner can override. OCI is the default destination scheme;
 S3 and NFS approvals require an explicit, per-request approver acknowledgement in the signed
 release decision. The pinned release trust keeps its exact destination list; the scheme is derived

@@ -102,7 +102,7 @@ last two terms are 64 MiB + 64 MiB = 134,217,728 bytes.
 
 The reserve is per admitted job, not a forecast of all future children; each root child is gated
 when its turn starts. A 2 TB disk is the recorded laptop hardware target
-(`PORTSTAMP-HANDOFF-2026-12-16.md`), so 12.13 GiB is under 1% of the target disk, but it is still
+(2026-12-16 work handoff), so 12.13 GiB is under 1% of the target disk, but it is still
 reserved even for a job whose archives expand to almost nothing. At a root-child boundary a
 failed strict gate becomes a durable capacity-held child with the formula values and stops the run
 until the operator retries or cancels; a flat `Start` refusal creates no job.
@@ -170,7 +170,7 @@ binding for `expanded_limit` is proposed.
 - `src/bin/jobd/intake.rs` (`AUDIT_RESERVE`, `SCAN_SCRATCH_MARGIN_CHUNKS`, `non_original_reserve`,
   `capacity`)
 - `README.md` "Bulk transport qualification (2026-12-16...)" and root-folder capacity gate
-- `PORTSTAMP-HANDOFF-2026-12-16.md` §4 item 2/4, §5 laptop 2 TB target, §2/3 qualification and
+- the 2026-12-16 work handoff §4 item 2/4, §5 laptop 2 TB target, §2/3 qualification and
   unqualified batch scale
 - `tests/bulk-qual.py` (single raw fixture through `MockJobd`/uploader; no jobd staging or
   extraction)
