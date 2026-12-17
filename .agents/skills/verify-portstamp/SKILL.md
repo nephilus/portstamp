@@ -46,10 +46,17 @@ bash .agents/skills/verify-portstamp/launch.sh
 bash .agents/skills/verify-portstamp/teardown.sh --evidence <that evidence dir>
 ```
 
-The launch uses an isolated scratch workspace, private tmux socket and unique file paths. It never
-touches `~/Work/portstamp` or an already-running instance. Pass `--root-folders` to launch the
-root-folder intake fixture (`batch-a`, `batch-b`), and add `--capacity-hold` to force the first
-child into the job-boundary `capacity_held` screen; see `features/root-folders.md`.
+The launch uses an isolated scratch workspace, private tmux socket and unique file paths. Before
+starting tmux, the harness sets `TMUX_TMPDIR` to its private scratch directory, creates the
+`tmux-<uid>` subdirectory (0700) and pre-creates the socket file path
+(`$TMUX_TMPDIR/tmux-<uid>/<socket>`). Under nono's `af_unix_mediation=pathname`, tmux's connect()
+to a not-yet-existing socket path returns `EACCES` (`Permission denied`) and tmux aborts; with the
+path present first, tmux replaces it with the real socket. Inside the sandbox tmux also needs read
+access to `/run/utmp` (`/var/run/utmp`), which the sandbox profile must grant; without it
+`new-session` hangs. The launch never touches `~/Work/portstamp` or an already-running instance.
+Pass `--root-folders` to launch the root-folder intake fixture (`batch-a`, `batch-b`), and add
+`--capacity-hold` to force the first child into the job-boundary `capacity_held` screen; see
+`features/root-folders.md`.
 
 ## Doctor
 
@@ -60,9 +67,12 @@ bash .agents/skills/verify-portstamp/doctor.sh
 ```
 
 It checks Python 3.10+, Rust/cargo 1.88+, tmux, openssl, `/usr/bin/bwrap`, the three pinned
-ClamAV paths and their reported version (`ClamAV 1.5.4` for both `clamscan` and `clamd`), and that
-the five debug binaries exist and are executable in `target/debug` (`portstamp-jobd`,
-`portstamp-tui`, `portstamp-mediad`, `portstamp-device-allowlist`, `portstamp-worker-extract`).
+ClamAV paths and their reported version (`ClamAV 1.5.4` for both `clamscan` and `clamd`), that a
+tmux session can start on a pre-created socket path in a private temporary `TMUX_TMPDIR` (the
+same path the harness uses; a 10 s timeout reports missing `/run/utmp` read or other sandbox
+denial), and that the five debug binaries exist and are executable in `target/debug`
+(`portstamp-jobd`, `portstamp-tui`, `portstamp-mediad`, `portstamp-device-allowlist`,
+`portstamp-worker-extract`). It writes only its private temporary tmux directory and removes it.
 It exits non-zero with the first missing prerequisite. Run `run.sh` or `cargo build --locked
 --bins` first if it reports missing binaries.
 
@@ -152,7 +162,8 @@ replacement-sentinel case and the mismatched-nonce case.
 ## Helpers
 
 - `run.sh` - one-command full happy path and assertions; default entry point.
-- `doctor.sh` - read-only prerequisites and built-binary check.
+- `doctor.sh` - non-destructive prerequisites check, including a tmux session smoke start on a
+  pre-created socket path and the built-binary check.
 - `launch.sh` / `teardown.sh` - start/stop a kept isolated workspace with both 80x24 TUI panes;
   teardown refuses stale or mismatched owner-marker records before killing or deleting anything.
 - `test_teardown.sh` - proves repeated teardown refuses a reused scratch path and preserves a

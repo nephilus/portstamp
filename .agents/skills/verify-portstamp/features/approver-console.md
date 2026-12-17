@@ -30,7 +30,9 @@ Preconditions:
 - `jobd` runs with `--waiver-trust FILE` matching the approver key; `--device-trust` is loaded for
   the allowlist flow.
 - The console runs in its own 80x24 tmux pane with `TMUX_TMPDIR` isolated to the verification
-  workspace.
+  workspace; the harness pre-creates the `tmux-<uid>/<socket>` file path there before tmux starts.
+  Inside the sandbox tmux also requires `/run/utmp` read, and `doctor.sh` verifies the harness path
+  can start a session.
 
 - **Open console.** In the approver pane run `portstamp-tui --socket "$SOCKET" --approver-key
   "$KEY"`. Wait for `PORTSTAMP / APPROVER CONSOLE`, `pending waiver requests / page 1` and the
@@ -58,3 +60,7 @@ Preconditions:
   fails locally at signing and imports nothing.
 - The console only operates at `width >= 80 && height >= 24`; smaller panes show the resize notice.
 - Approving a waiver records evidence only; jobs stay held and nothing is released or transferred.
+- With nono's pathname socket mediation, tmux fails with `Permission denied` on a missing socket
+  path; never drive tmux with a fresh `TMUX_TMPDIR` without pre-creating
+  `$TMUX_TMPDIR/tmux-<uid>/<socket>`. A tmux command that hangs usually means `/run/utmp` read is
+  missing from the sandbox grants.
