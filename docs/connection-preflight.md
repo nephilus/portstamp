@@ -91,8 +91,10 @@ authentication already exercised by delivery. None writes, creates, uploads or c
   `HeadBucket` as the fallback when listing is denied but the bucket is readable. Never
   `CreateMultipartUpload`, `UploadPart` or `PutObject`.
 - **NFS (`nfs:///absolute/path`)** — the deployment provides a mount or automount at that path and
-  the uploader verifies the mount it actually opened, then stats and reads it. The uploader mounts
-  nothing itself and needs no privilege:
+  the uploader verifies the existing mount it actually opened, then stats and reads it. The
+  uploader mounts nothing itself and needs no mount privilege. Scope: this delivers
+  mount-validated-before-stat only; it does not mount or unmount the export, and true
+  mount-and-unmount remains deferred (see Deferrals):
   1. Open the destination directory read-only, `O_DIRECTORY` (which triggers a deployment
      automount if one is configured), and keep the descriptor.
   2. Read that descriptor's mount id from `/proc/self/fdinfo/<fd>` (`mnt_id:`), so the check
@@ -174,9 +176,10 @@ a local run requires root in a user namespace mapping three uids.
 - **NFS mount verification (`src/bin/uploader/nfs.rs` unit tests):** fixture mountinfo composition
   and matching `nfs4` entry pass; a local filesystem, wrong server, wrong export, destination
   outside the mount point and missing mount id fail closed; a readable local directory against the
-  real `/proc/self/mountinfo` is refused with directory entries and mtimes unchanged. No real NFS
-  server is exercised; appliance reachability and the mount itself remain operator-run checks, not
-  automated gates.
+  real `/proc/self/mountinfo` is refused with directory entries and mtimes unchanged; an injected
+  stat seam proves mismatched or missing mountinfo entries fail before the destination is statted.
+  No real NFS server is exercised, and the uploader does not mount or unmount: appliance
+  reachability and the mount itself remain operator-run checks, not automated gates.
 - **Ordering (`tests/release.py::prove_preflight_ordering_and_refusal`):** a destination outside
   the pinned trust and a listed destination with an unknown scheme are refused before the fixture
   uploader records a connection; a profile not advertising the requested destination is refused
@@ -214,8 +217,11 @@ NFS mount or export, and anything on the production appliance; those remain oper
 
 - No background or periodic re-preflight, no caching across requests, no retry loop.
 - No secret ingress socket (Option B) unless profiles are rejected.
-- No mount privilege and no mounting by the uploader: the mount or automount is deployment config,
-  visible in the uploader's mount namespace; configuring it is out of this repository.
+- True mount-and-unmount of the NFS export is deferred: the uploader has no mount privilege and
+  mounts or unmounts nothing. The deployment provides the mount or automount, visible in the
+  uploader's mount namespace; preflight only validates that existing mount via `/proc/self/mountinfo`
+  and then stats and reads the destination, and neither preflight nor delivery unmounts it.
+  Configuring the mount is out of this repository.
 - No network probe of an export over port 2049, and no real-NFS proof in CI.
 - No OCI push dry-run and no S3 write or multipart dry-run: a pass proves reachable and
   authenticated now, not "write allowed".
