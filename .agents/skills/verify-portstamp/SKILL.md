@@ -159,11 +159,14 @@ recorded PIDs/tmux server, copies logs/ledger/receipts to evidence, and removes 
 workspace. Launch creates a harness-owned marker directory child inside scratch containing a
 per-run 64-hex nonce and records the marker paths and nonce in `launch.json`. Teardown validates
 that marker (absolute fixed child paths, real directories/regular file, current-user ownership,
-exact nonce) before stopping any PID/tmux server, copying any file, or deleting anything. A stale
-or mismatched record exits non-zero and touches nothing, so a repeated teardown after the scratch
-path is reused leaves the replacement directory intact. The helper
+exact nonce) and the recorded process identity (each child is launched with `setsid()`, so its
+pid is its recorded process-group and session id; liveness uses `kill(pid, 0)` and the group is
+signalled only if `getpgid(pid)`/`getsid(pid)` still match the launch record, without reading
+another process's `/proc/<pid>/*`) before stopping any PID/tmux server, copying any file, or
+deleting anything. A stale or mismatched record exits non-zero and touches nothing, so a repeated
+teardown after the scratch path is reused leaves the replacement directory intact. The helper
 `bash .agents/skills/verify-portstamp/test_teardown.sh` proves the repeated-teardown
-replacement-sentinel case and the mismatched-nonce case.
+replacement-sentinel case and the mismatched-nonce case without foreign procfs reads.
 
 ## Helpers
 

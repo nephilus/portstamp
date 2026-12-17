@@ -205,7 +205,7 @@ def run_dir(root):
 
 
 def start_mediad(root, *, trust=None, allowlist=None, signature=None,
-                 sysfs=None, dev=None, usbguard=None):
+                 sysfs=None, dev=None, usbguard=None, new_session=False):
     runtime = run_dir(root)
     sock = runtime / 'mediad.sock'
     mount = root / 'mnt'
@@ -221,7 +221,8 @@ def start_mediad(root, *, trust=None, allowlist=None, signature=None,
         args += ['--allowlist', str(allowlist), '--allowlist-signature', str(signature)]
     with log.open('ab') as stream:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL,
-                                   stdout=stream, stderr=stream)
+                                   stdout=stream, stderr=stream,
+                                   start_new_session=new_session)
     return process, sock, log
 
 
