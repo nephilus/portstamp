@@ -97,16 +97,18 @@ authentication already exercised by delivery. None writes, creates, uploads or c
   mount-and-unmount remains deferred (see Deferrals):
   1. Open the destination directory read-only, `O_DIRECTORY` (which triggers a deployment
      automount if one is configured), and keep the descriptor.
-  2. Read that descriptor's mount id from `/proc/self/fdinfo/<fd>` (`mnt_id:`), so the check
-     follows the descriptor's own mount rather than re-resolving a path that could be swapped.
-  3. Read `/proc/self/mountinfo` and require an entry with that exact id whose filesystem type is
-     `nfs` or `nfs4`, whose source server and root compose to the profile's expected export, and
-     whose mount point is the destination or its ancestor.
+  2. Read that descriptor's mount id with `statx(STATX_MNT_ID)` (`AT_EMPTY_PATH`), so the check
+     follows the descriptor's own mount rather than re-resolving a path that could be swapped,
+     and does not read `/proc/self/mountinfo`.
+  3. Read `/proc/self/mounts` and require an entry whose mount point resolves (via
+     `statx(STATX_MNT_ID)`) to that same mount id, whose filesystem type is `nfs` or `nfs4`,
+     whose source server and export path match the profile's expected export, and whose mount
+     point is the destination or its ancestor.
   4. Only then `stat` and read the directory entries.
-  Fail closed when the id has no mountinfo entry, the type is anything else, the server or export
-  differs, or the destination is outside the mount. A readable local directory in the mount's
-  place therefore fails — the readable-fallback case is a refusal, not a pass. Never a write
-  probe, a file creation or a rename.
+  Fail closed when the id has no matching mounts entry, the type is anything else, the server or
+  export differs, or the destination is outside the mount. A readable local directory in the
+  mount's place therefore fails — the readable-fallback case is a refusal, not a pass. Never a
+  write probe, a file creation or a rename.
 
 An unknown scheme is refused before any credential is used, as `destination.rs` refuses one today.
 Profile load validates the destination with this same scheme syntax before any profile can be
@@ -173,13 +175,14 @@ a local run requires root in a user namespace mapping three uids.
   destination; a nonce is single-use; an unknown scheme is refused before any credential or
   endpoint is touched; a bad credential is refused without reaching logs or evidence and the
   profile file is 0600.
-- **NFS mount verification (`src/bin/uploader/nfs.rs` unit tests):** fixture mountinfo composition
-  and matching `nfs4` entry pass; a local filesystem, wrong server, wrong export, destination
-  outside the mount point and missing mount id fail closed; a readable local directory against the
-  real `/proc/self/mountinfo` is refused with directory entries and mtimes unchanged; an injected
-  stat seam proves mismatched or missing mountinfo entries fail before the destination is statted.
-  No real NFS server is exercised, and the uploader does not mount or unmount: appliance
-  reachability and the mount itself remain operator-run checks, not automated gates.
+- **NFS mount verification (`src/bin/uploader/nfs.rs` unit tests):** mounts-table parsing and
+  `statx(STATX_MNT_ID)` agreement between the descriptor and its mount point pass, as does a
+  matching `nfs4` entry; a local filesystem, wrong server, wrong export, destination outside the
+  mount point and missing mount id fail closed; a readable local directory against the real
+  `/proc/self/mounts` is refused with directory entries and mtimes unchanged; an injected stat
+  seam proves mismatched or missing mounts entries fail before the destination is statted. No real
+  NFS server is exercised, and the uploader does not mount or unmount: appliance reachability and
+  the mount itself remain operator-run checks, not automated gates.
 - **Ordering (`tests/release.py::prove_preflight_ordering_and_refusal`):** a destination outside
   the pinned trust and a listed destination with an unknown scheme are refused before the fixture
   uploader records a connection; a profile not advertising the requested destination is refused
@@ -219,8 +222,9 @@ NFS mount or export, and anything on the production appliance; those remain oper
 - No secret ingress socket (Option B) unless profiles are rejected.
 - True mount-and-unmount of the NFS export is deferred: the uploader has no mount privilege and
   mounts or unmounts nothing. The deployment provides the mount or automount, visible in the
-  uploader's mount namespace; preflight only validates that existing mount via `/proc/self/mountinfo`
-  and then stats and reads the destination, and neither preflight nor delivery unmounts it.
+  uploader's mount namespace; preflight only validates that existing mount via `statx(STATX_MNT_ID)`
+  and `/proc/self/mounts`, then stats and reads the destination, and neither preflight nor delivery
+  unmounts it.
   Configuring the mount is out of this repository.
 - No network probe of an export over port 2049, and no real-NFS proof in CI.
 - No OCI push dry-run and no S3 write or multipart dry-run: a pass proves reachable and

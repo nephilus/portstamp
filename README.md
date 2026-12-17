@@ -118,15 +118,15 @@ and runs one bounded read-only check with its stored credential:
 - **S3:** a SigV4 `ListObjectsV2` on the bucket/prefix, with `HeadBucket` as fallback; no
   `CreateMultipartUpload`, `UploadPart`, `PutObject` or manifest commit.
 - **NFS:** the uploader mounts nothing and needs no privilege. It opens the destination directory
-  read-only with `O_DIRECTORY`, reads that descriptor's mount id from `/proc/self/fdinfo/<fd>`
-  (`mnt_id:`), and requires an exact-id entry in
-  the mount table (default `/proc/self/mountinfo`, override with `--mountinfo`) whose filesystem
-  type is `nfs` or `nfs4`, whose source and root compose to the profile's expected export, and
-  whose mount point is the destination or an ancestor. Only then does it `stat` and read the
-  directory. A readable local filesystem in the mount's place is refused, not accepted. No write
-  probe, file creation or rename. Scope: this preflight only validates the existing
-  deployment-provided mount before the stat; it does not mount or unmount the export, and true
-  mount-and-unmount remains deferred because the uploader has no mount privilege.
+  read-only with `O_DIRECTORY`, reads that descriptor's mount id with `statx(STATX_MNT_ID)`, and
+  requires an entry in the mount table (default `/proc/self/mounts`, override with `--mounts`)
+  whose mount point has that same `statx` mount id, whose filesystem type is `nfs` or `nfs4`,
+  whose source names the profile's expected export, and whose mount point is the destination or
+  an ancestor. Only then does it `stat` and read the directory. A readable local filesystem in
+  the mount's place is refused, not accepted. No write probe, file creation or rename; no
+  `/proc/self/mountinfo` or foreign `/proc/<pid>` reads. Scope: this preflight only validates the
+  existing deployment-provided mount before the stat; it does not mount or unmount the export,
+  and true mount-and-unmount remains deferred because the uploader has no mount privilege.
 
 Each attempt is recorded in `release_preflights` (nonce, job, profile, scheme, destination,
 verdict, detail, evidence JSON and SHA-256, uploader uid, observed/expires, and the request id when
@@ -182,10 +182,10 @@ preflight's signed requests are only `LIST`/`HEAD` with no multipart init, put o
 a profile for another destination, refuses a reused nonce and an unknown scheme before any
 credential or endpoint is touched, refuses a bad credential without leaking it into logs or
 evidence, checks the profile file is 0600, and proves uploader startup refuses a 0644 profile and a
-destination carrying userinfo without advertising or logging the secret. The `src/bin/uploader/nfs.rs` unit tests cover
-export composition, a matching `nfs4` fixture entry, mismatched
+destination carrying userinfo without advertising or logging the secret. The `src/bin/uploader/nfs.rs` unit tests cover mounts-table parsing, `statx(STATX_MNT_ID)` agreement
+between the descriptor and mount point, a matching `nfs4` fixture entry, mismatched
 filesystem/server/export/mount point/missing id refusals, a readable local directory against
-the real `/proc/self/mountinfo` refused with entries and mtimes unchanged, and an injected stat
+the real `/proc/self/mounts` refused with entries and mtimes unchanged, and an injected stat
 seam proving mount validation fails before the destination is statted. No real NFS server is
 exercised by these tests; reachability and mounting on the appliance remain an operator-run check,
 not an automated gate. The uploader itself never mounts or unmounts.
@@ -205,7 +205,8 @@ and human approver signing remain operator-run checks outside CI.
  - Deferrals (v1 does not do these): no background/periodic re-preflight or caching across requests;
  no retry loop; no Option B secret ingress socket; true mount-and-unmount of the NFS export is
  deferred because the uploader has no mount privilege (it only validates the existing
- deployment-provided mount via mountinfo before statting; mount/automount is deployment config); no
+ deployment-provided mount via `statx(STATX_MNT_ID)` and `/proc/self/mounts` before statting;
+mount/automount is deployment config); no
  port-2049 probe or real-NFS test in CI; no
  OCI/S3 write dry-run; no preflight for waiver or device-allowlist flows; no approver-supplied
  credentials, profile hot reload, multi-destination requests or proxy support; no real-destination

@@ -56,8 +56,8 @@ pub struct Options {
     #[arg(long, value_name = "PATH")]
     pub profile_dir: Option<PathBuf>,
     /// The mount table NFS preflight verifies the opened destination against.
-    #[arg(long, value_name = "PATH", default_value = "/proc/self/mountinfo")]
-    pub mountinfo: PathBuf,
+    #[arg(long, value_name = "PATH", default_value = "/proc/self/mounts")]
+    pub mounts: PathBuf,
 }
 
 #[derive(Clone)]
@@ -72,7 +72,7 @@ pub struct Config {
     pub s3_endpoint: Option<String>,
     pub s3_region: String,
     pub profiles: crate::profiles::Profiles,
-    pub mountinfo: PathBuf,
+    pub mounts: PathBuf,
 }
 
 impl Options {
@@ -114,8 +114,8 @@ impl Options {
         };
         crate::s3::validate_region(&self.s3_region).context("invalid --s3-region")?;
         ensure!(
-            self.mountinfo.is_absolute(),
-            "--mountinfo must be an absolute path"
+            self.mounts.is_absolute(),
+            "--mounts must be an absolute path"
         );
         let profiles = crate::profiles::Profiles::load(self.profile_dir.as_deref())?;
         // SAFETY: geteuid has no preconditions and cannot fail.
@@ -131,7 +131,7 @@ impl Options {
             s3_endpoint,
             s3_region: self.s3_region,
             profiles,
-            mountinfo: self.mountinfo,
+            mounts: self.mounts,
         })
     }
 }
