@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Check-only preflight for a development host (Omarchy/Arch, Fedora, or Ubuntu).
+# Preflight for a development host (Omarchy/Arch, Fedora, or Ubuntu).
 #
 # Run from the repository checkout so the checker is the same revision as the code
 # it clears. It never uses sudo and never installs packages: it reports PASS/FAIL
 # per prerequisite, prints the exact install command for the detected distro, and
 # exits non-zero when anything required for `dev-harness/run.sh` is missing.
 #
-# `--fix` opts into exactly one change, the same one CI performs: downloading the
-# pinned upstream ClamAV build (URL + SHA256 identical to .github/ci/pinned-tools.sh)
-# into ~/.local/share/portstamp-clamav and printing the PORTSTAMP_* exports.
+# When ClamAV 1.5.4 is missing it performs the one change CI also performs:
+# downloading the pinned upstream ClamAV build (URL + SHA256 identical to
+# .github/ci/pinned-tools.sh) into ~/.local/share/portstamp-clamav and printing the
+# PORTSTAMP_* exports. dev-harness/run.sh picks up that cached build automatically.
+#
+# `--check` keeps the run read-only (no network, no files written); `--fix` is
+# accepted as an explicit spelling of the default behaviour.
 #
 # Keep the pin block in sync with .github/ci/pinned-tools.sh when the engine pin moves.
 set -euo pipefail
@@ -21,10 +25,10 @@ CLAMAV_ROOT=${PORTSTAMP_PREFLIGHT_ROOT:-$HOME/.local/share/portstamp-clamav}
 
 RUST_MINIMUM=1.88
 
-fix=0
-[[ ${1:-} == --fix ]] && fix=1
-if [[ $# -gt 0 && $1 != --fix ]]; then
-    printf 'Usage: bash scripts/preflight.sh [--fix]\n' >&2
+fix=1
+[[ ${1:-} == --check ]] && fix=0
+if [[ $# -gt 0 && ${1:-} != --fix && ${1:-} != --check ]]; then
+    printf 'Usage: bash scripts/preflight.sh [--check|--fix]\n' >&2
     exit 2
 fi
 
@@ -181,10 +185,10 @@ else
     else
         if [[ -n ${PORTSTAMP_CLAMSCAN:-} ]]; then
             fail "ClamAV $CLAMAV_VERSION at PORTSTAMP_CLAMSCAN=$PORTSTAMP_CLAMSCAN"
-            printf '  hint: point PORTSTAMP_CLAMSCAN, PORTSTAMP_CLAMD and PORTSTAMP_LIB_DIR at a ClamAV %s install, or unset them and run --fix\n' "$CLAMAV_VERSION"
+            printf '  hint: point PORTSTAMP_CLAMSCAN, PORTSTAMP_CLAMD and PORTSTAMP_LIB_DIR at a ClamAV %s install, or unset them and re-run\n' "$CLAMAV_VERSION"
         else
             fail "ClamAV $CLAMAV_VERSION"
-            printf '  hint: bash scripts/preflight.sh --fix  (downloads the pinned upstream build into %s)\n' "$CLAMAV_ROOT"
+            printf '  hint: re-run without --check to download the pinned upstream build into %s\n' "$CLAMAV_ROOT"
         fi
     fi
 fi
