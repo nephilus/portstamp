@@ -32,6 +32,12 @@ export PORTSTAMP_CLAMD=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/sb
 export PORTSTAMP_LIB_DIR=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/lib
 ```
 
+Sandbox limit: bubblewrap cannot run inside nono (`bwrap: Failed to make / slave: Operation not
+permitted`; mount propagation in a nested user namespace is denied by the outer sandbox). The scan
+step launches `clamscan` under `bwrap`, so `run.sh` and any scan proof must run from an unsandboxed
+shell; inside nono use `doctor.sh` for the non-scan prerequisites. Do not try to work around
+bwrap. A full unsandboxed `run.sh` pass preserves its evidence directory and exits 0.
+
 Ready means `jobd` answers the protocol (`Active`), `mediad` answers `Ping`/`Devices`, both TUI
 panes report `80x24` via `tmux list-panes`, the operator pane shows the report-only intake and
 `nested.zip`, and the approver pane shows `PORTSTAMP / APPROVER CONSOLE` with

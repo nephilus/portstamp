@@ -22,6 +22,9 @@ index before driving the app, then use the matching feature file as the recipe.
 - Use synthetic fixtures only: `dev-harness/fixtures.py` and the fixture sysfs/USBGuard helpers in
   `tests/usb.py`. No real USB device, real USBGuard, host mount, sudo or scanner host is touched.
 - Require both tmux panes to report exactly `80x24`; the approver console refuses smaller areas.
+- Bubblewrap cannot run inside nono (mount propagation in a nested user namespace is denied by the
+  outer sandbox), so `run.sh` and scan proofs must run from an unsandboxed shell. Inside nono,
+  `doctor.sh` checks the non-scan prerequisites only; never work around bwrap.
 
 ## Driving conventions
 
