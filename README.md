@@ -124,7 +124,9 @@ and runs one bounded read-only check with its stored credential:
   type is `nfs` or `nfs4`, whose source and root compose to the profile's expected export, and
   whose mount point is the destination or an ancestor. Only then does it `stat` and read the
   directory. A readable local filesystem in the mount's place is refused, not accepted. No write
-  probe, file creation or rename.
+  probe, file creation or rename. Scope: this preflight only validates the existing
+  deployment-provided mount before the stat; it does not mount or unmount the export, and true
+  mount-and-unmount remains deferred because the uploader has no mount privilege.
 
 Each attempt is recorded in `release_preflights` (nonce, job, profile, scheme, destination,
 verdict, detail, evidence JSON and SHA-256, uploader uid, observed/expires, and the request id when
@@ -182,10 +184,11 @@ credential or endpoint is touched, refuses a bad credential without leaking it i
 evidence, checks the profile file is 0600, and proves uploader startup refuses a 0644 profile and a
 destination carrying userinfo without advertising or logging the secret. The `src/bin/uploader/nfs.rs` unit tests cover
 export composition, a matching `nfs4` fixture entry, mismatched
-filesystem/server/export/mount point/missing id refusals, and a readable local directory against
-the real `/proc/self/mountinfo` refused with entries and mtimes unchanged. No real NFS server is
+filesystem/server/export/mount point/missing id refusals, a readable local directory against
+the real `/proc/self/mountinfo` refused with entries and mtimes unchanged, and an injected stat
+seam proving mount validation fails before the destination is statted. No real NFS server is
 exercised by these tests; reachability and mounting on the appliance remain an operator-run check,
-not an automated gate.
+not an automated gate. The uploader itself never mounts or unmounts.
 
 `tests/release.py --roles` (the two-account release proof) is a **CI gate**: CI runs
 `tests/release.py` for the single-account proofs and `tests/release.py --roles` with three numeric
@@ -199,9 +202,11 @@ still prints SKIP for the two-account proof. Real destination reachability and w
 qualification, a real NFS server/export/mount, and hardware or production-appliance provisioning
 and human approver signing remain operator-run checks outside CI.
 
- Deferrals (v1 does not do these): no background/periodic re-preflight or caching across requests;
- no retry loop; no Option B secret ingress socket; no mounting privilege or mounting by the
- uploader (mount/automount is deployment config); no port-2049 probe or real-NFS test in CI; no
+ - Deferrals (v1 does not do these): no background/periodic re-preflight or caching across requests;
+ no retry loop; no Option B secret ingress socket; true mount-and-unmount of the NFS export is
+ deferred because the uploader has no mount privilege (it only validates the existing
+ deployment-provided mount via mountinfo before statting; mount/automount is deployment config); no
+ port-2049 probe or real-NFS test in CI; no
  OCI/S3 write dry-run; no preflight for waiver or device-allowlist flows; no approver-supplied
  credentials, profile hot reload, multi-destination requests or proxy support; no real-destination
  qualification beyond the fixtures.

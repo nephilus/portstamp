@@ -11,12 +11,20 @@ index before driving the app, then use the matching feature file as the recipe.
   `PORTSTAMP_CLAMD=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/sbin/clamd`,
   `PORTSTAMP_LIB_DIR=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/lib`.
 - Build debug binaries once with `cargo build --locked --bins`; `bash
-  .agents/skills/verify-portstamp/doctor.sh` checks toolchain, scanner and binaries read-only.
+  .agents/skills/verify-portstamp/doctor.sh` checks toolchain, scanner, binaries and a tmux
+  session smoke start on a pre-created socket path (private temp dir, non-destructive).
 - Start each run from an isolated scratch workspace (`run.sh` or `launch.sh`). Never drive a jobd
   instance you did not start; never use the main checkout at `~/Work/portstamp`.
+- `run.sh` and `launch.sh` set a private `TMUX_TMPDIR` and pre-create
+  `$TMUX_TMPDIR/tmux-<uid>/<socket>` before tmux starts. Under nono's pathname socket mediation, a
+  missing socket path gives `EACCES` and tmux aborts; tmux inside the sandbox also needs `/run/utmp`
+  read. `doctor.sh` proves the same pre-create-and-start path works in the current sandbox.
 - Use synthetic fixtures only: `dev-harness/fixtures.py` and the fixture sysfs/USBGuard helpers in
   `tests/usb.py`. No real USB device, real USBGuard, host mount, sudo or scanner host is touched.
 - Require both tmux panes to report exactly `80x24`; the approver console refuses smaller areas.
+- Bubblewrap cannot run inside nono (mount propagation in a nested user namespace is denied by the
+  outer sandbox), so `run.sh` and scan proofs must run from an unsandboxed shell. Inside nono,
+  `doctor.sh` checks the non-scan prerequisites only; never work around bwrap.
 
 ## Driving conventions
 

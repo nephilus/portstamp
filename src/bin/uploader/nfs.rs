@@ -5,6 +5,11 @@
 //! nothing; the export, its access policy and the mount are deployment. Qualification can point
 //! it at any writable POSIX directory.
 //!
+//! Preflight scope: this transport and its NFS preflight validate the existing
+//! deployment-provided mount and stat/read the destination only after that validation. They do
+//! not mount or unmount the export; true mount-and-unmount remains deferred because the uploader
+//! has no mount privilege.
+//!
 //! One original (and the receipt) is one file at the deterministic, content-addressed path
 //! `job-<id>/objects/sha256/<sha256>`, so identical bytes are stored once and one authorization
 //! always names the same paths. A file is written to a hidden resumable part file in the same
@@ -958,16 +963,36 @@ fn mount_id_of(fd: &std::os::fd::RawFd) -> Result<u64> {
 }
 
 /// The NFS preflight. The deployment provides the mount or automount; the uploader mounts
-/// nothing. It opens the destination read-only (triggering a configured automount), takes the
-/// mount id of that exact descriptor, requires a mount table entry of that id whose type is
-/// `nfs` or `nfs4`, whose source and root compose to the profile's expected export and whose mount
-/// point covers the destination, then stats and reads the directory. A readable local directory
-/// in the mount's place fails closed.
+/// nothing and has no mount privilege. It opens the destination read-only (triggering a
+/// configured automount), takes the mount id of that exact descriptor, requires a mount table
+/// entry of that id whose type is `nfs` or `nfs4`, whose source and root compose to the
+/// profile's expected export and whose mount point covers the destination, and only then stats
+/// and reads the directory. A readable local directory in the mount's place fails closed.
+///
+/// Scope: this validates the existing deployment-provided mount before the stat; it does not
+/// mount or unmount the export. True mount-and-unmount remains deferred because the uploader has
+/// no mount privilege.
 pub fn preflight(
     text: &str,
     expected_export: &str,
     mountinfo: &std::path::Path,
 ) -> Result<serde_json::Value> {
+    preflight_with_stat(text, expected_export, mountinfo, |directory| {
+        directory.metadata()
+    })
+}
+
+/// `preflight` with the destination stat injected so tests can prove mount validation happens
+/// before any stat of the destination. Production always passes `File::metadata`.
+fn preflight_with_stat<F>(
+    text: &str,
+    expected_export: &str,
+    mountinfo: &std::path::Path,
+    stat: F,
+) -> Result<serde_json::Value>
+where
+    F: FnOnce(&std::fs::File) -> std::io::Result<std::fs::Metadata>,
+{
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -978,13 +1003,6 @@ pub fn preflight(
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("opening the NFS destination root {path}"))?;
-    let metadata = directory
-        .metadata()
-        .with_context(|| format!("reading the NFS destination root {path}"))?;
-    ensure!(
-        metadata.is_dir(),
-        "the NFS destination root is not a directory"
-    );
     let mount_id = mount_id_of(&directory.as_raw_fd())?;
     let table = std::fs::read_to_string(mountinfo)
         .with_context(|| format!("reading the mount table {}", mountinfo.display()))?;
@@ -1009,6 +1027,12 @@ pub fn preflight(
         "the destination {} is outside the mount point {}",
         path,
         entry.mount_point
+    );
+    let metadata =
+        stat(&directory).with_context(|| format!("reading the NFS destination root {path}"))?;
+    ensure!(
+        metadata.is_dir(),
+        "the NFS destination root is not a directory"
     );
     let entries = std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
         .with_context(|| format!("reading the NFS destination root {path}"))?
@@ -1114,6 +1138,49 @@ mod tests {
             std::fs::read(&marker).expect("reading marker"),
             b"unchanged"
         );
+    }
+
+    #[test]
+    fn mount_validation_fails_before_the_destination_is_stat() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().to_str().expect("path");
+        let destination = format!("nfs://{path}");
+        let mount_id = mount_id_of_path(temp.path());
+        let fixture = tempfile::tempdir().expect("mountinfo dir");
+        let table = fixture.path().join("mountinfo");
+        let line = |fstype: &str, id: u64| {
+            format!("{id} 1 0:34 / {path} rw - {fstype} server:/srv/export rw\n")
+        };
+        for (case, content, expected) in [
+            (
+                "wrong filesystem type",
+                line("ext4", mount_id),
+                "not an nfs mount",
+            ),
+            (
+                "missing mount id",
+                line("nfs4", mount_id + 1),
+                "not in the mount table",
+            ),
+        ] {
+            std::fs::write(&table, content).expect("writing fixture mountinfo");
+            let stat_called = Cell::new(false);
+            let error = preflight_with_stat(&destination, "server:/srv/export", &table, |dir| {
+                stat_called.set(true);
+                dir.metadata()
+            })
+            .expect_err("mismatched mount accepted");
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{case}: {expected}: {error:#}"
+            );
+            assert!(
+                !stat_called.get(),
+                "{case}: preflight statted the destination before validating the mount"
+            );
+        }
     }
 
     #[test]

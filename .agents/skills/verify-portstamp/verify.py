@@ -198,21 +198,54 @@ class Recorder:
         (self.evidence / "exit-codes.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def tmux_socket_path(tmpdir, socket_name):
+    """The path tmux itself derives from TMUX_TMPDIR and -L on this host."""
+    return Path(tmpdir) / f"tmux-{os.getuid()}" / socket_name
+
+
+def prepare_tmux_socket(tmpdir, socket_name):
+    """Pre-create the tmux socket path before tmux connects.
+
+    With nono's af_unix_mediation=pathname, connect() to a not-yet-existing socket path is
+    refused with EACCES instead of ENOENT. Pre-creating the file inside a private TMUX_TMPDIR
+    lets tmux start normally; tmux replaces it with the real socket when the server binds.
+    """
+    tmpdir = Path(tmpdir)
+    uid_dir = tmux_socket_path(tmpdir, socket_name).parent
+    uid_dir.mkdir(mode=0o700, exist_ok=True)
+    path = uid_dir / socket_name
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(descriptor)
+    return path
+
+
 class Tmux:
     def __init__(self, root):
         self.tmpdir = root / "tmux-tmp"
         self.tmpdir.mkdir(mode=0o700, exist_ok=True)
         self.socket_name = f"portstamp-verify-{os.getpid()}-{os.urandom(3).hex()}"
+        self.socket_path = prepare_tmux_socket(self.tmpdir, self.socket_name)
         self.base = ["tmux", "-L", self.socket_name, "-f", "/dev/null"]
         self.env = dict(os.environ, TMUX_TMPDIR=str(self.tmpdir))
         self.panes = []
         self.sizes = {}
 
-    def tmux(self, *args, check=True):
+    def tmux(self, *args, check=True, timeout=15):
         args = [str(arg) for arg in args]
-        result = subprocess.run(
-            [*self.base, *args], capture_output=True, text=True, env=self.env
-        )
+        try:
+            result = subprocess.run(
+                [*self.base, *args], capture_output=True, text=True, env=self.env,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(
+                f"tmux {' '.join(args)} timed out after {timeout}s; "
+                "check that the socket path was pre-created and the sandbox grants /run/utmp read"
+            ) from error
         if check and result.returncode != 0:
             raise RuntimeError(
                 f"tmux {' '.join(args)} failed ({result.returncode}): {result.stderr.strip()}"
@@ -465,6 +498,7 @@ class Workspace:
             "waiver_trust": str(self.waiver_trust),
             "approver_key": str(self.keys.signing),
             "tmux_socket": self.tmux.socket_name,
+            "tmux_socket_path": str(self.tmux.socket_path),
             "tmux_tmpdir": str(self.tmux.tmpdir),
             "tmux_session": "verify",
             "operator_pane": self.operator,
@@ -513,6 +547,9 @@ def check_prerequisites():
         raise AssertionError("/usr/bin/bwrap is required for extraction isolation")
     checks.append(f"bwrap={bwrap}")
 
+    check_tmux_socket()
+    checks.append("tmux-session=ok")
+
     env = cli_env()
     scan_version = subprocess.run(
         [str(clamscan), "--version"], env=env, capture_output=True, text=True, check=True
@@ -531,6 +568,40 @@ def check_prerequisites():
         raise AssertionError(f"pinned clamd must report ClamAV 1.5.4, got {daemon_version!r}")
     checks.append(f"clamd: {daemon_version}")
     return checks
+
+
+def check_tmux_socket():
+    """Prove a session can start on a pre-created socket path in an isolated TMUX_TMPDIR."""
+    tmpdir = Path(tempfile.mkdtemp(prefix="portstamp-doctor-tmux-"))
+    try:
+        os.chmod(tmpdir, 0o700)
+        prepare_tmux_socket(tmpdir, "doctor")
+        env = dict(os.environ, TMUX_TMPDIR=str(tmpdir))
+        base = ["tmux", "-L", "doctor", "-f", "/dev/null"]
+        try:
+            started = subprocess.run(
+                [*base, "new-session", "-d", "-s", "doctor", "/bin/true"],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(
+                "tmux did not create a session within 10s on a pre-created socket path; "
+                "check the sandbox grants (tmux needs /run/utmp read) and that "
+                "TMUX_TMPDIR is writable"
+            ) from error
+        if started.returncode != 0:
+            raise AssertionError(
+                f"tmux could not create a session: "
+                f"{started.stderr.strip() or started.stdout.strip()}"
+            )
+        try:
+            subprocess.run(
+                [*base, "kill-server"], capture_output=True, text=True, env=env, timeout=10
+            )
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def check_binaries(root):
@@ -1330,10 +1401,11 @@ def cmd_run(args):
     workspace = None
     try:
         write_environment(evidence, root)
-        for item in check_prerequisites():
+        doctor_checks = check_prerequisites()
+        for item in doctor_checks:
             print(f"PASS [doctor] {item}", flush=True)
         (evidence / "doctor.txt").write_text(
-            "\n".join(check_prerequisites()) + "\n", encoding="utf-8"
+            "\n".join(doctor_checks) + "\n", encoding="utf-8"
         )
         build_binaries(root, evidence, recorder)
         check_binaries(root)
@@ -1537,12 +1609,18 @@ def cmd_teardown(args):
     except TeardownRefused as error:
         raise SystemExit(f"TEARDOWN REFUSED: {error}") from error
     tmux_base = ["tmux", "-L", info["tmux_socket"], "-f", "/dev/null"]
-    subprocess.run(
-        [*tmux_base, "kill-server"],
-        capture_output=True,
-        env=dict(os.environ, TMUX_TMPDIR=info["tmux_tmpdir"]),
-        check=False,
-    )
+    tmux_env = dict(os.environ, TMUX_TMPDIR=info["tmux_tmpdir"])
+    prepare_tmux_socket(info["tmux_tmpdir"], info["tmux_socket"])
+    try:
+        subprocess.run(
+            [*tmux_base, "kill-server"],
+            capture_output=True,
+            env=tmux_env,
+            check=False,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        pass
     binaries = Path(args.root).resolve() / "target" / "debug"
     for pid_key, binary in (("jobd_pid", "portstamp-jobd"), ("mediad_pid", "portstamp-mediad")):
         if info.get(pid_key):
