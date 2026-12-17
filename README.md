@@ -567,6 +567,21 @@ pinned signature is required in every mode. `--audit-trust` requires `--audit-he
 
 Use Rust 1.88 or newer, Python 3.10 or newer, and tmux. Run with synthetic fixtures only. `just dev` opens the development console; `just check`, `just test-fast` and `just test-integration` run the local checks. The integration tests read `PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD` and `PORTSTAMP_LIB_DIR` when the pinned scanner is not at the default paths.
 
+Before the first build on a host, run the host preflight. It checks rustc/cargo (>= 1.88), Python 3, bubblewrap at `/usr/bin/bwrap`, `libarchive.so.13` and a ClamAV 1.5.4, prints the exact install command for anything missing, and never installs system packages or uses sudo:
+
+```sh
+bash scripts/preflight.sh         # check only
+bash scripts/preflight.sh --fix   # also fetch pinned ClamAV 1.5.4 into ~/.local/share/portstamp-clamav
+```
+
+`--fix` verifies the pinned release checksum and prints the `PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD` and `PORTSTAMP_LIB_DIR` exports to load in the current shell before `just dev` or `dev-harness/run.sh`. From a fresh checkout on a public release host the whole check can be run directly:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nephilus/portstamp/main/scripts/preflight.sh | bash -s -- --fix
+```
+
+Run `dev-harness/run.sh` from a real terminal; it needs a tty for the TUI and bubblewrap, which cannot run inside an unprivileged container sandbox.
+
 On a disposable Linux test host with root access, `sudo --preserve-env=PORTSTAMP_CLAMSCAN,PORTSTAMP_LIB_DIR unshare --net python3 -B tests/approval.py --roles` runs the synthetic waiver flow under three distinct numeric UIDs. Build debug binaries first. The proof does not create accounts or configure login services. It is not a substitute for testing the actual laptop.
 
 `python3 -B tests/usb.py` proves the media broker with a fake sysfs tree, a fake USBGuard CLI and a

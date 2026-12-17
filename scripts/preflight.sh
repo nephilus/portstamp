@@ -155,6 +155,10 @@ else
                 fail "downloaded ClamAV does not report version $CLAMAV_VERSION"
                 exit 1
             fi
+            if [[ ! -x $tmp/stage/usr/local/sbin/clamd ]]; then
+                fail 'downloaded ClamAV is missing sbin/clamd'
+                exit 1
+            fi
             mkdir -p "$(dirname "$CLAMAV_ROOT")"
             rm -rf "$CLAMAV_ROOT.old"
             mv "$tmp/stage" "$CLAMAV_ROOT.new"
@@ -168,10 +172,19 @@ else
             pass "ClamAV $CLAMAV_VERSION ($CLAMAV_ROOT, pinned upstream build)"
             notes+=(
                 "export PORTSTAMP_CLAMSCAN=$CLAMAV_ROOT/usr/local/bin/clamscan"
+                "export PORTSTAMP_CLAMD=$CLAMAV_ROOT/usr/local/sbin/clamd"
                 "export PORTSTAMP_LIB_DIR=$CLAMAV_ROOT/usr/local/lib"
             )
         else
             fail "ClamAV at $CLAMAV_ROOT failed validation"
+        fi
+    else
+        if [[ -n ${PORTSTAMP_CLAMSCAN:-} ]]; then
+            fail "ClamAV $CLAMAV_VERSION at PORTSTAMP_CLAMSCAN=$PORTSTAMP_CLAMSCAN"
+            printf '  hint: point PORTSTAMP_CLAMSCAN, PORTSTAMP_CLAMD and PORTSTAMP_LIB_DIR at a ClamAV %s install, or unset them and run --fix\n' "$CLAMAV_VERSION"
+        else
+            fail "ClamAV $CLAMAV_VERSION"
+            printf '  hint: bash scripts/preflight.sh --fix  (downloads the pinned upstream build into %s)\n' "$CLAMAV_ROOT"
         fi
     fi
 fi
