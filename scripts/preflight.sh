@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Check-only preflight for a development host (Omarchy/Arch, Fedora, or Ubuntu).
+# Preflight for a development host (Omarchy/Arch, Fedora, or Ubuntu).
 #
 # Run from the repository checkout so the checker is the same revision as the code
 # it clears. It never uses sudo and never installs packages: it reports PASS/FAIL
 # per prerequisite, prints the exact install command for the detected distro, and
 # exits non-zero when anything required for `dev-harness/run.sh` is missing.
 #
-# `--fix` opts into exactly one change, the same one CI performs: downloading the
-# pinned upstream ClamAV build (URL + SHA256 identical to .github/ci/pinned-tools.sh)
-# into ~/.local/share/portstamp-clamav and printing the PORTSTAMP_* exports.
+# When ClamAV 1.5.4 is missing it performs the one change CI also performs:
+# downloading the pinned upstream ClamAV build (URL + SHA256 identical to
+# .github/ci/pinned-tools.sh) into ~/.local/share/portstamp-clamav and printing the
+# PORTSTAMP_* exports. dev-harness/run.sh picks up that cached build automatically.
+#
+# `--check` keeps the run read-only (no network, no files written); `--fix` is
+# accepted as an explicit spelling of the default behaviour.
 #
 # Keep the pin block in sync with .github/ci/pinned-tools.sh when the engine pin moves.
 set -euo pipefail
@@ -21,12 +25,18 @@ CLAMAV_ROOT=${PORTSTAMP_PREFLIGHT_ROOT:-$HOME/.local/share/portstamp-clamav}
 
 RUST_MINIMUM=1.88
 
-fix=0
-[[ ${1:-} == --fix ]] && fix=1
-if [[ $# -gt 0 && $1 != --fix ]]; then
-    printf 'Usage: bash scripts/preflight.sh [--fix]\n' >&2
+fix=1
+if [[ $# -gt 1 ]]; then
+    printf 'Usage: bash scripts/preflight.sh [--check|--fix]\n' >&2
     exit 2
 fi
+case ${1:-} in
+    ''|--fix) ;;
+    --check) fix=0 ;;
+    *)
+        printf 'Usage: bash scripts/preflight.sh [--check|--fix]\n' >&2
+        exit 2 ;;
+esac
 
 failures=0
 notes=()
@@ -107,7 +117,7 @@ else
     install_hint "$libarchive_pkg"
 fi
 
-# --- ClamAV: pinned 1.5.4, from system, PORTSTAMP_* env, or --fix download ------
+# --- ClamAV: pinned 1.5.4 from system, PORTSTAMP_* env, or the cached pinned build ---
 check_clamav() {
     local scan=$1 lib=$2
     [[ -x $scan ]] || return 1
@@ -124,68 +134,64 @@ elif [[ -z ${PORTSTAMP_CLAMSCAN:-} ]] && check_clamav /usr/bin/clamscan ''; then
 fi
 if [[ -n $clamav_source ]]; then
     pass "ClamAV $CLAMAV_VERSION ($clamav_source)"
-else
-    if [[ $fix -eq 1 ]]; then
-        if [[ -x $CLAMAV_ROOT/usr/local/bin/clamscan ]] \
-            && check_clamav "$CLAMAV_ROOT/usr/local/bin/clamscan" "$CLAMAV_ROOT/usr/local/lib"; then
-            clamav_source="$CLAMAV_ROOT (cached)"
-        else
-            printf '  ... downloading pinned ClamAV %s\n' "$CLAMAV_VERSION"
-            tmp=$(mktemp -d)
-            trap 'rm -rf "$tmp" "$CLAMAV_ROOT.new"' EXIT
-            curl --fail --silent --show-error --location --retry 3 \
-                --output "$tmp/$CLAMAV_DEB" "$CLAMAV_DEB_URL"
-            printf '%s  %s\n' "$CLAMAV_DEB_SHA256" "$tmp/$CLAMAV_DEB" | sha256sum --check --strict -
-            # Extracted into a private staging dir and validated there; an existing
-            # CLAMAV_ROOT is replaced only after the new copy proves out.
-            mkdir -p "$tmp/stage"
-            if command -v dpkg-deb >/dev/null; then
-                dpkg-deb --extract "$tmp/$CLAMAV_DEB" "$tmp/stage"
-            elif command -v bsdtar >/dev/null; then
-                # A deb is an ar archive whose payload is a tar member; bsdtar
-                # (libarchive, standard on Arch/Omarchy) reads both layers.
-                bsdtar --extract --file "$tmp/$CLAMAV_DEB" --to-stdout data.tar.* \
-                    | bsdtar --extract --file - --directory "$tmp/stage"
-            else
-                fail 'neither dpkg-deb nor bsdtar available to unpack the pinned ClamAV deb'
-                exit 1
-            fi
-            chmod -R u+rwX,go+rX "$tmp/stage"
-            if ! check_clamav "$tmp/stage/usr/local/bin/clamscan" "$tmp/stage/usr/local/lib"; then
-                fail "downloaded ClamAV does not report version $CLAMAV_VERSION"
-                exit 1
-            fi
-            if [[ ! -x $tmp/stage/usr/local/sbin/clamd ]]; then
-                fail 'downloaded ClamAV is missing sbin/clamd'
-                exit 1
-            fi
-            mkdir -p "$(dirname "$CLAMAV_ROOT")"
-            rm -rf "$CLAMAV_ROOT.old"
-            mv "$tmp/stage" "$CLAMAV_ROOT.new"
-            if [[ -d $CLAMAV_ROOT ]]; then
-                mv "$CLAMAV_ROOT" "$CLAMAV_ROOT.old"
-            fi
-            mv "$CLAMAV_ROOT.new" "$CLAMAV_ROOT"
-            rm -rf "$CLAMAV_ROOT.old"
-        fi
-        if check_clamav "$CLAMAV_ROOT/usr/local/bin/clamscan" "$CLAMAV_ROOT/usr/local/lib"; then
-            pass "ClamAV $CLAMAV_VERSION ($CLAMAV_ROOT, pinned upstream build)"
-            notes+=(
-                "export PORTSTAMP_CLAMSCAN=$CLAMAV_ROOT/usr/local/bin/clamscan"
-                "export PORTSTAMP_CLAMD=$CLAMAV_ROOT/usr/local/sbin/clamd"
-                "export PORTSTAMP_LIB_DIR=$CLAMAV_ROOT/usr/local/lib"
-            )
-        else
-            fail "ClamAV at $CLAMAV_ROOT failed validation"
-        fi
+elif [[ $fix -eq 0 ]]; then
+    if [[ -n ${PORTSTAMP_CLAMSCAN:-} ]]; then
+        fail "ClamAV $CLAMAV_VERSION at PORTSTAMP_CLAMSCAN=$PORTSTAMP_CLAMSCAN"
+        printf '  hint: point PORTSTAMP_CLAMSCAN, PORTSTAMP_CLAMD and PORTSTAMP_LIB_DIR at a ClamAV %s install, or unset them and re-run\n' "$CLAMAV_VERSION"
     else
-        if [[ -n ${PORTSTAMP_CLAMSCAN:-} ]]; then
-            fail "ClamAV $CLAMAV_VERSION at PORTSTAMP_CLAMSCAN=$PORTSTAMP_CLAMSCAN"
-            printf '  hint: point PORTSTAMP_CLAMSCAN, PORTSTAMP_CLAMD and PORTSTAMP_LIB_DIR at a ClamAV %s install, or unset them and run --fix\n' "$CLAMAV_VERSION"
+        fail "ClamAV $CLAMAV_VERSION"
+        printf '  hint: re-run without --check to download the pinned upstream build into %s\n' "$CLAMAV_ROOT"
+    fi
+else
+    if ! ([[ -x $CLAMAV_ROOT/usr/local/bin/clamscan && -x $CLAMAV_ROOT/usr/local/sbin/clamd ]] \
+        && check_clamav "$CLAMAV_ROOT/usr/local/bin/clamscan" "$CLAMAV_ROOT/usr/local/lib"); then
+        printf '  ... downloading pinned ClamAV %s\n' "$CLAMAV_VERSION"
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp" "$CLAMAV_ROOT.new"' EXIT
+        curl --fail --silent --show-error --location --retry 3 \
+            --output "$tmp/$CLAMAV_DEB" "$CLAMAV_DEB_URL"
+        printf '%s  %s\n' "$CLAMAV_DEB_SHA256" "$tmp/$CLAMAV_DEB" | sha256sum --check --strict -
+        # Extracted into a private staging dir and validated there; an existing
+        # CLAMAV_ROOT is replaced only after the new copy proves out.
+        mkdir -p "$tmp/stage"
+        if command -v dpkg-deb >/dev/null; then
+            dpkg-deb --extract "$tmp/$CLAMAV_DEB" "$tmp/stage"
+        elif command -v bsdtar >/dev/null; then
+            # A deb is an ar archive whose payload is a tar member; bsdtar
+            # (libarchive, standard on Arch/Omarchy) reads both layers.
+            bsdtar --extract --file "$tmp/$CLAMAV_DEB" --to-stdout data.tar.* \
+                | bsdtar --extract --file - --directory "$tmp/stage"
         else
-            fail "ClamAV $CLAMAV_VERSION"
-            printf '  hint: bash scripts/preflight.sh --fix  (downloads the pinned upstream build into %s)\n' "$CLAMAV_ROOT"
+            fail 'neither dpkg-deb nor bsdtar available to unpack the pinned ClamAV deb'
+            exit 1
         fi
+        chmod -R u+rwX,go+rX "$tmp/stage"
+        if ! check_clamav "$tmp/stage/usr/local/bin/clamscan" "$tmp/stage/usr/local/lib"; then
+            fail "downloaded ClamAV does not report version $CLAMAV_VERSION"
+            exit 1
+        fi
+        if [[ ! -x $tmp/stage/usr/local/sbin/clamd ]]; then
+            fail 'downloaded ClamAV is missing sbin/clamd'
+            exit 1
+        fi
+        mkdir -p "$(dirname "$CLAMAV_ROOT")"
+        rm -rf "$CLAMAV_ROOT.old"
+        mv "$tmp/stage" "$CLAMAV_ROOT.new"
+        if [[ -d $CLAMAV_ROOT ]]; then
+            mv "$CLAMAV_ROOT" "$CLAMAV_ROOT.old"
+        fi
+        mv "$CLAMAV_ROOT.new" "$CLAMAV_ROOT"
+        rm -rf "$CLAMAV_ROOT.old"
+    fi
+    if check_clamav "$CLAMAV_ROOT/usr/local/bin/clamscan" "$CLAMAV_ROOT/usr/local/lib"; then
+        pass "ClamAV $CLAMAV_VERSION ($CLAMAV_ROOT, pinned upstream build)"
+        notes+=(
+            "export PORTSTAMP_CLAMSCAN=$CLAMAV_ROOT/usr/local/bin/clamscan"
+            "export PORTSTAMP_CLAMD=$CLAMAV_ROOT/usr/local/sbin/clamd"
+            "export PORTSTAMP_LIB_DIR=$CLAMAV_ROOT/usr/local/lib"
+        )
+    else
+        fail "ClamAV at $CLAMAV_ROOT failed validation"
     fi
 fi
 

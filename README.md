@@ -570,14 +570,14 @@ Use Rust 1.88 or newer, Python 3.10 or newer, and tmux. Run with synthetic fixtu
 Before the first build on a host, run the host preflight. It checks rustc/cargo (>= 1.88), Python 3, bubblewrap at `/usr/bin/bwrap`, `libarchive.so.13` and a ClamAV 1.5.4, prints the exact install command for anything missing, and never installs system packages or uses sudo:
 
 ```sh
-bash scripts/preflight.sh         # check only
-bash scripts/preflight.sh --fix   # also fetch pinned ClamAV 1.5.4 into ~/.local/share/portstamp-clamav
+bash scripts/preflight.sh --check   # read-only check, no network or files written
+bash scripts/preflight.sh           # same check, and fetch pinned ClamAV 1.5.4 if it is missing
 ```
 
-`--fix` verifies the pinned release checksum and prints the `PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD` and `PORTSTAMP_LIB_DIR` exports to load in the current shell before `just dev` or `dev-harness/run.sh`. From a fresh checkout on a public release host the whole check can be run directly:
+With no flag, when ClamAV 1.5.4 is missing the preflight verifies the pinned release checksum and installs the pinned upstream build into `~/.local/share/portstamp-clamav` (`PORTSTAMP_PREFLIGHT_ROOT` overrides the directory), then prints the `PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD` and `PORTSTAMP_LIB_DIR` exports. `just dev` and `dev-harness/run.sh` find that cached build automatically, so no exports are needed for the development console. `--fix` is accepted as an explicit alias of the default download. On a host with internet access the setup is one command, with or without a checkout:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nephilus/portstamp/main/scripts/preflight.sh | bash -s -- --fix
+curl -fsSL https://raw.githubusercontent.com/nephilus/portstamp/main/scripts/preflight.sh | bash
 ```
 
 Run `dev-harness/run.sh` from a real terminal; it needs a tty for the TUI and bubblewrap, which cannot run inside an unprivileged container sandbox.

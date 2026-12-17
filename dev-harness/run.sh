@@ -5,7 +5,7 @@ if [[ ${1:-} == --help ]]; then
     printf '%s\n' 'Usage: bash dev-harness/run.sh [new-workspace]' \
         'Runs synthetic fixtures with isolated clamscan, including a chunked oversized leaf. Report only.' \
         'Requires ClamAV 1.5.4, libarchive.so.13, bubblewrap, Python 3 and a terminal.' \
-        'Set PORTSTAMP_CLAMSCAN and PORTSTAMP_LIB_DIR for a non-system tool installation.'
+        'Set PORTSTAMP_CLAMSCAN and PORTSTAMP_LIB_DIR for a non-system tool installation; a pinned build cached by scripts/preflight.sh in ~/.local/share/portstamp-clamav is found automatically.'
     exit 0
 fi
 
@@ -17,11 +17,21 @@ if [[ -n $(ls -A -- "$root") ]]; then
     exit 1
 fi
 python3 -B dev-harness/fixtures.py "$root"
-scan=${PORTSTAMP_CLAMSCAN:-/usr/bin/clamscan}
-extra=()
-if [[ -n ${PORTSTAMP_LIB_DIR:-} ]]; then
-    extra+=(--lib-dir "$PORTSTAMP_LIB_DIR")
+scan=${PORTSTAMP_CLAMSCAN:-}
+lib=${PORTSTAMP_LIB_DIR:-}
+if [[ -z $scan ]]; then
+    pinned=${PORTSTAMP_PREFLIGHT_ROOT:-$HOME/.local/share/portstamp-clamav}/usr/local
+    if [[ -x $pinned/bin/clamscan && -d $pinned/lib ]]; then
+        scan=$pinned/bin/clamscan
+        lib=${lib:-$pinned/lib}
+    fi
 fi
+scan=${scan:-/usr/bin/clamscan}
+extra=()
+if [[ -n $lib ]]; then
+    extra+=(--lib-dir "$lib")
+fi
+
 bin=${CARGO_TARGET_DIR:-target}/debug
 "$bin/portstamp-jobd" --socket "$root/jobd.sock" --intake "$root/intake" \
     --state "$root/state" --definitions "$root/definitions" --clamscan "$scan" \
