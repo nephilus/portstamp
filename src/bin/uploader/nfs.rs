@@ -978,13 +978,6 @@ pub fn preflight(
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| format!("opening the NFS destination root {path}"))?;
-    let metadata = directory
-        .metadata()
-        .with_context(|| format!("reading the NFS destination root {path}"))?;
-    ensure!(
-        metadata.is_dir(),
-        "the NFS destination root is not a directory"
-    );
     let mount_id = mount_id_of(&directory.as_raw_fd())?;
     let table = std::fs::read_to_string(mountinfo)
         .with_context(|| format!("reading the mount table {}", mountinfo.display()))?;
@@ -1009,6 +1002,13 @@ pub fn preflight(
         "the destination {} is outside the mount point {}",
         path,
         entry.mount_point
+    );
+    let metadata = directory
+        .metadata()
+        .with_context(|| format!("reading the NFS destination root {path}"))?;
+    ensure!(
+        metadata.is_dir(),
+        "the NFS destination root is not a directory"
     );
     let entries = std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
         .with_context(|| format!("reading the NFS destination root {path}"))?
