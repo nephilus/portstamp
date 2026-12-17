@@ -108,7 +108,9 @@ authentication already exercised by delivery. None writes, creates, uploads or c
   Fail closed when the id has no matching mounts entry, the type is anything else, the server or
   export differs, or the destination is outside the mount. A readable local directory in the
   mount's place therefore fails — the readable-fallback case is a refusal, not a pass. Never a
-  write probe, a file creation or a rename.
+  write probe, a file creation or a rename. This path avoids `/proc/self/mountinfo` (and
+  `/proc/<pid>/fdinfo`) and reads only `/proc/self/mounts`, so it works under nono 0.83 with
+  `capability_elevation` enabled, where mountinfo is policy-blocked.
 
 An unknown scheme is refused before any credential is used, as `destination.rs` refuses one today.
 Profile load validates the destination with this same scheme syntax before any profile can be

@@ -166,7 +166,9 @@ another process's `/proc/<pid>/*`) before stopping any PID/tmux server, copying 
 deleting anything. A stale or mismatched record exits non-zero and touches nothing, so a repeated
 teardown after the scratch path is reused leaves the replacement directory intact. The helper
 `bash .agents/skills/verify-portstamp/test_teardown.sh` proves the repeated-teardown
-replacement-sentinel case and the mismatched-nonce case without foreign procfs reads.
+replacement-sentinel case and the mismatched-nonce case without foreign procfs reads. The
+process-group identity check avoids foreign `/proc/<pid>/*` so teardown works under nono 0.83
+`capability_elevation` on, which blocks other processes' procfs entries.
 
 ## Helpers
 
