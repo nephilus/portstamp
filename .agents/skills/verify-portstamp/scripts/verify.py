@@ -26,8 +26,8 @@ import traceback
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent
-DEFAULT_ROOT = SKILL_DIR.parents[2]
-PINNED_CLAMAV_ROOT = Path("/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local")
+DEFAULT_ROOT = SKILL_DIR.parents[3]
+LEGACY_CLAMAV_ROOT = Path("/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local")
 REQUIRED_BINARIES = (
     "portstamp-jobd",
     "portstamp-tui",
@@ -85,6 +85,15 @@ def cli_env():
     return env
 
 
+def default_pinned_clamav_root():
+    if os.access(LEGACY_CLAMAV_ROOT / "bin/clamscan", os.X_OK):
+        return LEGACY_CLAMAV_ROOT
+    cache = os.environ.get("PORTSTAMP_PREFLIGHT_ROOT") or str(
+        Path.home() / ".local/share/portstamp-clamav"
+    )
+    return Path(cache) / "usr/local"
+
+
 def require_pinned_env():
     missing = [
         name
@@ -95,7 +104,8 @@ def require_pinned_env():
         raise AssertionError(
             "missing pinned ClamAV environment: "
             + ", ".join(missing)
-            + f"; export them (expected under {PINNED_CLAMAV_ROOT})"
+            + "; export them or run bash scripts/preflight.sh "
+            + f"(expected under {default_pinned_clamav_root()})"
         )
     return Path(os.environ["PORTSTAMP_CLAMSCAN"]), Path(os.environ["PORTSTAMP_CLAMD"]), Path(
         os.environ["PORTSTAMP_LIB_DIR"]

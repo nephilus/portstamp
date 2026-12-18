@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent
-DEFAULT_ROOT = SKILL_DIR.parents[2]
+DEFAULT_ROOT = SKILL_DIR.parents[3]
 
 
 def run(argv, cwd):

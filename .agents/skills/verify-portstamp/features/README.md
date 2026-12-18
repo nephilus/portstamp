@@ -6,10 +6,14 @@ index before driving the app, then use the matching feature file as the recipe.
 ## Baseline preconditions
 
 - Work in the repository worktree that contains this skill; never touch another checkout.
-- Export the pinned ClamAV tools (the wrappers source `../env.sh`):
-  `PORTSTAMP_CLAMSCAN=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/bin/clamscan`,
-  `PORTSTAMP_CLAMD=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/sbin/clamd`,
-  `PORTSTAMP_LIB_DIR=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/lib`.
+- The wrappers source `scripts/env.sh`, which exports the pinned ClamAV 1.5.4 tools unless
+  already set. It uses the legacy tree `/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local`
+  when its `clamscan` exists and otherwise
+  `${PORTSTAMP_PREFLIGHT_ROOT:-$HOME/.local/share/portstamp-clamav}/usr/local`:
+  `PORTSTAMP_CLAMSCAN=.../bin/clamscan`, `PORTSTAMP_CLAMD=.../sbin/clamd`,
+  `PORTSTAMP_LIB_DIR=.../lib`. If the cached build is missing, `bash scripts/preflight.sh`
+  verifies the pinned checksum and downloads ClamAV 1.5.4 into that directory; `--check` stays
+  read-only.
 - Build debug binaries once with `cargo build --locked --bins`; `bash
   .agents/skills/verify-portstamp/doctor.sh` checks toolchain, scanner, binaries and a tmux
   session smoke start on a pre-created socket path (private temp dir, non-destructive).

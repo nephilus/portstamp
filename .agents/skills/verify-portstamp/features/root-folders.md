@@ -38,7 +38,8 @@ reason; it stops the run until the operator retries it after freeing space or ca
 Preconditions:
 
 - Build binaries with `cargo build --locked --bins` and export pinned ClamAV via
-  `source .agents/skills/verify-portstamp/env.sh` (the wrappers do this).
+  `source .agents/skills/verify-portstamp/scripts/env.sh` (the wrappers do this; run
+  `bash scripts/preflight.sh` once if the pinned cache is missing).
 - `launch.sh` creates root-folder fixtures `batch-a` (`nested.zip`, `notes.txt`) and `batch-b`
   (`empty.txt`, `notes.txt`), prints `SOCKET`, `OPERATOR_PANE`, `APPROVER_PANE`, `TMUX` and a
   teardown command, and never touches another checkout.
