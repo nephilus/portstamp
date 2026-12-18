@@ -33,7 +33,8 @@ for OCI but never count as an S3/NFS acknowledgement.
 Preconditions:
 
 - Build binaries with `cargo build --locked --bins` and source pinned ClamAV via
-  `source .agents/skills/verify-portstamp/env.sh`.
+  `source .agents/skills/verify-portstamp/scripts/env.sh` (or run `bash scripts/preflight.sh`
+  once to populate the pinned cache when it is missing).
 - Start jobd with `--release-trust PATH` and an uploader socket whose advertised profile names the
   exact approved destination; a two-account deployment also sets `--operator-uid` and
   `--approver-uid` and runs the console as the approver account. In single-account development

@@ -24,13 +24,19 @@ receipt export, and cleans up. It exits non-zero on the first unobserved README 
 the evidence directory. Default evidence is `artifacts/verify-portstamp/<UTC>-<pid>/` (gitignored).
 
 Pinned ClamAV 1.5.4 is required for any proof that scans. `run.sh`, `launch.sh`, and `doctor.sh`
-source `env.sh`, which exports these unless already set:
+source `env.sh`, which exports these unless already set. It uses the legacy tree
+`/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local` when its `clamscan` is executable and
+otherwise `${PORTSTAMP_PREFLIGHT_ROOT:-$HOME/.local/share/portstamp-clamav}/usr/local`:
 
 ```sh
-export PORTSTAMP_CLAMSCAN=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/bin/clamscan
-export PORTSTAMP_CLAMD=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/sbin/clamd
-export PORTSTAMP_LIB_DIR=/var/tmp/portstamp-pinned-tools/clamav-1.5.4/usr/local/lib
+export PORTSTAMP_CLAMSCAN="${PORTSTAMP_PREFLIGHT_ROOT:-$HOME/.local/share/portstamp-clamav}/usr/local/bin/clamscan"
+export PORTSTAMP_CLAMD="${PORTSTAMP_PREFLIGHT_ROOT:-$HOME/.local/share/portstamp-clamav}/usr/local/sbin/clamd"
+export PORTSTAMP_LIB_DIR="${PORTSTAMP_PREFLIGHT_ROOT:-$HOME/.local/share/portstamp-clamav}/usr/local/lib"
 ```
+
+If the cached build is absent, `bash scripts/preflight.sh` verifies the pinned release checksum
+and downloads ClamAV 1.5.4 into that directory (`bash scripts/preflight.sh --check` stays
+read-only).
 
 Sandbox limit: bubblewrap cannot run inside nono (`bwrap: Failed to make / slave: Operation not
 permitted`; mount propagation in a nested user namespace is denied by the outer sandbox). The scan
@@ -72,7 +78,7 @@ Read-only prerequisite check; run it whenever a launch or proof looks off:
 bash .agents/skills/verify-portstamp/doctor.sh
 ```
 
-It checks Python 3.10+, Rust/cargo 1.88+, tmux, openssl, `/usr/bin/bwrap`, the three pinned
+It checks Python 3.10+, Rust/cargo 1.88+, tmux, openssl, `/usr/bin/bwrap`, the three exported
 ClamAV paths and their reported version (`ClamAV 1.5.4` for both `clamscan` and `clamd`), that a
 tmux session can start on a pre-created socket path in a private temporary `TMUX_TMPDIR` (the
 same path the harness uses; a 10 s timeout reports missing `/run/utmp` read or other sandbox
@@ -172,16 +178,20 @@ process-group identity check avoids foreign `/proc/<pid>/*` so teardown works un
 
 ## Helpers
 
-- `run.sh` - one-command full happy path and assertions; default entry point.
-- `doctor.sh` - non-destructive prerequisites check, including a tmux session smoke start on a
-  pre-created socket path and the built-binary check.
-- `launch.sh` / `teardown.sh` - start/stop a kept isolated workspace with both 80x24 TUI panes;
-  teardown refuses stale or mismatched owner-marker records before killing or deleting anything.
-- `test_teardown.sh` - proves repeated teardown refuses a reused scratch path and preserves a
-  replacement sentinel; also proves a mismatched nonce is rejected before changes.
-- `verify.py` - the driver (`run`, `doctor`, `launch`, `teardown`).
-- `env.sh` - pinned ClamAV environment exports (`PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD`,
-  `PORTSTAMP_LIB_DIR`).
+Real helpers live under `scripts/`; the same-named files in the skill root are shims that exec
+them, so the documented commands above keep working.
+
+- `scripts/run.sh` - one-command full happy path and assertions; default entry point.
+- `scripts/doctor.sh` - non-destructive prerequisites check, including a tmux session smoke start
+  on a pre-created socket path and the built-binary check.
+- `scripts/launch.sh` / `scripts/teardown.sh` - start/stop a kept isolated workspace with both
+  80x24 TUI panes; teardown refuses stale or mismatched owner-marker records before killing or
+  deleting anything.
+- `scripts/test_teardown.sh` - proves repeated teardown refuses a reused scratch path and
+  preserves a replacement sentinel; also proves a mismatched nonce is rejected before changes.
+- `scripts/verify.py` - the driver (`run`, `doctor`, `launch`, `teardown`).
+- `scripts/env.sh` - pinned ClamAV environment exports (`PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD`,
+  `PORTSTAMP_LIB_DIR`) using the legacy tree when present and the preflight cache otherwise.
 
 ## What this skill cannot cover
 

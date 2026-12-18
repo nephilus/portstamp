@@ -23,8 +23,11 @@ without claiming malware-free certification.
 
 Preconditions:
 
-- `PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD` and `PORTSTAMP_LIB_DIR` are exported (the wrappers do
-  this); `doctor.sh` reports `ClamAV 1.5.4` for both binaries.
+- `PORTSTAMP_CLAMSCAN`, `PORTSTAMP_CLAMD` and `PORTSTAMP_LIB_DIR` are exported (the wrappers
+  source `scripts/env.sh`, selecting the legacy `/var/tmp/portstamp-pinned-tools/clamav-1.5.4`
+  tree when present or `${PORTSTAMP_PREFLIGHT_ROOT:-$HOME/.local/share/portstamp-clamav}` otherwise;
+  run `bash scripts/preflight.sh` if the cached build is missing); `doctor.sh` reports
+  `ClamAV 1.5.4` for both binaries.
 - jobd is running with the fixture definitions directory, `--scan-limit 65536` and the private
   pinned clamd backend; operator pane is `80x24`.
 
@@ -43,8 +46,9 @@ Preconditions:
 
 ## Gotchas
 
-- Without the three pinned ClamAV env exports a scan uses wrong/missing tools; `doctor.sh` fails
-  loudly. Do not substitute the system scanner for the pinned 1.5.4 build.
+- The wrappers select the pinned ClamAV from the legacy tree or the preflight cache; if neither
+  has ClamAV 1.5.4, `doctor.sh` fails loudly. Run `bash scripts/preflight.sh` to populate the
+  cache, and do not substitute the system scanner for the pinned 1.5.4 build.
 - With the default `clamd` backend, a job needs a few seconds for the private daemon to load
   definitions; poll for `processing  reported`, not a fixed sleep.
 - The nested archive fixture is `nested.zip`; `oversized.bin` is the partial/held case and must not
