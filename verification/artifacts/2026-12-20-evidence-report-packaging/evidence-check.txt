@@ -1,0 +1,3 @@
+$ node enforce/evidence-check.mjs commits --repo . --range main..HEAD --strict
+evidence OK
+EXIT=0

@@ -1,0 +1,25 @@
+# Source -> target sha256 proof
+
+Observed before move (branch main at aedf241):
+$ sha256sum verify-pstack-readiness-20261219.md
+7e8c6a74ef1b6a5d69ee5e66a0c3f826e532ea842aec59afd5129a92533396ee  verify-pstack-readiness-20261219.md
+$ tail -n 1 verify-pstack-readiness-20261219.md
+VERDICT: PASS
+
+Observed after copy, before removing root source:
+$ sha256sum verification/artifacts/2026-12-19-pstack-readiness/verifier-report.md
+7e8c6a74ef1b6a5d69ee5e66a0c3f826e532ea842aec59afd5129a92533396ee  verification/artifacts/2026-12-19-pstack-readiness/verifier-report.md
+$ cmp -s verify-pstack-readiness-20261219.md verification/artifacts/2026-12-19-pstack-readiness/verifier-report.md; echo $?
+0
+
+Observed after removing root source:
+$ test ! -e verify-pstack-readiness-20261219.md; echo $?
+0
+$ tail -n 1 verification/artifacts/2026-12-19-pstack-readiness/verifier-report.md
+VERDICT: PASS
+$ sha256sum verification/artifacts/2026-12-19-pstack-readiness/verifier-report.md
+7e8c6a74ef1b6a5d69ee5e66a0c3f826e532ea842aec59afd5129a92533396ee  verification/artifacts/2026-12-19-pstack-readiness/verifier-report.md
+
+Committed artifact blob at edfed9465847ff444ac971011aa6895103c7a5ce:
+$ git show edfed9465847ff444ac971011aa6895103c7a5ce:verification/artifacts/2026-12-19-pstack-readiness/verifier-report.md | sha256sum
+7e8c6a74ef1b6a5d69ee5e66a0c3f826e532ea842aec59afd5129a92533396ee  -
