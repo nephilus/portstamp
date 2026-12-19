@@ -1,0 +1,42 @@
+$ ~/.agents/skills/chief-dispatch/scripts/check-repo-ready.sh .
+PASS: git repo: /home/donomarchym/Work/portstamp
+PASS: .pstack/evidence.yml strict: true
+PASS: enforce/evidence-check.mjs executable
+PASS: .github/workflows/evidence.yml runs evidence-check.mjs
+PASS: .github/pull_request_template.md has mandatory pstack sections
+PASS: verification skill: .agents/skills/verify-portstamp/SKILL.md
+PASS: feature map index: .agents/skills/verify-portstamp/features/README.md
+PASS: feature map has at least one feature file
+PASS: verification skill has helper files
+PASS: SKILL.md has Launch section
+PASS: SKILL.md has Doctor section
+PASS: SKILL.md has Drive section
+PASS: SKILL.md has Evidence section
+PASS: SKILL.md has Cleanup section
+PASS: SKILL.md has Helpers section
+READY: . (ready mode)
+EXIT=0
+
+$ ~/.agents/skills/chief-dispatch/scripts/check-repo-ready.sh --ship .
+PASS: git repo: /home/donomarchym/Work/portstamp
+PASS: .pstack/evidence.yml strict: true
+PASS: enforce/evidence-check.mjs executable
+PASS: .github/workflows/evidence.yml runs evidence-check.mjs
+PASS: .github/pull_request_template.md has mandatory pstack sections
+PASS: verification skill: .agents/skills/verify-portstamp/SKILL.md
+PASS: feature map index: .agents/skills/verify-portstamp/features/README.md
+PASS: feature map has at least one feature file
+PASS: verification skill has helper files
+PASS: SKILL.md has Launch section
+PASS: SKILL.md has Doctor section
+PASS: SKILL.md has Drive section
+PASS: SKILL.md has Evidence section
+PASS: SKILL.md has Cleanup section
+PASS: SKILL.md has Helpers section
+PASS: ship branch: docs/evidence-report-packaging-20261220
+PASS: no uncommitted tracked changes
+PASS: commits ahead of origin/main: 1
+PASS: strict commit evidence resolves for origin/main..HEAD
+PASS: committed verification artifacts exist under verification/artifacts/
+READY: . (ship mode)
+EXIT=0

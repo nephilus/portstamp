@@ -1,0 +1,6 @@
+$ git rev-parse --abbrev-ref HEAD
+docs/evidence-report-packaging-20261220
+$ git rev-parse main
+aedf241222f127a363eb15a2f51cc7ab7d5904fa
+$ git rev-parse HEAD
+edfed9465847ff444ac971011aa6895103c7a5ce

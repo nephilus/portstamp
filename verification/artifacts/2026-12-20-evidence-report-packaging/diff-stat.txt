@@ -1,0 +1,27 @@
+# Diff stat recorded at edfed9465847ff444ac971011aa6895103c7a5ce (move commit)
+$ git diff --stat main..edfed9465847ff444ac971011aa6895103c7a5ce
+ .../2026-12-19-pstack-readiness/verifier-report.md | 212 +++++++++++++++++++++
+ 1 file changed, 212 insertions(+)
+$ git diff --name-status main..edfed9465847ff444ac971011aa6895103c7a5ce
+A	verification/artifacts/2026-12-19-pstack-readiness/verifier-report.md
+
+# Final branch tree vs main (move commit + packaging report/logs)
+$ git diff --cached --stat main
+ .../2026-12-19-pstack-readiness/verifier-report.md | 212 +++++++++++++++++++++
+ .../branch-sha.txt                                 |   6 +
+ .../check-repo-ready.txt                           |  42 ++++
+ .../diff-stat.txt                                  |  27 +++
+ .../evidence-check.txt                             |   3 +
+ .../git-status.txt                                 |   2 +
+ .../2026-12-20-evidence-report-packaging/report.md |  98 ++++++++++
+ .../sha256-proof.txt                               |  25 +++
+ 8 files changed, 415 insertions(+)
+$ git diff --cached --name-status main
+A	verification/artifacts/2026-12-19-pstack-readiness/verifier-report.md
+A	verification/artifacts/2026-12-20-evidence-report-packaging/branch-sha.txt
+A	verification/artifacts/2026-12-20-evidence-report-packaging/check-repo-ready.txt
+A	verification/artifacts/2026-12-20-evidence-report-packaging/diff-stat.txt
+A	verification/artifacts/2026-12-20-evidence-report-packaging/evidence-check.txt
+A	verification/artifacts/2026-12-20-evidence-report-packaging/git-status.txt
+A	verification/artifacts/2026-12-20-evidence-report-packaging/report.md
+A	verification/artifacts/2026-12-20-evidence-report-packaging/sha256-proof.txt
