@@ -1,0 +1,30 @@
+P0.7 evidence-check refresh — chief-ops assertions
+
+repo               before     after      status      
+------             ------     -----      ------      
+chief-ops          11545_a1a53fd 17307_e2eeec5 match       
+agent-sandbox      11545_a1a53fd 17307_e2eeec5 pending     
+hc-tidy            11545_a1a53fd 17307_e2eeec5 pending     
+portstamp          11545_a1a53fd 17307_e2eeec5 pending     
+portstamp-bootc    11545_a1a53fd 17307_e2eeec5 pending     
+
+$ sha256sum enforce/evidence-check.mjs
+e2eeec5db1acbf71238d03bd891cea860df771cd31ceebb9d50f7dc1f923477a  enforce/evidence-check.mjs
+$ sha256sum ~/.agents/pstack/enforce/evidence-check.mjs
+e2eeec5db1acbf71238d03bd891cea860df771cd31ceebb9d50f7dc1f923477a  /home/donomarchym/.agents/pstack/enforce/evidence-check.mjs
+$ cmp enforce/evidence-check.mjs ~/.agents/pstack/enforce/evidence-check.mjs
+  -> exit 0
+$ grep -c visual enforce/evidence-check.mjs
+  -> 18
+$ node --test
+  ℹ tests 167
+  ℹ suites 0
+  ℹ pass 167
+  ℹ fail 0
+  ℹ cancelled 0
+  ℹ skipped 0
+  ℹ todo 0
+  ℹ duration_ms 80217.880438
+$ verify.sh drive gates (global checker)
+  -> exit 0, 6/6 PASS
+$ parity fixture: stale=1 global=0 missing=1 ship=0

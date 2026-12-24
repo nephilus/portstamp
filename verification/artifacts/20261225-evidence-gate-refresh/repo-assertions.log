@@ -1,0 +1,16 @@
+# P0.7 per-repo assertions — portstamp (2026-12-25)
+$ sha256sum enforce/evidence-check.mjs
+e2eeec5db1acbf71238d03bd891cea860df771cd31ceebb9d50f7dc1f923477a  enforce/evidence-check.mjs
+$ wc -c enforce/evidence-check.mjs
+17307
+$ cmp enforce/evidence-check.mjs ~/.agents/pstack/enforce/evidence-check.mjs
+(exit 0)
+$ grep -c visual enforce/evidence-check.mjs
+18
+$ cargo test --locked --lib --bins
+exit 0 (29 passed in the audit unit binary; other bins 0 tests)
+$ bash .agents/skills/verify-portstamp/scripts/doctor.sh
+DOCTOR OK (after cargo build --locked --bins)
+$ python3 -B tests/audit.py
+PASS: audit hold is durable, fail-closed, and cleared only by a signed fresh proof
+# PR template gained the mandatory ## Visual proof section

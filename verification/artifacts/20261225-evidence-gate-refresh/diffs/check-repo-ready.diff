@@ -1,0 +1,38 @@
+--- a/check-repo-ready.sh
++++ b/check-repo-ready.sh
+@@ -25,6 +25,14 @@
+ fail() { printf 'FAIL: %s\n' "$*"; FAILURES=$((FAILURES + 1)); }
+ FAILURES=0
+ 
++sha_file() {
++  if command -v sha256sum >/dev/null 2>&1; then
++    sha256sum "$1" 2>/dev/null | cut -d' ' -f1
++  else
++    shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1
++  fi
++}
++
+ cd "$REPO" 2>/dev/null || { printf 'FAIL: repo not found: %s\n' "$REPO"; exit 1; }
+ 
+ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+@@ -46,6 +54,20 @@
+   fail "enforce/evidence-check.mjs missing or not executable"
+ fi
+ 
++EVIDENCE_GLOBAL="${PSTACK_EVIDENCE_GLOBAL:-$HOME/.agents/pstack/enforce/evidence-check.mjs}"
++EVIDENCE_COPY_HINT="${PSTACK_EVIDENCE_GLOBAL:-~/.agents/pstack/enforce/evidence-check.mjs}"
++if [ ! -f "$EVIDENCE_GLOBAL" ]; then
++  fail "global pstack evidence checker not found: $EVIDENCE_GLOBAL"
++else
++  LOCAL_SHA="$(sha_file enforce/evidence-check.mjs)"
++  GLOBAL_SHA="$(sha_file "$EVIDENCE_GLOBAL")"
++  if [ -n "$LOCAL_SHA" ] && [ "$LOCAL_SHA" = "$GLOBAL_SHA" ]; then
++    pass "enforce/evidence-check.mjs matches the global pstack copy"
++  else
++    fail "enforce/evidence-check.mjs is stale (sha ${LOCAL_SHA:-missing} != global sha $GLOBAL_SHA); copy $EVIDENCE_COPY_HINT to enforce/evidence-check.mjs"
++  fi
++fi
++
+ if [ -f .github/workflows/evidence.yml ] && grep -q 'evidence-check.mjs' .github/workflows/evidence.yml; then
+   pass ".github/workflows/evidence.yml runs evidence-check.mjs"
+ else
