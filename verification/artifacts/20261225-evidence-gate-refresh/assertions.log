@@ -1,0 +1,174 @@
+# Assertions for P0.7 evidence-check refresh — repo: chief-ops — run 2026-12-24T18:09:50Z
+# workdir: /home/donomarchym/.herdr/worktrees/p07-chief-ops (branch chore/refresh-evidence-check, base 558d3e91e706d52434bcd69a0d67a986665fce50)
+
+== 1. before/after identity (a) byte-identical to global ==
+$ git show HEAD:enforce/evidence-check.mjs | wc -c
+17307
+$ git show HEAD:enforce/evidence-check.mjs | sha256sum
+e2eeec5db1acbf71238d03bd891cea860df771cd31ceebb9d50f7dc1f923477a  -
+$ wc -c enforce/evidence-check.mjs
+17307 enforce/evidence-check.mjs
+$ sha256sum enforce/evidence-check.mjs
+e2eeec5db1acbf71238d03bd891cea860df771cd31ceebb9d50f7dc1f923477a  enforce/evidence-check.mjs
+$ sha256sum ~/.agents/pstack/enforce/evidence-check.mjs
+e2eeec5db1acbf71238d03bd891cea860df771cd31ceebb9d50f7dc1f923477a  /home/donomarchym/.agents/pstack/enforce/evidence-check.mjs
+$ cmp enforce/evidence-check.mjs ~/.agents/pstack/enforce/evidence-check.mjs; echo cmp=$?
+cmp=0
+
+== 2. (b) visual support present ==
+$ grep -c visual enforce/evidence-check.mjs
+18
+$ git show HEAD:enforce/evidence-check.mjs | grep -c visual
+18
+old-grep-exit=0
+
+== 3. (c) repo tests ==
+$ node --test
+✔ watch supervise loop stops on SIGTERM and prints only on change (832.465628ms)
+ℹ tests 167
+ℹ suites 0
+ℹ pass 167
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 80217.880438
+exit=0
+
+== 4. (c2) repo verify.sh fixture gates, run against the global checker ==
+$ VERIFY_RUN_ID=20261225-evidence-gate-refresh bash .agents/skills/verify-chief-ops/scripts/verify.sh launch
+exit=0
+$ VERIFY_RUN_ID=20261225-evidence-gate-refresh bash .agents/skills/verify-chief-ops/scripts/verify.sh doctor
+exit=0 (DOCTOR OK)
+$ VERIFY_RUN_ID=20261225-evidence-gate-refresh bash .agents/skills/verify-chief-ops/scripts/verify.sh drive gates
+exit=0
+step	command	expected	exit	log
+launch-preflight	node -e 'major >= 22'	0	0	launch-preflight.log
+doctor	verify.sh doctor	0	0	doctor.log
+gates-pr-accept	node enforce/evidence-check.mjs pr --repo REPO --body pr-good.md	0	0	gates-pr-accept.log
+gates-pr-reject-sections	node enforce/evidence-check.mjs pr --repo REPO --body pr-missing.md	1	1	gates-pr-reject-sections.log
+gates-pr-reject-artifact	node enforce/evidence-check.mjs pr --repo REPO --body pr-bad-artifact.md	1	1	gates-pr-reject-artifact.log
+gates-commit-reject-strict	node enforce/evidence-check.mjs commits --range BASE..HEAD --strict (no Evidence)	1	1	gates-commit-reject-strict.log
+gates-commit-accept	node enforce/evidence-check.mjs commits --range BASE2..HEAD --strict (with Evidence)	0	0	gates-commit-accept.log
+gates-usage	node enforce/evidence-check.mjs	2	2	gates-usage.log
+verify.sh assertions.log:
+PASS gates pr accept exit 0 (expected=0 actual=0)
+PASS gates pr reject missing sections exit 1 (expected=1 actual=1)
+PASS gates pr reject unresolvable artifact exit 1 (expected=1 actual=1)
+PASS gates strict commit reject exit 1 (expected=1 actual=1)
+PASS gates strict commit accept exit 0 (expected=0 actual=0)
+PASS gates usage exit 2 (expected=2 actual=2)
+
+== 5. (d) PR-CI-shaped fixture gate runs (scratch repo /tmp/evfx/repo, global 17307 B checker) ==
+# fixture bodies (pr-visual-png.md / pr-visual-txt.md / pr-no-visual.md) in /tmp/evfx; scratch repo has foo.txt + a PNG at the artifact path
+$ node enforce/evidence-check.mjs pr --repo /tmp/evfx/repo --body /tmp/evfx/pr-visual-png.md   # visual: <png>
+evidence OK
+exit=0
+$ node enforce/evidence-check.mjs pr --repo /tmp/evfx/repo --body /tmp/evfx/pr-visual-txt.md   # visual: foo.txt (non-media)
+FAIL: visual artifact must be a PNG/JPG/JPEG/WebP/GIF/MP4/WebM file (got .txt): foo.txt
+FAIL: visual artifact must be a PNG/JPG/JPEG/WebP/GIF/MP4/WebM file (got .txt): foo.txt
+FAIL: "## Visual proof" must include at least one local visual: file (PNG/JPG/WebP/GIF/MP4/WebM) that resolves
+exit=1
+$ node enforce/evidence-check.mjs pr --repo /tmp/evfx/repo --body /tmp/evfx/pr-no-visual.md   # no Visual proof section
+FAIL: missing or empty "## Visual proof" section
+exit=1
+$ node /tmp/evfx/old-evidence-check.mjs pr --repo /tmp/evfx/repo --body /tmp/evfx/pr-visual-txt.md   # OLD 11545 B checker, contrast
+evidence OK
+exit=0
+$ node /tmp/evfx/old-evidence-check.mjs pr --repo /tmp/evfx/repo --body /tmp/evfx/pr-no-visual.md   # OLD 11545 B checker, contrast
+evidence OK
+exit=0
+
+== 6. check-repo-ready.sh parity fixture test (patched copy, host script + diffs/check-repo-ready.diff) ==
+$ bash verification/artifacts/20261225-evidence-gate-refresh/test-parity.sh verification/artifacts/20261225-evidence-gate-refresh
+PASS: patched check-repo-ready.sh built from current host script + diffs/check-repo-ready.diff
+== fixture A: OLD 11545 B checker (stale) ==
+PASS: git repo: /tmp/parity-fixture.xRNKZ1/repo-old
+PASS: .pstack/evidence.yml strict: true
+PASS: enforce/evidence-check.mjs executable
+FAIL: enforce/evidence-check.mjs is stale (sha a1a53fd4bad69aea475d53aea465e0a6193447a09feac252c1691d4bf8e62af1 != global sha e2eeec5db1acbf71238d03bd891cea860df771cd31ceebb9d50f7dc1f923477a); copy /home/donomarchym/.agents/pstack/enforce/evidence-check.mjs to enforce/evidence-check.mjs
+PASS: .github/workflows/evidence.yml runs evidence-check.mjs
+PASS: .github/pull_request_template.md has mandatory pstack sections
+PASS: verification skill: .agents/skills/verify-fixture/SKILL.md
+PASS: feature map index: .agents/skills/verify-fixture/features/README.md
+PASS: feature map has at least one feature file
+PASS: verification skill has helper files
+PASS: SKILL.md has Launch section
+PASS: SKILL.md has Doctor section
+PASS: SKILL.md has Drive section
+PASS: SKILL.md has Evidence section
+PASS: SKILL.md has Cleanup section
+PASS: SKILL.md has Helpers section
+NOT READY: /tmp/parity-fixture.xRNKZ1/repo-old has 1 failure(s) (ready mode)
+exit=1
+PASS: stale fixture fails parity check and exits 1
+== fixture B: GLOBAL 17307 B checker ==
+PASS: git repo: /tmp/parity-fixture.xRNKZ1/repo-global
+PASS: .pstack/evidence.yml strict: true
+PASS: enforce/evidence-check.mjs executable
+PASS: enforce/evidence-check.mjs matches the global pstack copy
+PASS: .github/workflows/evidence.yml runs evidence-check.mjs
+PASS: .github/pull_request_template.md has mandatory pstack sections
+PASS: verification skill: .agents/skills/verify-fixture/SKILL.md
+PASS: feature map index: .agents/skills/verify-fixture/features/README.md
+PASS: feature map has at least one feature file
+PASS: verification skill has helper files
+PASS: SKILL.md has Launch section
+PASS: SKILL.md has Doctor section
+PASS: SKILL.md has Drive section
+PASS: SKILL.md has Evidence section
+PASS: SKILL.md has Cleanup section
+PASS: SKILL.md has Helpers section
+READY: /tmp/parity-fixture.xRNKZ1/repo-global (ready mode)
+exit=0
+PASS: global fixture passes parity check and exits 0
+== fixture C: default global path (/home/donomarchym/.agents/pstack/enforce/evidence-check.mjs via HOME) on stale fixture ==
+FAIL: enforce/evidence-check.mjs is stale (sha a1a53fd4bad69aea475d53aea465e0a6193447a09feac252c1691d4bf8e62af1 != global sha e2eeec5db1acbf71238d03bd891cea860df771cd31ceebb9d50f7dc1f923477a); copy ~/.agents/pstack/enforce/evidence-check.mjs to enforce/evidence-check.mjs
+NOT READY: /tmp/parity-fixture.xRNKZ1/repo-old has 1 failure(s) (ready mode)
+exit=1
+PASS: default PSTACK_EVIDENCE_GLOBAL path resolves and stale copy fails
+== fixture D: missing global file fails closed ==
+FAIL: global pstack evidence checker not found: /tmp/parity-fixture.xRNKZ1/does-not-exist.mjs
+NOT READY: /tmp/parity-fixture.xRNKZ1/repo-global has 1 failure(s) (ready mode)
+exit=1
+PASS: missing global checker fails closed naming the path
+== fixture E: --ship mode behaviour unchanged on global fixture ==
+PASS: git repo: /tmp/parity-fixture.xRNKZ1/repo-global
+PASS: .pstack/evidence.yml strict: true
+PASS: enforce/evidence-check.mjs executable
+PASS: enforce/evidence-check.mjs matches the global pstack copy
+PASS: .github/workflows/evidence.yml runs evidence-check.mjs
+PASS: .github/pull_request_template.md has mandatory pstack sections
+PASS: verification skill: .agents/skills/verify-fixture/SKILL.md
+PASS: feature map index: .agents/skills/verify-fixture/features/README.md
+PASS: feature map has at least one feature file
+PASS: verification skill has helper files
+PASS: SKILL.md has Launch section
+PASS: SKILL.md has Doctor section
+PASS: SKILL.md has Drive section
+PASS: SKILL.md has Evidence section
+PASS: SKILL.md has Cleanup section
+PASS: SKILL.md has Helpers section
+PASS: ship branch: chore/fixture
+PASS: no uncommitted tracked changes
+PASS: commits ahead of main: 1
+PASS: strict commit evidence resolves for main..HEAD
+PASS: committed verification artifacts exist under verification/artifacts/
+READY: /tmp/parity-fixture.xRNKZ1/repo-global (ship mode)
+exit=0
+PASS: --ship mode still passes with the parity check added
+== fixture F: --ship mode still fails on uncommitted changes ==
+FAIL: uncommitted tracked changes present
+NOT READY: /tmp/parity-fixture.xRNKZ1/repo-global has 1 failure(s) (ship mode)
+exit=1
+PASS: --ship mode still fails on uncommitted tracked changes
+RESULT: all parity fixtures PASS
+
+== 7. verify.sh cleanup ==
+$ VERIFY_RUN_ID=20261225-evidence-gate-refresh bash .agents/skills/verify-chief-ops/scripts/verify.sh cleanup
+exit=0
+PASS live state directory unchanged since launch
+PASS tracked working tree status unchanged since launch
+PASS tracked working tree diff unchanged since launch
+PASS scratch removed: /tmp/verify-chief-ops-20261225-evidence-gate-refresh
+PASS evidence preserved: /home/donomarchym/.herdr/worktrees/p07-chief-ops/verification/artifacts/20261225-evidence-gate-refresh

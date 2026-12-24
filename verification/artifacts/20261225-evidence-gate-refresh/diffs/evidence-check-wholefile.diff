@@ -1,0 +1,240 @@
+diff --git i/enforce/evidence-check.mjs w/enforce/evidence-check.mjs
+index 4755b4d..53308e9 100755
+--- i/enforce/evidence-check.mjs
++++ w/enforce/evidence-check.mjs
+@@ -4,9 +4,18 @@
+ //   node evidence-check.mjs commits --repo DIR --range A..B [--strict]
+ // Exit 0 = evidence present and resolvable, 1 = rejected, 2 = usage error.
+ 
+-import { existsSync, readFileSync, statSync, accessSync, constants } from "node:fs";
++import {
++  existsSync,
++  readFileSync,
++  statSync,
++  accessSync,
++  constants,
++  openSync,
++  readSync,
++  closeSync,
++} from "node:fs";
+ import { spawnSync } from "node:child_process";
+-import { resolve, isAbsolute, join } from "node:path";
++import { resolve, isAbsolute, join, extname } from "node:path";
+ 
+ const USAGE = `usage:
+   evidence-check pr --repo DIR --body FILE
+@@ -146,10 +155,143 @@ function commandResolves(repo, rev, cmd) {
+   return { ok, why: ok ? "" : `command not found on PATH: ${a}` };
+ }
+ 
+-const EVIDENCE_RE = /^\s*(?:[-*]\s*)?(?:evidence\s*:\s*)?(artifact|command|ci)\s*:\s*(.+?)\s*$/i;
++const EVIDENCE_RE = /^\s*(?:[-*]\s*)?(?:evidence\s*:\s*)?(artifact|command|ci|visual)\s*:\s*(.+?)\s*$/i;
+ const PLACEHOLDER_RE = /^<.*>$/;
+ const PLACEHOLDER_VALUE_RE = /^[`\s]*<[\s\S]*>[`\s]*$/;
+ 
++const VISUAL_TYPES = {
++  ".png": {
++    name: "PNG",
++    test: (b) =>
++      b.length >= 8 &&
++      b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 &&
++      b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a,
++  },
++  ".jpg": {
++    name: "JPEG",
++    test: (b) => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
++  },
++  ".jpeg": {
++    name: "JPEG",
++    test: (b) => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
++  },
++  ".gif": {
++    name: "GIF",
++    test: (b) => b.length >= 4 && b.subarray(0, 4).toString("ascii") === "GIF8",
++  },
++  ".webp": {
++    name: "WebP",
++    test: (b) =>
++      b.length >= 12 &&
++      b.subarray(0, 4).toString("ascii") === "RIFF" &&
++      b.subarray(8, 12).toString("ascii") === "WEBP",
++  },
++  ".mp4": {
++    name: "MP4",
++    test: (b) => b.length >= 12 && b.subarray(4, 8).toString("ascii") === "ftyp",
++  },
++  ".webm": {
++    name: "WebM",
++    test: (b) => b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3,
++  },
++};
++const VISUAL_MAX_BYTES = 64 * 1024 * 1024;
++
++function readVisualHead(repo, rev, path, size, errors) {
++  if (!rev) {
++    let fd;
++    try {
++      fd = openSync(resolve(repo, path), "r");
++      const buf = Buffer.alloc(Math.min(16, size));
++      const n = readSync(fd, buf, 0, buf.length, 0);
++      return buf.subarray(0, n);
++    } catch (e) {
++      errors.push(`cannot read visual artifact: ${path} (${e.code || e.message})`);
++      return null;
++    } finally {
++      if (fd !== undefined) closeSync(fd);
++    }
++  }
++  const r = spawnSync("git", ["-C", repo, "cat-file", "blob", `${rev}:${path}`], {
++    maxBuffer: VISUAL_MAX_BYTES + 1024 * 1024,
++  });
++  if (r.status !== 0 || !r.stdout) {
++    errors.push(`cannot read visual artifact at ${rev}: ${path}`);
++    return null;
++  }
++  return Buffer.from(r.stdout).subarray(0, 16);
++}
++
++// Local visual proof must be a non-empty repo file whose extension matches its
++// media magic signature. http(s) URLs are accepted as supplements only.
++function validateVisual(repo, rev, value, errors) {
++  if (/^https?:\/\//i.test(value)) return { ok: true, local: false };
++  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
++    errors.push(`visual URL must be http(s): ${value}`);
++    return { ok: false, local: false };
++  }
++  if (isAbsolute(value)) {
++    errors.push(`visual path must be a repo-relative path (not absolute): ${value}`);
++    return { ok: false, local: false };
++  }
++  const p = value.replace(/^\.\//, "");
++  const ext = extname(p).toLowerCase();
++  const type = VISUAL_TYPES[ext];
++  if (!type) {
++    errors.push(
++      `visual artifact must be a PNG/JPG/JPEG/WebP/GIF/MP4/WebM file (got ${ext || "no extension"}): ${p}`,
++    );
++    return { ok: false, local: false };
++  }
++  let size;
++  if (!rev) {
++    let st;
++    try {
++      st = statSync(resolve(repo, p));
++    } catch {
++      errors.push(`path does not exist in the working tree: ${p}`);
++      return { ok: false, local: false };
++    }
++    if (!st.isFile()) {
++      errors.push(`visual path is not a regular file: ${p}`);
++      return { ok: false, local: false };
++    }
++    size = st.size;
++  } else {
++    const e = existsAt(repo, rev, p);
++    if (!e.ok) {
++      errors.push(e.why);
++      return { ok: false, local: false };
++    }
++    const t = spawnSync("git", ["-C", repo, "cat-file", "-t", `${rev}:${p}`], { encoding: "utf8" });
++    if (t.status !== 0 || t.stdout.trim() !== "blob") {
++      errors.push(`visual path is not a regular file at ${rev}: ${p}`);
++      return { ok: false, local: false };
++    }
++    const s = spawnSync("git", ["-C", repo, "cat-file", "-s", `${rev}:${p}`], { encoding: "utf8" });
++    size = Number((s.stdout || "").trim());
++    if (s.status !== 0 || !Number.isFinite(size)) {
++      errors.push(`cannot size visual artifact at ${rev}: ${p}`);
++      return { ok: false, local: false };
++    }
++  }
++  if (size === 0) {
++    errors.push(`visual artifact is empty (0 bytes): ${p}`);
++    return { ok: false, local: false };
++  }
++  if (size > VISUAL_MAX_BYTES) {
++    errors.push(`visual artifact is too large to validate (>${VISUAL_MAX_BYTES} bytes): ${p}`);
++    return { ok: false, local: false };
++  }
++  const head = readVisualHead(repo, rev, p, size, errors);
++  if (!head) return { ok: false, local: false };
++  if (!type.test(head)) {
++    errors.push(`visual artifact content does not match ${ext} (expected ${type.name} signature): ${p}`);
++    return { ok: false, local: false };
++  }
++  return { ok: true, local: true };
++}
++
+ function collectEvidence(sectionText) {
+   const items = [];
+   for (const raw of sectionText.split("\n")) {
+@@ -164,6 +306,7 @@ function collectEvidence(sectionText) {
+ function validateEvidence(repo, rev, items, errors) {
+   let independent = 0;
+   let nonCi = 0;
++  let localVisuals = 0;
+   for (const it of items) {
+     if (!it.value || PLACEHOLDER_RE.test(it.value)) {
+       errors.push(`evidence item has no value: ${it.raw}`);
+@@ -183,9 +326,15 @@ function validateEvidence(repo, rev, items, errors) {
+       const r = commandResolves(repo, rev, it.value);
+       if (!r.ok) errors.push(r.why);
+       else independent++;
++    } else if (it.kind === "visual") {
++      const r = validateVisual(repo, rev, it.value, errors);
++      if (r.ok) {
++        independent++;
++        if (r.local) localVisuals++;
++      }
+     }
+   }
+-  return { independent, nonCi };
++  return { independent, nonCi, localVisuals };
+ }
+ 
+ function stripComments(text) {
+@@ -234,7 +383,9 @@ function checkPr(repo, body) {
+     errors.push('missing or empty "## Evidence" (or "## Verification") section');
+   } else {
+     const items = collectEvidence(ev);
+-    if (!items.length) errors.push('"## Evidence" (or "## Verification") has no artifact:, command:, or ci: item');
++    if (!items.length) {
++      errors.push('"## Evidence" (or "## Verification") has no artifact:, command:, ci:, or visual: item');
++    }
+     const { independent, nonCi } = validateEvidence(repo, null, items, errors);
+     if (items.length && nonCi === 0) {
+       errors.push("evidence is CI-only: add at least one artifact: file/URL or a command: that runs outside CI");
+@@ -243,6 +394,33 @@ function checkPr(repo, body) {
+     }
+   }
+ 
++  const vp = section(body, "Visual proof");
++  if (vp === null || !meaningful(vp)) {
++    errors.push('missing or empty "## Visual proof" section');
++  } else {
++    const vitems = collectEvidence(vp).filter((it) => it.kind === "visual");
++    if (!vitems.length) {
++      errors.push(
++        '"## Visual proof" has no visual: item (example: - visual: `verification/artifacts/<run-id>/visual-proof/proof.png` — what it shows)',
++      );
++    } else {
++      let localResolved = 0;
++      for (const it of vitems) {
++        if (!it.value || PLACEHOLDER_RE.test(it.value)) {
++          errors.push(`evidence item has no value: ${it.raw}`);
++          continue;
++        }
++        const r = validateVisual(repo, null, it.value, errors);
++        if (r.ok && r.local) localResolved++;
++      }
++      if (localResolved === 0) {
++        errors.push(
++          '"## Visual proof" must include at least one local visual: file (PNG/JPG/WebP/GIF/MP4/WebM) that resolves',
++        );
++      }
++    }
++  }
++
+   const ver = section(body, "Independent verifier");
+   if (ver === null || !meaningful(ver)) {
+     errors.push('missing or empty "## Independent verifier" section');

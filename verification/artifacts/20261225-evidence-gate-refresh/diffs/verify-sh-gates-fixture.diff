@@ -1,0 +1,22 @@
+diff --git i/.agents/skills/verify-chief-ops/scripts/verify.sh w/.agents/skills/verify-chief-ops/scripts/verify.sh
+index d182b30..ff02b0f 100755
+--- i/.agents/skills/verify-chief-ops/scripts/verify.sh
++++ w/.agents/skills/verify-chief-ops/scripts/verify.sh
+@@ -1914,6 +1914,8 @@ drive_gates() {
+ done
+ ## Verification
+ - artifact: `package.json` — manifest
++## Visual proof
++- visual: `verification/artifacts/20261221-project-update-skill/visual-proof/terminal-proof.png` — fixture image
+ ## Independent verifier
+ - agent/session: fresh-verifier
+ - verdict: pass — artifact package.json
+@@ -1929,6 +1931,8 @@ MD
+ done
+ ## Verification
+ - artifact: `does/not/exist.md` — missing
++## Visual proof
++- visual: `verification/artifacts/20261221-project-update-skill/visual-proof/terminal-proof.png` — fixture image
+ ## Independent verifier
+ - agent/session: fresh-verifier
+ - verdict: pass — artifact package.json

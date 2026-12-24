@@ -1,0 +1,17 @@
+diff --git i/.github/pull_request_template.md w/.github/pull_request_template.md
+index 0876791..3dc440a 100644
+--- i/.github/pull_request_template.md
++++ w/.github/pull_request_template.md
+@@ -32,6 +32,12 @@
+ - command: `<exact command you ran>` — its result, and the failing run it replaced
+ - ci: `<workflow run or job>` — only as a supplement, never the only item
+ 
++## Visual proof
++
++<!-- Mandatory. At least one local visual: file (PNG/JPG/WebP/GIF/MP4/WebM) that resolves and matches
++     its media signature, checked by enforce/evidence-check.mjs. -->
++- visual: `verification/artifacts/<run-id>/visual-proof/proof.png` — what it shows
++
+ ## Independent verifier
+ 
+ <!-- Mandatory. A fresh agent that did not write the change. Independence is prose; its presence is checked.
